@@ -49,6 +49,16 @@ def main() -> None:
         default=None,
         help="optional 'module_or_file.py[:setup_fn]' hooks registering custom CUDA/Triton op handlers",
     )
+    p.add_argument(
+        "--canonical",
+        action="store_true",
+        help="build optimal canonical ComputeDAG G* (zero/identity + CSE + assoc DP + sibling fusion) and report invariant floor",
+    )
+    p.add_argument(
+        "--emit-canonical-lean",
+        default=None,
+        help="emit and verify implementation-invariant Lean 4 speed-limit certificate for canonical G*",
+    )
     a = p.parse_args()
 
     from .calibrate import load_profile
@@ -180,6 +190,47 @@ def main() -> None:
             )
             for pr in rcert["prescriptions"]:
                 print("  - [%s] %s -> %s (save %.2fus): %s" % (pr["rule"], pr["op"], pr["variant"], pr["delta_us"], pr["reason"]))
+
+    if a.canonical or a.emit_canonical_lean:
+        from .canonical import canonical_report
+
+        target_phase = "forward" if a.phase in ("forward", "both") else "train"
+        for mname, mod in models.items():
+            crep = canonical_report(mod, shape, gpu=gpu, dtype=a.dtype, phase=target_phase)
+            print(
+                "\n[Canonical G*] %-14s W_raw=%.3fGF -> W*=%.3fGF (elim=%.3fGF) | "
+                "stages: %d -> %d | T_stage*: %.2fus | T_abs*(invariant): %.2fus (%s)"
+                % (
+                    mname,
+                    crep["W_raw_GFLOP"],
+                    crep["W_canonical_GFLOP"],
+                    crep["W_eliminated_GFLOP"],
+                    crep["raw_stages"],
+                    crep["n_canonical_stages"],
+                    crep["T_canonical_stage_us"],
+                    crep["T_canonical_abs_us"],
+                    crep["binding"],
+                )
+            )
+            if a.formal_z3:
+                from . import formal_prover
+
+                cz3 = formal_prover.prove_canonical_bound_z3(crep["canonical_dag"], gpu, phase=target_phase)
+                print(
+                    "  [Canonical Z3] T_abs*=%.2fus proven=%s core=%s"
+                    % (cz3["T_canonical_abs_us"], cz3["proven"], cz3["unsat_core"])
+                )
+            if a.emit_canonical_lean:
+                from . import formal_prover
+
+                out_p = a.emit_canonical_lean if len(models) == 1 else f"{a.emit_canonical_lean}.{mname}.lean"
+                clres = formal_prover.emit_canonical_lean4_certificate(
+                    crep["canonical_dag"], gpu, out_p, phase=target_phase, verify=True
+                )
+                print(
+                    "  [Canonical Lean4] certified=%dns work=%d io=%d exit=%s"
+                    % (clres["certified_ns"], clres["work_flops"], clres["compulsory_bytes"], clres["exit_code"])
+                )
 
 
 if __name__ == "__main__":

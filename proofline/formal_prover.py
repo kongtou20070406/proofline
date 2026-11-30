@@ -25,6 +25,7 @@ import sympy as sp
 import z3
 
 from .autodiff_bounds import ComputeDAG, evaluate_dag_bounds
+from .canonical import canonicalize_dag, evaluate_canonical_bounds
 from .devices import GPU
 from .graph_rewrites import RewriteGroup, enumerate_rewrite_candidates
 from .microarch import evaluate_microarch_dag, fuse_stage_dag
@@ -839,3 +840,210 @@ def prove_microarch_bound_z3(
         "proven": (ref_res == z3.unsat) and (sat_res == z3.sat),
         "unsat_core": core,
     }
+
+
+def prove_canonical_bound_z3(
+    dag: ComputeDAG,
+    device: GPU,
+    phase: str = "forward",
+    eps_rel: float = 1e-7,
+) -> dict[str, Any]:
+    """Formally certify the implementation-invariant speed-of-light lower bound on canonical `G*` via Z3."""
+    canon = canonicalize_dag(dag, device=device)
+    ev = evaluate_canonical_bounds(canon, device, phase=phase)
+    t_abs_us = float(ev["T_canonical_abs_us"])
+    f_eff_per_us = float(device.peak_flops(canon.dtype)) / 1e6
+    bw_per_us = float(device.BW) / 1e6
+    tau_us = float(device.tau_graph) * 1e6
+
+    is_fwd = phase in ("fwd", "forward")
+    w_tot_flops = float(ev["W_canonical_GFLOP"]) * 1e9
+    q_min_bytes = float(ev["Q_canonical_min_MB"]) * 1e6
+    s_persist = float(ev["S_persistent_steps"])
+
+    solver = z3.Solver()
+    solver.set(unsat_core=True)
+    T_canon = z3.Real("T_canonical_us")
+    solver.assert_and_track(T_canon >= 0, "non_negative_makespan")
+
+    w_vars = []
+    for i, node in enumerate(canon.nodes):
+        nw = float(node.W_fwd)
+        if not is_fwd:
+            nw += (float(node.W_bwd_dx) if node.requires_grad_in else 0.0) + float(node.W_bwd_dw)
+        wi = z3.Real(f"w_canon_{i}")
+        solver.assert_and_track(wi >= _r(nw), f"canon_node_work_{i}")
+        w_vars.append(wi)
+
+    w_total = z3.Real("w_canonical_total")
+    solver.assert_and_track(w_total >= (_r(0.0) if not w_vars else z3.Sum(w_vars)), "sum_canon_node_work")
+    solver.assert_and_track(w_total >= _r(w_tot_flops), "compulsory_canonical_work")
+    solver.assert_and_track(w_total <= _r(f_eff_per_us) * T_canon, "canonical_compute_ceiling")
+
+    q_total = z3.Real("q_canonical_total")
+    solver.assert_and_track(q_total >= _r(q_min_bytes), "compulsory_boundary_and_sram_io")
+    solver.assert_and_track(q_total <= _r(bw_per_us) * T_canon, "canonical_memory_ceiling")
+
+    solver.assert_and_track(T_canon >= _r(s_persist * tau_us), "persistent_launch_ceiling")
+
+    strict_target = max(t_abs_us * (1.0 - eps_rel), 0.0)
+    solver.push()
+    if t_abs_us > 0.0:
+        solver.assert_and_track(T_canon < _r(strict_target), "claim_beating_canonical_floor")
+        ref_res = solver.check()
+        core = [str(x) for x in solver.unsat_core()] if ref_res == z3.unsat else []
+    else:
+        ref_res = z3.unsat
+        core = ["zero_cost_graph"]
+    solver.pop()
+
+    solver.push()
+    solver.assert_and_track(T_canon <= _r(t_abs_us * (1.0 + 1e-6)), "tight_canonical_witness")
+    sat_res = solver.check()
+    solver.pop()
+
+    return {
+        **ev,
+        "z3_refutation_unsat": (ref_res == z3.unsat),
+        "z3_tight_witness_sat": (sat_res == z3.sat),
+        "proven": (ref_res == z3.unsat) and (sat_res == z3.sat),
+        "unsat_core": core,
+    }
+
+
+def emit_canonical_lean4_certificate(
+    dag: ComputeDAG,
+    device: GPU,
+    out_path: str,
+    phase: str = "forward",
+    verify: bool = False,
+) -> dict[str, Any]:
+    """Emit a standalone Lean 4 (`import Std`) certificate for the implementation-invariant `G*` floor."""
+    canon = canonicalize_dag(dag, device=device)
+    ev = evaluate_canonical_bounds(canon, device, phase=phase)
+
+    f_gflops = max(1, int(round(float(device.peak_flops(canon.dtype)) / 1e9)))
+    bw_gbps = max(1, int(round(float(device.BW) / 1e9)))
+    tau_ns = max(1, int(round(float(device.tau_graph) * 1e9)))
+
+    w_flops = max(0, int(round(float(ev["W_canonical_GFLOP"]) * 1e9)))
+    q_bytes = max(0, int(round(float(ev["Q_canonical_min_MB"]) * 1e6)))
+    s_persist = max(0, int(round(float(ev["S_persistent_steps"]))))
+
+    t_comp_ceil = (w_flops + f_gflops - 1) // f_gflops if w_flops > 0 else 0
+    t_mem_ceil = (q_bytes + bw_gbps - 1) // bw_gbps if q_bytes > 0 else 0
+    t_ser_ceil = s_persist * tau_ns
+    t_certified_ns = max(t_comp_ceil, t_mem_ceil, t_ser_ceil)
+
+    ns = _safe_ident(f"Canonical_{device.name}_{canon.dtype}_{phase}")
+    lean_code = f"""import Std
+
+/-!
+Auto-generated implementation-invariant canonical speed-of-light certificate (`Proofline v0.7`).
+Device          : {device.name} (dtype={canon.dtype}, F={f_gflops} GFLOP/s, BW={bw_gbps} GB/s, tau={tau_ns} ns)
+Phase           : {ev["phase"]}
+Canonical Stages: {ev["n_canonical_stages"]}
+-/
+
+namespace {ns}
+
+def peakFlopsPerNs  : Nat := {f_gflops}
+def bwBytesPerNs    : Nat := {bw_gbps}
+def tauNs           : Nat := {tau_ns}
+
+def canonicalWorkFlops   : Nat := {w_flops}
+def compulsoryBytes      : Nat := {q_bytes}
+def persistentLaunches   : Nat := {s_persist}
+def certifiedCanonicalNs : Nat := {t_certified_ns}
+
+def ceilDiv (num den : Nat) : Nat := (num + den - 1) / den
+
+private theorem ceilDiv_le_iff {{num den t : Nat}} (hpos : 0 < den) :
+    ceilDiv num den ≤ t ↔ num ≤ den * t := by
+  rw [ceilDiv, Nat.div_le_iff_le_mul_add_pred hpos]
+  omega
+
+def sumTicksNat : Nat → (Nat → Nat) → Nat
+  | 0, _ => 0
+  | n + 1, f => sumTicksNat n f + f n
+
+private theorem sumTicksNat_le_cap (T cap : Nat) (f : Nat → Nat)
+    (h : ∀ t < T, f t ≤ cap) : sumTicksNat T f ≤ cap * T := by
+  induction T with
+  | zero => exact Nat.le_refl 0
+  | succ T ih =>
+      rw [sumTicksNat, Nat.mul_succ]
+      exact Nat.add_le_add (ih (fun t ht => h t (Nat.lt_succ_of_lt ht)))
+        (h T (Nat.lt_succ_self T))
+
+structure ValidPersistentTrace where
+  T : Nat
+  workAtTick  : Nat → Nat
+  bytesAtTick : Nat → Nat
+  tick_work_ok  : ∀ t < T, workAtTick t ≤ peakFlopsPerNs
+  tick_bw_ok    : ∀ t < T, bytesAtTick t ≤ bwBytesPerNs
+  work_complete : canonicalWorkFlops ≤ sumTicksNat T workAtTick
+  io_complete   : compulsoryBytes ≤ sumTicksNat T bytesAtTick
+  launch_ok     : persistentLaunches * tauNs ≤ T
+
+theorem certified_canonical_speed_limit (tr : ValidPersistentTrace) :
+    certifiedCanonicalNs ≤ tr.T := by
+  have hw : canonicalWorkFlops ≤ peakFlopsPerNs * tr.T :=
+    Nat.le_trans tr.work_complete (sumTicksNat_le_cap tr.T peakFlopsPerNs tr.workAtTick tr.tick_work_ok)
+  have hq : compulsoryBytes ≤ bwBytesPerNs * tr.T :=
+    Nat.le_trans tr.io_complete (sumTicksNat_le_cap tr.T bwBytesPerNs tr.bytesAtTick tr.tick_bw_ok)
+  have hc : {t_comp_ceil} ≤ tr.T := by
+    have h1 : ceilDiv canonicalWorkFlops peakFlopsPerNs ≤ tr.T :=
+      (ceilDiv_le_iff (by decide : 0 < peakFlopsPerNs)).2 hw
+    have h2 : {t_comp_ceil} = ceilDiv canonicalWorkFlops peakFlopsPerNs := by decide
+    rw [h2]; exact h1
+  have hm : {t_mem_ceil} ≤ tr.T := by
+    have h1 : ceilDiv compulsoryBytes bwBytesPerNs ≤ tr.T :=
+      (ceilDiv_le_iff (by decide : 0 < bwBytesPerNs)).2 hq
+    have h2 : {t_mem_ceil} = ceilDiv compulsoryBytes bwBytesPerNs := by decide
+    rw [h2]; exact h1
+  have hs : {t_ser_ceil} ≤ tr.T := by
+    have h1 : {t_ser_ceil} = persistentLaunches * tauNs := by decide
+    rw [h1]; exact tr.launch_ok
+  have hmax : certifiedCanonicalNs ≤ {t_comp_ceil} ∨ certifiedCanonicalNs ≤ {t_mem_ceil} ∨ certifiedCanonicalNs ≤ {t_ser_ceil} := by
+    decide
+  rcases hmax with h | h | h
+  · exact Nat.le_trans h hc
+  · exact Nat.le_trans h hm
+  · exact Nat.le_trans h hs
+
+#print axioms certified_canonical_speed_limit
+
+end {ns}
+"""
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(lean_code)
+
+    out: dict[str, Any] = {
+        "lean_file": out_path,
+        "namespace": ns,
+        "certified_ns": t_certified_ns,
+        "work_flops": w_flops,
+        "compulsory_bytes": q_bytes,
+        "persistent_launches": s_persist,
+        "T_canonical_abs_us": ev["T_canonical_abs_us"],
+        "T_canonical_stage_us": ev["T_canonical_stage_us"],
+        "verified": False,
+        "exit_code": None,
+        "stdout": "",
+    }
+    if verify:
+        lean_bin = _find_lean_bin()
+        if not lean_bin:
+            out["stdout"] = "lean binary not found in PATH (set PROOFLINE_LEAN_BIN to verify locally)"
+            return out
+        res = subprocess.run(
+            [lean_bin, "-DwarningAsError=true", out_path],
+            capture_output=True,
+            text=True,
+        )
+        out["exit_code"] = res.returncode
+        out["stdout"] = (res.stdout + "\n" + res.stderr).strip()
+        out["verified"] = (res.returncode == 0)
+    return out

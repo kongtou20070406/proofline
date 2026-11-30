@@ -14,7 +14,10 @@ from proofline import GPU_PRESETS, dag_from_torch_module, prove_lower_bound_z3, 
 PROOFS_DIR = Path(__file__).resolve().parents[1] / "proofs"
 
 
-@pytest.mark.parametrize("lean_file", ["PerfRulerBounds.lean", "OperationalBounds.lean", "PebbleIOBounds.lean"])
+@pytest.mark.parametrize(
+    "lean_file",
+    ["PerfRulerBounds.lean", "OperationalBounds.lean", "PebbleIOBounds.lean", "CanonicalEquiv.lean"],
+)
 def test_lean4_operational_proofs_compile_cleanly(lean_file: str) -> None:
     lean_bin = shutil.which("lean")
     if not lean_bin:

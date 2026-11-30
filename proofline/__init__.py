@@ -9,6 +9,13 @@ from .autodiff_bounds import (
     dag_from_torch_module,
     evaluate_dag_bounds,
 )
+from .canonical import (
+    canonical_report,
+    canonicalize_dag,
+    evaluate_canonical_bounds,
+    optimize_fx_module,
+    trace_canonical_dag,
+)
 from .custom_ops import (
     CustomModuleSpec,
     CustomOpCost,
@@ -33,7 +40,7 @@ from .microarch import (
 )
 from .precision import PrecisionSpec, precision_sweep, print_precision_sweep
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 __all__ = [
     "__version__",
@@ -41,6 +48,11 @@ __all__ = [
     "DeviceSpec",
     "GPU_PRESETS",
     "Cost",
+    "trace_canonical_dag",
+    "canonicalize_dag",
+    "evaluate_canonical_bounds",
+    "canonical_report",
+    "optimize_fx_module",
     "CustomOpCost",
     "CustomOpSpec",
     "CustomModuleSpec",
@@ -80,8 +92,10 @@ __all__ = [
 try:
     from .formal_prover import (
         derive_symbolic_bounds,
+        emit_canonical_lean4_certificate,
         emit_lean4_certificate,
         emit_rewrite_lean4_certificate,
+        prove_canonical_bound_z3,
         prove_lower_bound_z3,
         prove_microarch_bound_z3,
         prove_rewrite_family_z3,
@@ -90,10 +104,12 @@ try:
     __all__.extend(
         [
             "prove_lower_bound_z3",
+            "prove_canonical_bound_z3",
             "prove_microarch_bound_z3",
             "prove_rewrite_family_z3",
             "derive_symbolic_bounds",
             "emit_lean4_certificate",
+            "emit_canonical_lean4_certificate",
             "emit_rewrite_lean4_certificate",
         ]
     )

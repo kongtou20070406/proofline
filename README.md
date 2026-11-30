@@ -179,6 +179,10 @@ register_custom_op(
 )
 ```
 
+## Implementation-Invariant Canonical Optimal Graph (`--canonical`)
+
+Unoptimized PyTorch code often inflates raw FLOPs, kernel launches, and intermediate HBM traffic via zero-initialized accumulators (`0 + x`, `Linear(0, W)`), redundant loop-invariant subexpressions, split sibling projections (`[W_q(x), W_k(x), W_v(x)]`), or suboptimal `(X @ W1) @ W2` parenthesization. Proofline v0.7 normalizes any model into its **canonical optimal `ComputeDAG` $G^*$** (`trace_canonical_dag`, `canonical_report`, `--canonical`) and emits an **implementation-invariant Z3 + Lean 4 certificate** (`prove_canonical_bound_z3`, `emit_canonical_lean4_certificate`, [`proofs/CanonicalEquiv.lean`](proofs/CanonicalEquiv.lean)) so both the naive implementation and the extremely fused/reassociated implementation certify the **exact same speed-of-light lower bound** — plus `optimize_fx_module(model, example_input)` to materialize an executable `torch.fx.GraphModule`.
+
 ## Machine-Checked Certificates & Explicit Assumptions (Z3 + SymPy + Lean 4)
 
 Proofline couples empirical CPU tracing with machine-checked certificates inside an **explicit idealized roofline and scheduling model**. These certificates verify arithmetic and logical consistency under the model's axioms—they do not independently verify real silicon microcode, driver behavior, or compiler passes. Every bound rests on three explicit assumption layers:

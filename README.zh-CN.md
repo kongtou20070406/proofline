@@ -179,6 +179,10 @@ register_custom_op(
 )
 ```
 
+## 实现无关的最优规范计算图与统一下界（`--canonical`）
+
+未优化的朴素 PyTorch 实现常常混入全零状态空转（`0 + x`、`Linear(0, W)`）、循环内不变量重复求值、未合并的同输入投影（`[W_q(x), W_k(x), W_v(x)]`）或次优矩阵链括号顺序 `(X @ W1) @ W2`。Proofline v0.7 通过零元消去、视图归并哈希公共子表达式消除（CSE/LICM）、矩阵链结合律动态规划与同源投影合并，自动构建**最优规范计算图 $G^*$**（`trace_canonical_dag`、`canonical_report`、`--canonical`），并输出**实现无关的 Z3 + Lean 4 下界证书**（`prove_canonical_bound_z3`、`emit_canonical_lean4_certificate`、[`proofs/CanonicalEquiv.lean`](proofs/CanonicalEquiv.lean)），保证同一算子的朴素写法与极限优化写法证明出**完全一致的硬件时延下界**；对静态图还可调用 `optimize_fx_module(model, example_input)` 直接产出可执行、数值等价的加速后 `torch.fx.GraphModule`。
+
 ## 机器核验下界证书与三层显式假设（Z3 + SymPy + Lean 4）
 
 Proofline 将纯 CPU 图追踪与**显式理想化 Roofline / 调度模型**下的机器核验绑定在一起。Z3 与 Lean 4 证明的是“在该组显式调度与硬件公理内部不存在更快的合法调度”，而不是对真实芯片微码、驱动或编译器实现做端到端语义验证。每份证书都显式依赖三层假设：

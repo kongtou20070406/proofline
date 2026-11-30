@@ -72,6 +72,24 @@ class CustomOpCost:
     unit_flops: dict[str, float] | None = None
 
 
+_CANONICAL_DECOMPOSE_REFS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "proofline_canonical_decompose_refs", default=False
+)
+
+
+@contextlib.contextmanager
+def decompose_custom_refs_context(enabled: bool = True) -> Iterator[None]:
+    tok = _CANONICAL_DECOMPOSE_REFS.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _CANONICAL_DECOMPOSE_REFS.reset(tok)
+
+
+def should_decompose_custom_refs() -> bool:
+    return bool(_CANONICAL_DECOMPOSE_REFS.get())
+
+
 @dataclass(frozen=True)
 class CustomOpSpec:
     """Specification for intercepting a custom Python/CUDA/Triton callable during meta tracing."""
@@ -80,6 +98,7 @@ class CustomOpSpec:
     meta_fn: Callable[..., Any]
     cost_fn: Callable[..., CustomOpCost]
     match_names: tuple[str, ...] = ()
+    ref_fn: Callable[..., Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +122,7 @@ def register_custom_op(
     cost_fn: Callable[..., CustomOpCost] | None = None,
     *,
     match_names: Sequence[str] = (),
+    ref_fn: Callable[..., Any] | None = None,
 ) -> CustomOpSpec:
     """Register a custom operator analytical handler globally."""
     if isinstance(spec_or_name, CustomOpSpec):
@@ -111,13 +131,14 @@ def register_custom_op(
         if meta_fn is None or cost_fn is None:
             raise ValueError("meta_fn and cost_fn are required when registering by name")
         names = tuple(dict.fromkeys([spec_or_name, *match_names]))
-        spec = CustomOpSpec(name=spec_or_name, meta_fn=meta_fn, cost_fn=cost_fn, match_names=names)
+        spec = CustomOpSpec(name=spec_or_name, meta_fn=meta_fn, cost_fn=cost_fn, match_names=names, ref_fn=ref_fn)
     if not spec.match_names:
         spec = CustomOpSpec(
             name=spec.name,
             meta_fn=spec.meta_fn,
             cost_fn=spec.cost_fn,
             match_names=(spec.name,),
+            ref_fn=spec.ref_fn,
         )
     _GLOBAL_CUSTOM_OPS[spec.name] = spec
     return spec
@@ -318,6 +339,9 @@ def _make_op_wrapper(spec: CustomOpSpec, orig_callable: Any = None) -> Callable[
                 return orig_callable(*args, **kwargs)
             with pause_active_tracer():
                 return spec.meta_fn(*args, **kwargs)
+
+        if should_decompose_custom_refs() and spec.ref_fn is not None:
+            return spec.ref_fn(*args, **kwargs)
 
         in_tensors = list(_iter_tensors((args, kwargs)))
         any_meta = any(t.device.type == "meta" for t in in_tensors)
