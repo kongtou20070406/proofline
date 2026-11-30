@@ -429,3 +429,56 @@ def test_dynamic_control_flow_and_moe_load_skew_bounds() -> None:
     # Z3 universal conservation proof over all integer load vectors
     z3_moe = prove_moe_routing_bounds_z3(moe_cfg, n_tokens=16, gpu=gpu, quant="w4a16")
     assert z3_moe["proven"] is True
+
+
+def test_zero_ram_gguf_hybrid_ssm_gqa_and_speculative_bounds(tmp_path: Path) -> None:
+    import struct
+    from proofline import analyze_gguf_generation, inspect_gguf_header
+
+    # Synthesize a compact valid GGUF v3 header for a hybrid 4-layer SSM+GQA model (zero actual weight payload needed!)
+    gguf_file = tmp_path / "hybrid_test.gguf"
+    kv_items = [
+        ("general.architecture", 8, "qwen35"),
+        ("general.name", 8, "SyntheticHybrid"),
+        ("qwen35.block_count", 4, 4),
+        ("qwen35.full_attention_interval", 4, 4),
+        ("qwen35.embedding_length", 4, 512),
+        ("qwen35.feed_forward_length", 4, 1536),
+        ("qwen35.attention.head_count", 4, 8),
+        ("qwen35.attention.head_count_kv", 4, 2),
+        ("qwen35.attention.key_length", 4, 64),
+        ("qwen35.ssm.state_size", 4, 64),
+        ("qwen35.ssm.time_step_rank", 4, 8),
+        ("qwen35.ssm.inner_size", 4, 512),
+    ]
+    tensors = [
+        ("token_embd.weight", (512, 4096), 23, 0),
+        ("blk.0.ffn_up.weight", (512, 1536), 23, 1024),
+        ("blk.3.attn_q.weight", (512, 1024), 23, 2048),
+        ("output.weight", (512, 4096), 14, 3072),
+    ]
+    with gguf_file.open("wb") as fh:
+        fh.write(struct.pack("<4sIQQ", b"GGUF", 3, len(tensors), len(kv_items)))
+        for k, vt, val in kv_items:
+            kb = k.encode("utf-8")
+            fh.write(struct.pack("<Q", len(kb)) + kb + struct.pack("<I", vt))
+            if vt == 8:
+                vb = val.encode("utf-8")
+                fh.write(struct.pack("<Q", len(vb)) + vb)
+            else:
+                fh.write(struct.pack("<I", val))
+        for nm, dims, tt, off in tensors:
+            nb = nm.encode("utf-8")
+            fh.write(struct.pack("<Q", len(nb)) + nb + struct.pack("<I", len(dims)))
+            for d in dims:
+                fh.write(struct.pack("<Q", d))
+            fh.write(struct.pack("<IQ", tt, off))
+        fh.write(b"\x00" * 8192)
+
+    hdr = inspect_gguf_header(gguf_file)
+    assert hdr["n_full_attn_layers"] == 1
+    assert hdr["n_ssm_layers"] == 3
+    rep = analyze_gguf_generation(gguf_file, GPU_PRESETS["rtx5090_measured"], prompt_len=256, gen_len=64, kv_dtype="q4_0", spec_tokens=4)
+    assert rep["no_draft_ceiling_tok_per_s"] > 0.0
+    assert rep["speculative"] is not None
+    assert rep["speculative"]["full_accept_ceiling_tok_per_s"] > rep["no_draft_ceiling_tok_per_s"]
