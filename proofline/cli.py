@@ -43,6 +43,12 @@ def main() -> None:
     p.add_argument("--compare-gpus", default=None, help="comma-separated list of GPU/TPU/Apple presets to compare")
     p.add_argument("--microarch", action="store_true", help="include 5-wall microarchitecture breakdown and advice")
     p.add_argument("--kv-cache-gb", type=float, default=0.0, help="KV cache size in GB for VRAM capacity / offload check")
+    p.add_argument(
+        "--custom-ops",
+        nargs="*",
+        default=None,
+        help="optional 'module_or_file.py[:setup_fn]' hooks registering custom CUDA/Triton op handlers",
+    )
     a = p.parse_args()
 
     from .calibrate import load_profile
@@ -68,6 +74,19 @@ def main() -> None:
     if a.profile:
         gpu, a0, _ = load_profile(a.profile)
         print("using calibrated profile: %s  a0=%.3fms" % (gpu, a0 * 1e3))
+
+    if a.custom_ops:
+        for hook_spec in a.custom_ops:
+            if ":" in os.path.basename(hook_spec) or (not hook_spec.endswith(".py") and ":" in hook_spec):
+                hook_fn = load_target(hook_spec)
+                hook_fn()
+            elif hook_spec.endswith(".py"):
+                name = os.path.splitext(os.path.basename(hook_spec))[0]
+                s = importlib.util.spec_from_file_location(name, hook_spec)
+                m = importlib.util.module_from_spec(s)
+                s.loader.exec_module(m)
+            else:
+                importlib.import_module(hook_spec)
 
     shape = tuple(int(x) for x in a.input.split(","))
     models = {}

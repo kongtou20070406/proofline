@@ -9,6 +9,17 @@ from .autodiff_bounds import (
     dag_from_torch_module,
     evaluate_dag_bounds,
 )
+from .custom_ops import (
+    CustomModuleSpec,
+    CustomOpCost,
+    CustomOpSpec,
+    intercept_custom_ops,
+    list_custom_ops,
+    register_custom_module,
+    register_custom_op,
+    unregister_custom_module,
+    unregister_custom_op,
+)
 from .devices import GPU, GPU_PRESETS, Cost, DeviceSpec, bound_by, dtype_bytes, score
 from .graph_rewrites import RewriteGroup, RewriteVariant, enumerate_rewrite_candidates
 from .latency_bounds import phase_report, print_phase_report, trace_stages
@@ -22,7 +33,7 @@ from .microarch import (
 )
 from .precision import PrecisionSpec, precision_sweep, print_precision_sweep
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = [
     "__version__",
@@ -30,6 +41,15 @@ __all__ = [
     "DeviceSpec",
     "GPU_PRESETS",
     "Cost",
+    "CustomOpCost",
+    "CustomOpSpec",
+    "CustomModuleSpec",
+    "register_custom_op",
+    "unregister_custom_op",
+    "list_custom_ops",
+    "register_custom_module",
+    "unregister_custom_module",
+    "intercept_custom_ops",
     "score",
     "bound_by",
     "dtype_bytes",

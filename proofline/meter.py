@@ -17,11 +17,22 @@ from __future__ import annotations
 
 import copy
 import math
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils._python_dispatch import TorchDispatchMode
+
+from .custom_ops import (
+    CustomModuleSpec,
+    CustomOpCost,
+    CustomOpSpec,
+    bind_active_tracer,
+    cast_module_for_meta,
+    intercept_custom_ops,
+    is_tracer_paused,
+    meta_trace_guards,
+)
 
 
 def _parse_dtype(dtype: Any) -> torch.dtype:
@@ -61,6 +72,14 @@ _VIEW_OPS = {
     "split", "split_with_sizes", "chunk", "unbind", "detach", "alias",
     "as_strided", "unfold", "flatten", "unflatten", "movedim", "swapaxes",
     "contiguous", "lift_fresh", "sym_size",
+    "view_as_complex", "view_as_real", "real", "imag", "_conj", "resolve_conj", "resolve_neg",
+}
+
+_FFT_OPS = {
+    "_fft_r2c", "_fft_c2r", "_fft_c2c",
+    "fft_fft", "fft_ifft", "fft_rfft", "fft_irfft",
+    "fft_fft2", "fft_ifft2", "fft_rfft2", "fft_irfft2",
+    "fft_fftn", "fft_ifftn", "fft_rfftn", "fft_irfftn",
 }
 
 _SIMPLE_PW_OPS = {
@@ -69,6 +88,7 @@ _SIMPLE_PW_OPS = {
     "clamp_max", "where", "maximum", "minimum", "eq", "ne", "lt", "le",
     "gt", "ge", "bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_not",
     "logical_and", "logical_or", "logical_not", "isnan", "isinf",
+    "conj_physical", "sgn",
 }
 
 _FMA_PW_OPS = {"lerp", "addcmul", "addcdiv"}
@@ -76,18 +96,19 @@ _FMA_PW_OPS = {"lerp", "addcmul", "addcdiv"}
 _TRANSCENDENTAL_PW_OPS = {
     "gelu", "silu", "sigmoid", "tanh", "exp", "exp2", "expm1", "log", "log2",
     "log10", "log1p", "rsqrt", "sqrt", "pow", "reciprocal", "softplus",
-    "sin", "cos", "tan", "erf", "square",
+    "sin", "cos", "tan", "erf", "square", "polar", "angle", "atan2",
 }
 
 _MEMORY_ONLY_BARRIER_OPS = {
     "constant_pad_nd", "reflection_pad1d", "reflection_pad2d", "reflection_pad3d",
     "replication_pad1d", "replication_pad2d", "replication_pad3d",
+    "gather", "scatter", "scatter_add", "index_select", "index",
 }
 
 _ZERO_FLOP_PW_OPS = {
     "clone", "_to_copy", "copy_", "fill_", "zero_", "zeros_like", "ones_like",
     "full_like", "empty_like", "to", "type_as", "dropout", "native_dropout",
-    "cat", "stack",
+    "cat", "stack", "flip", "roll", "repeat", "masked_fill", "masked_fill_",
 }
 
 _REDUCE_OPS = {
@@ -110,6 +131,8 @@ def _classify_op(func_name: str) -> str:
     short = _short_op_name(func_name)
     if short in _VIEW_OPS:
         return "view"
+    if short in _FFT_OPS or short.startswith("_fft_"):
+        return "fft"
     if "convolution" in short or short.startswith("conv"):
         return "conv"
     if short.startswith("_scaled_dot_product") or "flash_attention" in short or "efficient_attention" in short:
@@ -157,6 +180,99 @@ def _prod(shape: Any) -> int:
     return p
 
 
+def _complex_pair_mul_factor(a: torch.Tensor, b: torch.Tensor) -> int:
+    ca, cb = a.is_complex(), b.is_complex()
+    if ca and cb:
+        return 4
+    if ca or cb:
+        return 2
+    return 1
+
+
+def _dispatch_with_complex_fallback(func: Any, short: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+    """Execute ATen op on FakeTensor/meta with safe promotion for unsupported complex/half scalarTypes."""
+    if short == "view_as_complex" and args and torch.is_tensor(args[0]):
+        t0 = args[0]
+        if t0.dtype in (torch.bfloat16, torch.float16):
+            t0 = t0.to(torch.float32)
+        if t0.stride(-1) != 1:
+            t0 = t0.contiguous()
+        args = (t0, *args[1:])
+    elif short == "view_as_real" and args and torch.is_tensor(args[0]) and args[0].is_conj():
+        args = (args[0].resolve_conj(), *args[1:])
+    elif short in ("complex", "polar") and len(args) >= 2 and torch.is_tensor(args[0]) and torch.is_tensor(args[1]):
+        if args[0].dtype in (torch.bfloat16, torch.float16) or args[1].dtype in (torch.bfloat16, torch.float16):
+            args = (args[0].to(torch.float32), args[1].to(torch.float32), *args[2:])
+    elif short in _FFT_OPS and args and torch.is_tensor(args[0]):
+        t0 = args[0]
+        if t0.dtype in (torch.bfloat16, torch.float16):
+            args = (t0.to(torch.float32), *args[1:])
+        elif t0.dtype == getattr(torch, "complex32", None):
+            args = (t0.to(torch.complex64), *args[1:])
+
+    try:
+        return func(*args, **kwargs)
+    except (RuntimeError, NotImplementedError, TypeError) as exc:
+        msg = str(exc)
+        if any(tok in msg for tok in ("should be the same", "must have the same dtype", "expected scalar type")):
+            # Handle mixed fp32/bf16/fp16 activations after explicit `.float()` subgraphs (e.g. SSM/RoPE blocks)
+            flt_ts = [t for t in _iter_tensors((args, kwargs)) if t.is_floating_point()]
+            if len(flt_ts) >= 2:
+                pref_dt = flt_ts[1].dtype
+                cast_args = tuple(a.to(pref_dt) if (torch.is_tensor(a) and a.is_floating_point()) else a for a in args)
+                cast_kw = {
+                    k: (v.to(pref_dt) if (torch.is_tensor(v) and v.is_floating_point()) else v)
+                    for k, v in kwargs.items()
+                }
+                return func(*cast_args, **cast_kw)
+        if not any(
+            tok in msg
+            for tok in ("scalarType", "Complex", "BFloat16", "Half", "not implemented", "Unsupported dtype")
+        ):
+            raise
+
+        # Retry 1: promote low-precision real -> float32 and complex32 -> complex64
+        def _upcast(x: Any) -> Any:
+            if torch.is_tensor(x):
+                if x.dtype in (torch.bfloat16, torch.float16):
+                    return x.to(torch.float32)
+                if x.dtype == getattr(torch, "complex32", None):
+                    return x.to(torch.complex64)
+            elif isinstance(x, tuple):
+                return tuple(_upcast(v) for v in x)
+            elif isinstance(x, list):
+                return [_upcast(v) for v in x]
+            return x
+
+        up_args = tuple(_upcast(a) for a in args)
+        up_kwargs = {k: _upcast(v) for k, v in kwargs.items()}
+        try:
+            return func(*up_args, **up_kwargs)
+        except Exception:
+            pass
+
+        # Retry 2: infer output meta shape via real-component projection for ops lacking complex meta kernels
+        cplx_inputs = [t for t in _iter_tensors((up_args, up_kwargs)) if t.is_complex()]
+        if cplx_inputs:
+            target_cdtype = cplx_inputs[0].dtype
+
+            def _to_real(x: Any) -> Any:
+                if torch.is_tensor(x) and x.is_complex():
+                    return x.real
+                if isinstance(x, tuple):
+                    return tuple(_to_real(v) for v in x)
+                if isinstance(x, list):
+                    return [_to_real(v) for v in x]
+                return x
+
+            real_out = func(*tuple(_to_real(a) for a in up_args), **{k: _to_real(v) for k, v in up_kwargs.items()})
+            if short in ("abs", "angle", "isnan", "isinf"):
+                return real_out
+            if torch.is_tensor(real_out):
+                return torch.empty(real_out.shape, device=real_out.device, dtype=target_cdtype)
+        raise
+
+
 def _op_flops(func_name: str, kind: str, args: tuple[Any, ...], kwargs: dict[str, Any], out: Any) -> int:
     short = _short_op_name(func_name)
     tensors_in = [x for x in _iter_tensors(args)]
@@ -167,30 +283,58 @@ def _op_flops(func_name: str, kind: str, args: tuple[Any, ...], kwargs: dict[str
     out_el = int(out_t.numel())
 
     try:
+        if kind == "fft" and tensors_in:
+            x0 = tensors_in[0]
+            dims = kwargs.get("dim", args[1] if len(args) > 1 and isinstance(args[1], (list, tuple)) else None)
+            ref_shape = x0.shape if x0.is_complex() and not out_t.is_complex() else out_t.shape
+            if not x0.is_complex() and out_t.is_complex():
+                ref_shape = x0.shape
+            if dims:
+                m_len = 1
+                for d in dims:
+                    idx = int(d) % max(1, len(ref_shape))
+                    m_len *= max(1, int(ref_shape[idx]))
+            else:
+                m_len = max(2, int(ref_shape[-1])) if len(ref_shape) else 2
+            log_m = math.log2(max(2, m_len))
+            if x0.is_complex() and out_t.is_complex():
+                return int(5.0 * out_el * log_m)
+            n_real = int(x0.numel()) if not x0.is_complex() else out_el
+            return int(2.5 * n_real * log_m)
+
         if kind == "gemm":
             if short == "mv" and len(tensors_in) >= 2:
-                return int(2 * tensors_in[0].numel())
+                cf = _complex_pair_mul_factor(tensors_in[0], tensors_in[1])
+                return int(cf * 2 * tensors_in[0].numel())
             if short in ("mm", "matmul") and len(tensors_in) >= 2:
                 a0, a1 = tensors_in[0], tensors_in[1]
-                return int(2 * a0.numel() * a1.shape[-1])
+                cf = _complex_pair_mul_factor(a0, a1)
+                return int(cf * 2 * a0.numel() * a1.shape[-1])
             if short == "bmm" and len(tensors_in) >= 2:
                 a0, a1 = tensors_in[0], tensors_in[1]
-                return int(2 * a0.shape[0] * a0.shape[1] * a0.shape[2] * a1.shape[2])
+                cf = _complex_pair_mul_factor(a0, a1)
+                return int(cf * 2 * a0.shape[0] * a0.shape[1] * a0.shape[2] * a1.shape[2])
             if short == "addmm" and len(tensors_in) >= 3:
                 mat1, mat2 = tensors_in[1], tensors_in[2]
-                return int(2 * mat1.shape[0] * mat1.shape[1] * mat2.shape[1] + out_el)
+                cf = _complex_pair_mul_factor(mat1, mat2)
+                add_f = 2 if out_t.is_complex() else 1
+                return int(cf * 2 * mat1.shape[0] * mat1.shape[1] * mat2.shape[1] + add_f * out_el)
             if short == "baddbmm" and len(tensors_in) >= 3:
                 b1, b2 = tensors_in[1], tensors_in[2]
-                return int(2 * b1.shape[0] * b1.shape[1] * b1.shape[2] * b2.shape[2] + out_el)
+                cf = _complex_pair_mul_factor(b1, b2)
+                add_f = 2 if out_t.is_complex() else 1
+                return int(cf * 2 * b1.shape[0] * b1.shape[1] * b1.shape[2] * b2.shape[2] + add_f * out_el)
             if short == "linear" and len(tensors_in) >= 2:
                 x, w = tensors_in[0], tensors_in[1]
-                return int(2 * (x.numel() // max(1, x.shape[-1])) * x.shape[-1] * w.shape[0])
+                cf = _complex_pair_mul_factor(x, w)
+                return int(cf * 2 * (x.numel() // max(1, x.shape[-1])) * x.shape[-1] * w.shape[0])
 
         if kind == "conv" and len(tensors_in) >= 2:
             w = tensors_in[1]
             ks = _prod(w.shape[2:]) if w.dim() >= 3 else 1
+            cf = _complex_pair_mul_factor(tensors_in[0], w)
             # w.shape[1] already equals in_channels // groups in PyTorch aten.convolution
-            flops = 2 * out_el * int(w.shape[1]) * ks
+            flops = cf * 2 * out_el * int(w.shape[1]) * ks
             return int(flops)
 
         if kind == "sdpa" and len(tensors_in) >= 2:
@@ -223,9 +367,34 @@ def _op_flops(func_name: str, kind: str, args: tuple[Any, ...], kwargs: dict[str
                 return int(2 * in_el)
             return int(in_el)
 
+        if kind == "spatial_mem":
+            if short == "scatter_add" and len(tensors_in) >= 3:
+                return int(tensors_in[2].numel())
+            return 0
+
         if kind == "pointwise":
             if short in _ZERO_FLOP_PW_OPS:
                 return 0
+            if short in ("polar", "angle"):
+                return int(6 * out_el)
+            any_cplx = out_t.is_complex() or any(t.is_complex() for t in tensors_in)
+            if any_cplx:
+                if short == "abs":
+                    return int(4 * out_el)
+                if short == "conj_physical":
+                    return int(out_el)
+                both_cplx = len(tensors_in) >= 2 and tensors_in[0].is_complex() and tensors_in[1].is_complex()
+                if short in ("add", "sub", "rsub"):
+                    return int((2 if both_cplx else 1) * out_el)
+                if short == "mul":
+                    return int((6 if both_cplx else 2) * out_el)
+                if short in ("div", "true_divide"):
+                    return int((11 if both_cplx else 2) * out_el)
+                if short in _FMA_PW_OPS:
+                    return int(8 * out_el)
+                if short in _TRANSCENDENTAL_PW_OPS:
+                    return int(8 * out_el)
+                return int(2 * out_el)
             if short in _FMA_PW_OPS:
                 return int(2 * out_el)
             if short in _TRANSCENDENTAL_PW_OPS:
@@ -257,9 +426,12 @@ class CostMeter(TorchDispatchMode):
         self.stage_flops: list[float] = []
         self.stage_ext_read_bytes: list[int] = []
         self.stage_kinds: list[str] = []
+        self.stage_serial_steps: list[float] = []
+        self.stage_bwd_ratios: list[float] = []
         self._stage_read_roots: list[dict[int, int]] = []
         self._stage_escaped: list[dict[int, int]] = []
         self.external_inputs_seen: dict[int, int] = {}
+        self.custom_ops_used: dict[str, int] = {}
 
     def _register_external(self, t: torch.Tensor) -> tuple[int, int | None, int]:
         tid = id(t)
@@ -320,10 +492,60 @@ class CostMeter(TorchDispatchMode):
             out.append((w, q_read + q_write))
         return out
 
+    def record_custom_op(self, cost: CustomOpCost, in_tensors: list[torch.Tensor], out: Any) -> None:
+        self.n_ops += 1
+        self.n_kernels += int(cost.kernels)
+        self.custom_ops_used[cost.name] = self.custom_ops_used.get(cost.name, 0) + 1
+
+        out_tensors = list(_iter_tensors(out))
+        in_infos = [self._register_external(t) for t in in_tensors]
+
+        if cost.kernels == 0:
+            self.n_view_ops += 1
+            if in_infos:
+                base_root, base_sid, _ = in_infos[0]
+                for ot in out_tensors:
+                    oid = id(ot)
+                    self._live_tensors.append(ot)
+                    self._tensor_info[oid] = (base_root, base_sid, _tensor_nbytes(ot))
+            return
+
+        q_read_raw = int(cost.bytes_read) if cost.bytes_read is not None else sum(_tensor_nbytes(t) for t in in_tensors)
+        q_write_raw = int(cost.bytes_write) if cost.bytes_write is not None else sum(_tensor_nbytes(t) for t in out_tensors)
+        op_key = f"custom.{cost.name}"
+        r = self.rec.setdefault(op_key, {"count": 0, "flops": 0, "bytes": 0})
+        r["count"] += 1
+        r["flops"] += int(cost.flops_fwd)
+        r["bytes"] += int(q_read_raw + q_write_raw)
+
+        sid = len(self.stage_flops)
+        self.stage_flops.append(float(cost.flops_fwd))
+        self.stage_ext_read_bytes.append(0)
+        self.stage_kinds.append(cost.kind)
+        self.stage_serial_steps.append(max(1.0, float(cost.serial_steps)))
+        self.stage_bwd_ratios.append(max(1.0, float(cost.bwd_dx_ratio + cost.bwd_dw_ratio)))
+        self._stage_read_roots.append({})
+        self._stage_escaped.append({})
+
+        for root_id, p_sid, nb in in_infos:
+            self._record_external_read(sid, root_id, p_sid, nb)
+        if cost.bytes_read is not None and self.stage_ext_read_bytes[sid] < int(cost.bytes_read):
+            self.stage_ext_read_bytes[sid] = int(cost.bytes_read)
+
+        for idx, ot in enumerate(out_tensors):
+            oid = id(ot)
+            self._live_tensors.append(ot)
+            nb = int(cost.bytes_write) if (cost.bytes_write is not None and idx == 0 and len(out_tensors) == 1) else _tensor_nbytes(ot)
+            self._tensor_info[oid] = (oid, sid, nb)
+            self._root_bytes[oid] = nb
+
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}
-        out = func(*args, **kwargs)
+        if is_tracer_paused():
+            return func(*args, **kwargs)
         name = str(func)
+        short = _short_op_name(name)
+        out = _dispatch_with_complex_fallback(func, short, args, kwargs)
         kind = _classify_op(name)
         if kind == "prim":
             return out
@@ -366,6 +588,8 @@ class CostMeter(TorchDispatchMode):
             self.stage_flops.append(0.0)
             self.stage_ext_read_bytes.append(0)
             self.stage_kinds.append(kind)
+            self.stage_serial_steps.append(1.0)
+            self.stage_bwd_ratios.append(2.0)
             self._stage_read_roots.append({})
             self._stage_escaped.append({})
 
@@ -391,42 +615,47 @@ def analyze(
     warmup: bool = True,
     quiet: bool = True,
     dtype: Any = torch.float32,
+    custom_ops: Mapping[Any, CustomOpSpec] | Sequence[CustomOpSpec] | None = None,
+    custom_modules: Mapping[Any, CustomModuleSpec] | Sequence[CustomModuleSpec] | None = None,
+    enable_custom_ops: bool = True,
 ) -> dict[str, Any]:
     """Trace model on FakeTensorMode/meta without mutating caller model."""
     del warmup
     target_dtype = _parse_dtype(dtype)
-    try:
-        m_trace = copy.deepcopy(model).eval().to(device="meta", dtype=target_dtype)
-    except Exception:
-        m_trace = copy.deepcopy(model).eval()
+    m_trace = cast_module_for_meta(model, target_dtype)
 
     fwd_error = None
     cm = CostMeter()
     out_val: Any = None
-    with FakeTensorMode(allow_non_fake_inputs=True):
-        x = torch.empty(*input_shape, device="meta", dtype=target_dtype)
-        with cm, torch.no_grad():
-            try:
-                out_val = m_trace(x)
-            except Exception as exc:
-                fwd_error = repr(exc)[:240]
+    with meta_trace_guards(target_dtype), intercept_custom_ops(
+        m_trace, custom_ops=custom_ops, custom_modules=custom_modules, enabled=enable_custom_ops
+    ):
+        with FakeTensorMode(allow_non_fake_inputs=True):
+            x = torch.empty(*input_shape, device="meta", dtype=target_dtype)
+            with bind_active_tracer(cm), cm, torch.no_grad():
+                try:
+                    out_val = m_trace(x)
+                except Exception as exc:
+                    fwd_error = repr(exc)[:240]
 
-    if out_val is None and fwd_error is not None:
-        # Clean fallback in case custom module rejects FakeTensorMode nesting.
-        cm = CostMeter()
-        fwd_error = None
-        x_meta = torch.empty(*input_shape, device="meta", dtype=target_dtype)
-        with cm, torch.no_grad():
-            try:
-                out_val = m_trace(x_meta)
-            except Exception as exc:
-                fwd_error = repr(exc)[:240]
+        if out_val is None and fwd_error is not None:
+            # Clean fallback in case custom module rejects FakeTensorMode nesting.
+            cm = CostMeter()
+            fwd_error = None
+            x_meta = torch.empty(*input_shape, device="meta", dtype=target_dtype)
+            with bind_active_tracer(cm), cm, torch.no_grad():
+                try:
+                    out_val = m_trace(x_meta)
+                except Exception as exc:
+                    fwd_error = repr(exc)[:240]
 
     final_out_bytes = cm.mark_final_outputs(out_val)
     stages = cm.stages()
     per = cm.rec
     n_ops = cm.n_ops
     n_kernels = cm.n_kernels
+    serial_steps_list = cm.stage_serial_steps if len(cm.stage_serial_steps) == len(stages) else [1.0] * len(stages)
+    bwd_ratios_list = cm.stage_bwd_ratios if len(cm.stage_bwd_ratios) == len(stages) else [2.0] * len(stages)
     n_stages = max(1, len(stages)) if n_kernels > 0 else 0
 
     W_total = float(sum(w for w, _ in stages))
@@ -439,9 +668,20 @@ def analyze(
     tau_g = float(getattr(gpu, "tau_graph", 0.93e-6))
     tau_e = float(getattr(gpu, "tau_eager", gpu.t))
 
-    t_stage_fwd = sum(max(w / f_eff, q / bw, tau_g) for w, q in stages) if stages else 0.0
-    # Lower bound on backward: ~2x compute, ~2x traffic, at least same serial stage count.
-    t_stage_bwd = sum(max(2.0 * w / f_eff, 2.0 * q / bw, tau_g) for w, q in stages) if stages else 0.0
+    t_stage_fwd = (
+        sum(max(w / f_eff, q / bw, s_step * tau_g) for (w, q), s_step in zip(stages, serial_steps_list))
+        if stages
+        else 0.0
+    )
+    # Lower bound on backward: ~2x compute (or custom adjoint ratio), ~2x traffic, at least same serial stage count.
+    t_stage_bwd = (
+        sum(
+            max(b_ratio * w / f_eff, 2.0 * q / bw, s_step * tau_g)
+            for (w, q), s_step, b_ratio in zip(stages, serial_steps_list, bwd_ratios_list)
+        )
+        if stages
+        else 0.0
+    )
     t_stage_train = t_stage_fwd + t_stage_bwd
 
     t_abs_compute = W_total / f_eff
@@ -450,7 +690,7 @@ def analyze(
 
     t_compute = W_total / f_eff
     t_memory = Q_fused / bw
-    t_serial = n_stages * tau_g
+    t_serial = sum(serial_steps_list) * tau_g if stages else 0.0
     t_no_fusion = max(t_compute, Q_unfused / bw, n_kernels * tau_g)
     t_eager = t_stage_fwd + n_kernels * tau_e
 
@@ -491,6 +731,7 @@ def analyze(
         "T_eager_us": t_eager * 1e6,
         "fusion_gain_x": t_eager / max(t_stage_fwd, 1e-18),
         "top_ops": [(_short_op_name(k), v["count"]) for k, v in top],
+        "custom_ops_used": dict(cm.custom_ops_used),
         "rec": {k: dict(v) for k, v in per.items()},
         "stages": stages,
     }
@@ -532,6 +773,8 @@ def compare_models(
     names: list[str] | None = None,
     use: str = "stage_fwd",
     dtype: Any = torch.float32,
+    custom_ops: Mapping[Any, CustomOpSpec] | Sequence[CustomOpSpec] | None = None,
+    custom_modules: Mapping[Any, CustomModuleSpec] | Sequence[CustomModuleSpec] | None = None,
 ) -> list[dict[str, Any]]:
     """Trace multiple models and rank by requested floor key."""
     if isinstance(models, (list, tuple)):
@@ -548,7 +791,7 @@ def compare_models(
     sort_key = key_map.get(use, "T_stage_fwd_us")
     rows: list[dict[str, Any]] = []
     for name, m in models.items():
-        r = analyze(m, input_shape, gpu, quiet=True, dtype=dtype)
+        r = analyze(m, input_shape, gpu, quiet=True, dtype=dtype, custom_ops=custom_ops, custom_modules=custom_modules)
         r_row = dict(r)
         r_row["name"] = name
         r_row["sort_val"] = float(r[sort_key])

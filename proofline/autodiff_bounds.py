@@ -23,6 +23,16 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
+from .custom_ops import (
+    CustomModuleSpec,
+    CustomOpCost,
+    CustomOpSpec,
+    bind_active_tracer,
+    cast_module_for_meta,
+    intercept_custom_ops,
+    is_tracer_paused,
+    meta_trace_guards,
+)
 from .devices import GPU, GPU_PRESETS, _coarse_grid_size, dtype_bytes
 from . import meter as torch_meter
 
@@ -119,6 +129,7 @@ class _DAGTraceMeter(TorchDispatchMode):
         self.model_input_roots: set[int] = set()
         self.final_outputs_bytes: int = 0
         self.n_views: int = 0
+        self.custom_ops_used: dict[str, int] = {}
 
     def register_model_inputs(self, x: Any) -> None:
         for t in torch_meter._iter_tensors(x):
@@ -164,10 +175,105 @@ class _DAGTraceMeter(TorchDispatchMode):
         self.final_outputs_bytes = tot
         return float(tot)
 
+    def record_custom_op(self, cost: CustomOpCost, in_tensors: list[torch.Tensor], out: Any) -> None:
+        self.custom_ops_used[cost.name] = self.custom_ops_used.get(cost.name, 0) + 1
+        out_tensors = list(torch_meter._iter_tensors(out))
+        in_infos = [self._get_info(t) for t in in_tensors]
+
+        if cost.kernels == 0:
+            self.n_views += 1
+            if in_infos:
+                root_id, p_nid, _, is_p, is_min = in_infos[0]
+                for ot in out_tensors:
+                    oid = id(ot)
+                    self._live_tensors.append(ot)
+                    self._tinfo[oid] = (root_id, p_nid, torch_meter._tensor_nbytes(ot), is_p, is_min)
+            return
+
+        in_bytes_dedup: dict[int, int] = {}
+        parent_ids: list[int] = []
+        has_param = False
+        depends_only_on_raw_input = True
+        any_act_input = False
+
+        for root_id, p_nid, nb, is_p, is_min in in_infos:
+            in_bytes_dedup[root_id] = max(in_bytes_dedup.get(root_id, 0), nb)
+            if p_nid is not None and p_nid not in parent_ids:
+                parent_ids.append(p_nid)
+            if is_p:
+                has_param = True
+            else:
+                any_act_input = True
+                if not is_min:
+                    depends_only_on_raw_input = False
+
+        w_fwd = float(cost.flops_fwd)
+        q_in = float(cost.bytes_read) if cost.bytes_read is not None else float(sum(in_bytes_dedup.values()))
+        out_bytes = float(cost.bytes_write) if cost.bytes_write is not None else float(sum(torch_meter._tensor_nbytes(ot) for ot in out_tensors))
+        q_fwd = q_in + out_bytes
+        q_hk_fwd = float(cost.sram_hk_bytes_fwd) if cost.sram_hk_bytes_fwd is not None else q_fwd
+
+        req_grad_in = self.input_requires_grad or (any_act_input and not depends_only_on_raw_input)
+        req_grad_param = has_param
+        w_bwd_dx = float(cost.bwd_dx_ratio) * w_fwd if req_grad_in else 0.0
+        w_bwd_dw = float(cost.bwd_dw_ratio) * w_fwd if req_grad_param else 0.0
+        q_hk_bwd = (q_hk_fwd if req_grad_in else 0.0) + (q_hk_fwd if req_grad_param else 0.0)
+        if q_hk_bwd <= 0.0:
+            q_hk_bwd = q_fwd
+
+        act_save = float(sum(nb for _, _, nb, is_p, _ in in_infos if not is_p))
+        param_b = float(sum(nb for _, _, nb, is_p, _ in in_infos if is_p))
+        q_bwd_store = out_bytes * (2.0 if req_grad_in else 1.0) + act_save + (param_b if req_grad_param else 0.0)
+        q_bwd_remat = out_bytes * (2.0 if req_grad_in else 1.0) + (param_b if req_grad_param else 0.0)
+
+        node_attrs: dict[str, Any] = {
+            "is_custom_op": True,
+            "act_in_bytes": act_save,
+            "param_bytes": param_b,
+            "out_bytes": out_bytes,
+        }
+        act_in_roots = [root_id for root_id, _, _, is_p, _ in in_infos if not is_p]
+        if act_in_roots:
+            node_attrs["input_root_id"] = act_in_roots[0]
+        if cost.unit_flops is not None:
+            node_attrs["unit_flops"] = dict(cost.unit_flops)
+
+        nid = len(self.nodes)
+        self.nodes.append(
+            OpNode(
+                id=nid,
+                name=cost.name,
+                kind=cost.kind,
+                W_fwd=w_fwd,
+                W_bwd_dx=w_bwd_dx,
+                W_bwd_dw=w_bwd_dw,
+                Q_fwd=q_fwd,
+                Q_bwd_store=q_bwd_store,
+                Q_bwd_remat=q_bwd_remat,
+                Q_hk_fwd=q_hk_fwd,
+                Q_hk_bwd=q_hk_bwd,
+                act_save_bytes=act_save,
+                remat_flops=w_fwd,
+                tau_fwd=float(cost.serial_steps),
+                tau_bwd=float(cost.serial_steps) if (req_grad_in or req_grad_param) else 0.0,
+                parents=tuple(sorted(parent_ids)),
+                requires_grad_in=req_grad_in,
+                requires_grad_param=req_grad_param,
+                attrs=node_attrs,
+            )
+        )
+        for ot in out_tensors:
+            oid = id(ot)
+            self._live_tensors.append(ot)
+            self._tinfo[oid] = (oid, nid, torch_meter._tensor_nbytes(ot), False, False)
+
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}
-        out = func(*args, **kwargs)
+        if is_tracer_paused():
+            return func(*args, **kwargs)
         fname = str(func)
+        short = torch_meter._short_op_name(fname)
+        out = torch_meter._dispatch_with_complex_fallback(func, short, args, kwargs)
         kind = torch_meter._classify_op(fname)
         if kind == "prim":
             return out
@@ -228,6 +334,8 @@ class _DAGTraceMeter(TorchDispatchMode):
         node_attrs["act_in_bytes"] = float(sum(nb for _, _, nb, is_p, _ in in_infos if not is_p))
         node_attrs["param_bytes"] = float(sum(nb for _, _, nb, is_p, _ in in_infos if is_p))
         node_attrs["out_bytes"] = float(out_bytes)
+        if any(t.is_complex() for t in in_tensors) or any(t.is_complex() for t in out_tensors):
+            node_attrs["is_complex"] = True
 
         if kind == "sdpa" and len(in_tensors) >= 2:
             qt, kt = in_tensors[0], in_tensors[1]
@@ -355,6 +463,9 @@ def dag_from_torch_module(
     dtype: Any = torch.float32,
     gpu: GPU | None = None,
     input_requires_grad: bool = False,
+    custom_ops: Any = None,
+    custom_modules: Any = None,
+    enable_custom_ops: bool = True,
 ) -> ComputeDAG:
     """Build exact forward + reverse-mode AD DAG from any PyTorch nn.Module on meta/FakeTensor."""
     g = gpu or GPU_PRESETS["rtx5090_measured"]
@@ -362,10 +473,7 @@ def dag_from_torch_module(
     b_elem = dtype_bytes(target_dtype)
     ex_shape = tuple(example_input.shape) if torch.is_tensor(example_input) else tuple(example_input)
 
-    try:
-        m_trace = copy.deepcopy(model).eval().to(device="meta", dtype=target_dtype)
-    except Exception:
-        m_trace = copy.deepcopy(model).eval()
+    m_trace = cast_module_for_meta(model, target_dtype)
 
     hbm_fast_bytes = max(float(g.sram_bytes), float(g.sm_sram_bytes))
     meter = _DAGTraceMeter(sm_sram_bytes=hbm_fast_bytes, b_elem=b_elem, input_requires_grad=input_requires_grad)
@@ -373,22 +481,25 @@ def dag_from_torch_module(
 
     err = None
     out_val = None
-    with FakeTensorMode(allow_non_fake_inputs=True):
-        x = torch.empty(*ex_shape, device="meta", dtype=target_dtype)
-        meter.register_model_inputs(x)
-        with meter, torch.no_grad():
-            try:
-                out_val = m_trace(x)
-            except Exception as exc:
-                err = repr(exc)[:240]
+    with meta_trace_guards(target_dtype), intercept_custom_ops(
+        m_trace, custom_ops=custom_ops, custom_modules=custom_modules, enabled=enable_custom_ops
+    ):
+        with FakeTensorMode(allow_non_fake_inputs=True):
+            x = torch.empty(*ex_shape, device="meta", dtype=target_dtype)
+            meter.register_model_inputs(x)
+            with bind_active_tracer(meter), meter, torch.no_grad():
+                try:
+                    out_val = m_trace(x)
+                except Exception as exc:
+                    err = repr(exc)[:240]
 
-    if out_val is None and err is not None:
-        meter = _DAGTraceMeter(sm_sram_bytes=hbm_fast_bytes, b_elem=b_elem, input_requires_grad=input_requires_grad)
-        p_bytes = meter.register_params(m_trace)
-        x_m = torch.empty(*ex_shape, device="meta", dtype=target_dtype)
-        meter.register_model_inputs(x_m)
-        with meter, torch.no_grad():
-            out_val = m_trace(x_m)
+        if out_val is None and err is not None:
+            meter = _DAGTraceMeter(sm_sram_bytes=hbm_fast_bytes, b_elem=b_elem, input_requires_grad=input_requires_grad)
+            p_bytes = meter.register_params(m_trace)
+            x_m = torch.empty(*ex_shape, device="meta", dtype=target_dtype)
+            meter.register_model_inputs(x_m)
+            with bind_active_tracer(meter), meter, torch.no_grad():
+                out_val = m_trace(x_m)
 
     out_bytes = meter.finalize_outputs(out_val)
     in_bytes = float(sum(meter.ext_inputs_bytes.values()))
@@ -400,7 +511,11 @@ def dag_from_torch_module(
         param_bytes=p_bytes,
         input_bytes=in_bytes,
         output_bytes=out_bytes,
-        notes={"n_view_ops": meter.n_views, "trace_error": err},
+        notes={
+            "n_view_ops": meter.n_views,
+            "trace_error": err,
+            "custom_ops_used": dict(meter.custom_ops_used),
+        },
     )
 
 

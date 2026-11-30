@@ -43,6 +43,8 @@ _QUANT_ELIGIBLE_KINDS = ("gemm", "conv")
 
 def is_sensitive_op(name: str, kind: str) -> bool:
     """Return True if op must stay at high precision (>= bf16/fp32) and dense."""
+    if kind in ("fft", "ssm_scan"):
+        return True
     low = name.lower()
     if any(tok in low for tok in ("norm", "softmax", "embedding")):
         return True

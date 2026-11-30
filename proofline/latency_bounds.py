@@ -19,6 +19,7 @@ from typing import Any
 
 import torch
 
+from .custom_ops import cast_module_for_meta, meta_trace_guards
 from .devices import GPU_PRESETS
 from . import meter as torch_meter
 
@@ -36,6 +37,7 @@ VIEW_OPS = {
     "unflatten", "narrow", "slice", "chunk", "getitem", "split", "unbind",
     "squeeze", "unsqueeze", "select", "detach", "_to_copy", "to", "type_as",
     "t", "alias", "as_strided", "unfold",
+    "view_as_complex", "view_as_real", "real", "imag", "conj",
 }
 
 
@@ -192,16 +194,17 @@ def _trace_stages_fx(model: torch.nn.Module, example_input: torch.Tensor) -> lis
     import torch.fx as fx
     from torch.fx.passes.shape_prop import ShapeProp
 
-    m_work = copy.deepcopy(model).eval()
-    target_dtype = example_input.dtype if torch.is_tensor(example_input) else torch.float32
-    try:
-        m_work = m_work.to(device="meta", dtype=target_dtype)
-        ex_meta = torch.empty(example_input.shape, device="meta", dtype=target_dtype)
-    except Exception:
-        ex_meta = example_input.detach().cpu()
+    # Delegate complex-parameter models directly to FakeTensor CostMeter for exact complex FLOP/view accounting
+    if any(t.is_complex() for t in list(model.parameters()) + list(model.buffers())):
+        raise RuntimeError("Complex parameters/buffers use FakeTensor CostMeter")
 
-    graph = fx.symbolic_trace(m_work)
-    ShapeProp(graph).propagate(ex_meta)
+    target_dtype = example_input.dtype if torch.is_tensor(example_input) else torch.float32
+    m_work = cast_module_for_meta(model, target_dtype)
+    ex_meta = torch.empty(example_input.shape, device="meta", dtype=target_dtype)
+
+    with meta_trace_guards(target_dtype):
+        graph = fx.symbolic_trace(m_work)
+        ShapeProp(graph).propagate(ex_meta)
 
     node_root: dict[Any, Any] = {}
     stage_of: dict[Any, int | None] = {}
@@ -225,6 +228,9 @@ def _trace_stages_fx(model: torch.nn.Module, example_input: torch.Tensor) -> lis
             continue
         mod = modules.get(node.target) if node.op == "call_module" else None
         k = _kind(node, mod)
+        if k == "other" and node.op == "call_function":
+            # Custom autograd.Function / C++ ops in FX lack analytical FLOP rules; route to FakeTensor + custom_ops
+            raise RuntimeError(f"Opaque FX function node {node.target!r}; fallback to CostMeter")
         if k == "view":
             ins = node.all_input_nodes
             if ins:
@@ -363,6 +369,8 @@ def phase_report(
     peak_bandwidth: float | None = None,
     gpu: Any = None,
     dtype: Any = None,
+    custom_ops: Any = None,
+    custom_modules: Any = None,
 ) -> dict[str, Any]:
     """报告前向与训练一步的理论最短时延、瓶颈与算术强度。
 
@@ -377,11 +385,21 @@ def phase_report(
     trace_path = "fx"
     ex_tensor = torch.empty(ex_shape, device="meta", dtype=dt)
     try:
+        if custom_ops is not None or custom_modules is not None:
+            raise RuntimeError("Explicit custom_ops/custom_modules requested")
         stages = _trace_stages_fx(model, ex_tensor)
         q_min_io = 0.0
     except Exception:
         trace_path = "fake_tensor"
-        res = torch_meter.analyze(model, ex_shape, GPU_PRESETS["rtx5090_measured"], dtype=dt, quiet=True)
+        res = torch_meter.analyze(
+            model,
+            ex_shape,
+            GPU_PRESETS["rtx5090_measured"],
+            dtype=dt,
+            quiet=True,
+            custom_ops=custom_ops,
+            custom_modules=custom_modules,
+        )
         stages = [(float(w), float(q)) for w, q in res["stages"]]
         q_min_io = float(res["Q_min_io_MB"]) * 1e6
 

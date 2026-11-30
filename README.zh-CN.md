@@ -157,6 +157,28 @@ FP8(g128)+2:4  yes          20.54      19.53    14.604    2.00x serial   6 (norm
 [RewriteOpt] transformer_block T_base=30.69us -> T_rewrite=30.69us (1.00x) proven=True groups=16
 ```
 
+## 复数/频域算子与自定义 CUDA/Triton 扩展
+
+Proofline v0.6 原生支持复数/FFT 网络与第三方编译态 CUDA/Triton 扩展的纯 CPU 追踪，无需手工包裹业务模型：
+- **复数与 FFT 精确记账 + `meta` 上下文防护**：复数零拷贝视图（`view_as_complex`、`view_as_real`、`real`、`imag`、`conj`）计为 `0 FLOP` 与 `0 B`；自动按复数乘加倍率（复数乘法 `6x`、复数矩阵乘/卷积 `4x`）与 `torch.fft`（`rfft2`/`irfft2`/`fft2`）统计计算量和访存，并在 `meta` 设备上安全兼容 `torch.autocast(x.device.type, ...)` 与 `torch.cuda.device(x.device)`。
+- **黑盒 CUDA/Triton 扩展解析注册表**：内置常见融合扩展（`selective_scan_fn`、`mamba_chunk_scan_combined`、`cross_scan_fn`、`cross_merge_fn`、`flash_attn_func`）的解析代价规则，直接接入整网阶段融合与 Z3/Lean 4 DAG。自定义 C++/CUDA/Triton 算子可通过 Python API 或 `--custom-ops file.py:setup` 一键挂载：
+
+```python
+import torch
+from proofline import CustomOpCost, register_custom_op
+
+register_custom_op(
+    "my_fused_cuda_op",
+    meta_fn=lambda x, w: torch.empty_like(x),
+    cost_fn=lambda x, w, out=None: CustomOpCost(
+        name="my_fused_cuda_op",
+        kind="conv",
+        flops_fwd=float(36 * x.numel()),
+        kernels=1,
+    ),
+)
+```
+
 ## 机器核验下界证书与三层显式假设（Z3 + SymPy + Lean 4）
 
 Proofline 将纯 CPU 图追踪与**显式理想化 Roofline / 调度模型**下的机器核验绑定在一起。Z3 与 Lean 4 证明的是“在该组显式调度与硬件公理内部不存在更快的合法调度”，而不是对真实芯片微码、驱动或编译器实现做端到端语义验证。每份证书都显式依赖三层假设：

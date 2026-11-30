@@ -57,6 +57,14 @@ def _raw_unit_flops(node: OpNode) -> tuple[float, float, float]:
         return 0.0, 0.0, 0.0
 
     low = node.name.lower()
+    if node.kind == "fft":
+        return 0.0, 0.8 * w, 0.2 * w
+    if node.kind == "ssm_scan":
+        return 0.0, (8.0 / 9.0) * w, (1.0 / 9.0) * w
+    if node.attrs.get("is_complex"):
+        if any(tok in low for tok in _SFU_PURE_OPS) or low in ("polar", "angle"):
+            return 0.0, 0.5 * w, 0.5 * w
+        return 0.0, w, 0.0
     if node.kind in ("gemm", "conv"):
         if "sdpa" in low or "scaled_dot" in low:
             # SDPA: QK^T + PV on Tensor Cores, internal softmax on SFU+ALU

@@ -157,6 +157,28 @@ FP8(g128)+2:4  yes          20.54      19.53    14.604    2.00x serial   6 (norm
 [RewriteOpt] transformer_block T_base=30.69us -> T_rewrite=30.69us (1.00x) proven=True groups=16
 ```
 
+## Complex/Spectral Ops & Custom CUDA/Triton Extensions
+
+Proofline v0.6 natively traces complex/spectral models and compiled third-party CUDA/Triton kernels on CPU without manual model wrappers:
+- **Complex & FFT accounting + `meta` guards**: Zero-copy complex views (`view_as_complex`, `view_as_real`, `real`, `imag`, `conj`) incur `0 FLOP` and `0 B`; complex arithmetic (`6x` real FLOPs per complex multiply, `4x` per complex GEMM/Conv) and `torch.fft` (`rfft2`/`irfft2`/`fft2`) are accounted automatically across `fp32`/`bf16`/`fp16`, while `torch.autocast(x.device.type, ...)` and `torch.cuda.device(x.device)` idioms are safely guarded on `meta` tensors.
+- **Custom CUDA/Triton analytical registry**: Built-in handlers automatically intercept widely used opaque extensions (`selective_scan_fn`, `mamba_chunk_scan_combined`, `cross_scan_fn`, `cross_merge_fn`, `flash_attn_func`) as fused stages/DAG nodes. Register your own compiled C++/CUDA/Triton kernels via Python or `--custom-ops file.py:setup`:
+
+```python
+import torch
+from proofline import CustomOpCost, register_custom_op
+
+register_custom_op(
+    "my_fused_cuda_op",
+    meta_fn=lambda x, w: torch.empty_like(x),
+    cost_fn=lambda x, w, out=None: CustomOpCost(
+        name="my_fused_cuda_op",
+        kind="conv",
+        flops_fwd=float(36 * x.numel()),
+        kernels=1,
+    ),
+)
+```
+
 ## Machine-Checked Certificates & Explicit Assumptions (Z3 + SymPy + Lean 4)
 
 Proofline couples empirical CPU tracing with machine-checked certificates inside an **explicit idealized roofline and scheduling model**. These certificates verify arithmetic and logical consistency under the model's axioms—they do not independently verify real silicon microcode, driver behavior, or compiler passes. Every bound rests on three explicit assumption layers:
