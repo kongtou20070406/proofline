@@ -25,6 +25,37 @@ _ACTIVE_TRACER: contextvars.ContextVar[Any] = contextvars.ContextVar("proofline_
 _TRACER_PAUSED: contextvars.ContextVar[bool] = contextvars.ContextVar("proofline_tracer_paused", default=False)
 
 
+@dataclass(frozen=True)
+class DynamicTracePolicy:
+    """Fallback policy when meta tracing encounters data-dependent ops (.item(), nonzero, bool mask)."""
+
+    nonzero_ratio: float = 0.5
+    scalar_default: int | float | bool = 1
+
+
+_DYNAMIC_POLICY: contextvars.ContextVar[DynamicTracePolicy] = contextvars.ContextVar(
+    "proofline_dynamic_policy", default=DynamicTracePolicy()
+)
+
+
+@contextlib.contextmanager
+def dynamic_trace_context(
+    nonzero_ratio: float = 0.5,
+    scalar_default: int | float | bool = 1,
+) -> Iterator[DynamicTracePolicy]:
+    """Configure assumed selectivity ratio for data-dependent ops (`nonzero`, `where`, `.item()`) on meta."""
+    pol = DynamicTracePolicy(nonzero_ratio=max(0.0, min(1.0, float(nonzero_ratio))), scalar_default=scalar_default)
+    tok = _DYNAMIC_POLICY.set(pol)
+    try:
+        yield pol
+    finally:
+        _DYNAMIC_POLICY.reset(tok)
+
+
+def get_dynamic_trace_policy() -> DynamicTracePolicy:
+    return _DYNAMIC_POLICY.get()
+
+
 @contextlib.contextmanager
 def bind_active_tracer(tracer: Any) -> Iterator[Any]:
     tok = _ACTIVE_TRACER.set(tracer)
@@ -70,6 +101,8 @@ class CustomOpCost:
     bwd_dw_ratio: float = 0.5
     sram_hk_bytes_fwd: float | None = None
     unit_flops: dict[str, float] | None = None
+    is_builtin_aten: bool = False
+    extra_attrs: dict[str, Any] | None = None
 
 
 _CANONICAL_DECOMPOSE_REFS: contextvars.ContextVar[bool] = contextvars.ContextVar(
@@ -219,6 +252,51 @@ def _dedup_tensor_bytes(tensors: Sequence[torch.Tensor]) -> int:
     return sum(seen.values())
 
 
+def _is_int_shape(obj: Any) -> bool:
+    return isinstance(obj, (tuple, list)) and len(obj) > 0 and all(type(x) is int or isinstance(x, int) and not isinstance(x, bool) for x in obj)
+
+
+def _materialize_one_meta(item: Any, target_dtype: torch.dtype, complex_target: torch.dtype) -> Any:
+    if torch.is_tensor(item):
+        if item.is_complex():
+            dt = complex_target
+        elif item.is_floating_point():
+            dt = target_dtype
+        else:
+            dt = item.dtype
+        return torch.empty(item.shape, device="meta", dtype=dt)
+    if _is_int_shape(item):
+        return torch.empty(*item, device="meta", dtype=target_dtype)
+    if isinstance(item, tuple):
+        return tuple(_materialize_one_meta(v, target_dtype, complex_target) for v in item)
+    if isinstance(item, list):
+        return [_materialize_one_meta(v, target_dtype, complex_target) for v in item]
+    if isinstance(item, Mapping):
+        return {k: _materialize_one_meta(v, target_dtype, complex_target) for k, v in item.items()}
+    return item
+
+
+def materialize_meta_inputs(input_spec: Any, target_dtype: torch.dtype) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """Convert flexible `input_spec` (shape tuple, Tensor, multi-arg tuple/list, kwargs dict, or (args, kwargs)) onto meta."""
+    complex_target = torch.complex128 if target_dtype == torch.float64 else torch.complex64
+    if torch.is_tensor(input_spec) or _is_int_shape(input_spec):
+        return (_materialize_one_meta(input_spec, target_dtype, complex_target),), {}
+    if isinstance(input_spec, Mapping):
+        return (), {str(k): _materialize_one_meta(v, target_dtype, complex_target) for k, v in input_spec.items()}
+    if isinstance(input_spec, (tuple, list)):
+        if (
+            len(input_spec) == 2
+            and isinstance(input_spec[0], (tuple, list))
+            and not _is_int_shape(input_spec[0])
+            and isinstance(input_spec[1], Mapping)
+        ):
+            pos = tuple(_materialize_one_meta(v, target_dtype, complex_target) for v in input_spec[0])
+            kw = {str(k): _materialize_one_meta(v, target_dtype, complex_target) for k, v in input_spec[1].items()}
+            return pos, kw
+        return tuple(_materialize_one_meta(v, target_dtype, complex_target) for v in input_spec), {}
+    return (input_spec,), {}
+
+
 def cast_module_for_meta(model: nn.Module, target_dtype: torch.dtype) -> nn.Module:
     """Deep-copy a module onto meta device while preserving complex and integer dtypes safely.
 
@@ -228,7 +306,11 @@ def cast_module_for_meta(model: nn.Module, target_dtype: torch.dtype) -> nn.Modu
       (avoiding PyTorch's incomplete `ComplexHalf` meta kernels and never stripping imaginary parts);
     - Preserves integer/boolean index buffers untouched.
     """
-    m_copy = copy.deepcopy(model).eval()
+    m_src = getattr(model, "_orig_mod", model)
+    try:
+        m_copy = copy.deepcopy(model).eval()
+    except Exception:
+        m_copy = copy.deepcopy(m_src).eval()
     complex_target = torch.complex128 if target_dtype == torch.float64 else torch.complex64
 
     try:
@@ -324,9 +406,17 @@ def meta_trace_guards(target_dtype: torch.dtype = torch.float32) -> Iterator[Non
 
     orig_autocast_cls.__init__ = _patched_autocast_init  # type: ignore[method-assign]
     torch.cuda.device = _SafeCudaDeviceCtx  # type: ignore[assignment]
+    orig_sdpa = torch.nn.functional.scaled_dot_product_attention
+    sdpa_spec = _GLOBAL_CUSTOM_OPS.get("scaled_dot_product_attention")
+    if sdpa_spec is not None:
+        torch.nn.functional.scaled_dot_product_attention = _make_op_wrapper(sdpa_spec, orig_sdpa)  # type: ignore[assignment]
+    from .auto_custom import triton_meta_guard
+
     try:
-        yield
+        with triton_meta_guard():
+            yield
     finally:
+        torch.nn.functional.scaled_dot_product_attention = orig_sdpa  # type: ignore[assignment]
         orig_autocast_cls.__init__ = orig_autocast_init  # type: ignore[method-assign]
         torch.cuda.device = orig_cuda_device  # type: ignore[assignment]
 
@@ -547,6 +637,39 @@ def intercept_custom_ops(
         if any(k in mod_dict for k in by_name) or (by_obj_id and any(id(v) in by_obj_id for v in mod_dict.values())):
             _collect_globals(mod_dict)
 
+    from .auto_custom import make_auto_autograd_wrapper, make_auto_callable_wrapper
+
+    _SKIP_AUTO_FN_MODULES = (
+        "torch",
+        "builtins",
+        "typing",
+        "collections",
+        "math",
+        "functools",
+        "itertools",
+        "operator",
+        "copy",
+        "warnings",
+        "logging",
+        "os",
+        "sys",
+        "pathlib",
+        "dataclasses",
+        "enum",
+        "abc",
+        "re",
+        "json",
+        "time",
+        "contextlib",
+        "inspect",
+        "proofline",
+        "pytest",
+        "_pytest",
+        "z3",
+        "sympy",
+        "triton",
+    )
+
     patched_autograd_cls: set[type] = set()
     for gdict in candidate_globals:
         for key, val in list(gdict.items()):
@@ -563,14 +686,30 @@ def intercept_custom_ops(
                 gdict[key] = _make_op_wrapper(spec, val)
                 continue
 
-            # torch.autograd.Function subclass match (e.g. SelectiveScanCuda, _SelectiveScanOflex, CrossScanTritonF)
+            # torch.autograd.Function subclass match (explicit spec OR zero-config auto-synthesis!)
             if isinstance(val, type) and issubclass(val, torch.autograd.Function) and val is not torch.autograd.Function:
                 aspec = by_obj_id.get(id(val)) or by_name.get(key) or by_name.get(val.__name__)
-                if aspec is not None and val not in patched_autograd_cls:
-                    patched_autograd_cls.add(val)
-                    orig_apply = val.apply
-                    attr_patches.append((val, "apply", orig_apply))
-                    val.apply = _make_op_wrapper(aspec, orig_apply)  # type: ignore[method-assign]
+                if val not in patched_autograd_cls:
+                    if aspec is not None:
+                        patched_autograd_cls.add(val)
+                        orig_apply = val.apply
+                        attr_patches.append((val, "apply", orig_apply))
+                        val.apply = _make_op_wrapper(aspec, orig_apply)  # type: ignore[method-assign]
+                    elif not str(getattr(val, "__module__", "")).startswith("torch."):
+                        patched_autograd_cls.add(val)
+                        orig_apply = val.apply
+                        attr_patches.append((val, "apply", orig_apply))
+                        val.apply = make_auto_autograd_wrapper(val, orig_apply)  # type: ignore[method-assign]
+                continue
+
+            # Zero-config leaf Python wrapper around foreign CUDA/C++/pybind11 extension
+            if (
+                inspect.isfunction(val)
+                and not key.startswith("_")
+                and not str(getattr(val, "__module__", "")).startswith(_SKIP_AUTO_FN_MODULES)
+            ):
+                dict_patches.append((gdict, key, val))
+                gdict[key] = make_auto_callable_wrapper(val)
 
     for cell in candidate_cells:
         try:
@@ -587,6 +726,22 @@ def intercept_custom_ops(
         if cspec is not None and not isinstance(cval, type):
             attr_patches.append((cell, "cell_contents", cval))
             cell.cell_contents = _make_op_wrapper(cspec, cval)
+        elif isinstance(cval, type) and issubclass(cval, torch.autograd.Function) and cval is not torch.autograd.Function:
+            aspec = by_obj_id.get(id(cval)) or by_name.get(cval.__name__)
+            if cval not in patched_autograd_cls:
+                if aspec is not None:
+                    patched_autograd_cls.add(cval)
+                    orig_apply = cval.apply
+                    attr_patches.append((cval, "apply", orig_apply))
+                    cval.apply = _make_op_wrapper(aspec, orig_apply)  # type: ignore[method-assign]
+                elif not str(getattr(cval, "__module__", "")).startswith("torch."):
+                    patched_autograd_cls.add(cval)
+                    orig_apply = cval.apply
+                    attr_patches.append((cval, "apply", orig_apply))
+                    cval.apply = make_auto_autograd_wrapper(cval, orig_apply)  # type: ignore[method-assign]
+        elif inspect.isfunction(cval) and not str(getattr(cval, "__module__", "")).startswith(_SKIP_AUTO_FN_MODULES):
+            attr_patches.append((cell, "cell_contents", cval))
+            cell.cell_contents = make_auto_callable_wrapper(cval)
 
     try:
         yield
@@ -910,7 +1065,7 @@ def _flash_attn_cost(
         d_v = int(v.shape[-1]) if v is not None else d_head
     factor = 1.0 if causal else 2.0
     flops_tc = factor * float(b_sz * heads * n_q * n_kv * (d_head + d_v))
-    flops_sm = (0.5 if causal else 1.0) * float(5 * b_sz * heads * n_q * n_kv)
+    flops_sm = (0.5 if causal else 1.0) * float(6 * b_sz * heads * n_q * n_kv)
     flops = flops_tc + flops_sm
     in_ts = list(_iter_tensors((q, k, v)))
     out_ts = list(_iter_tensors(out))
@@ -925,10 +1080,330 @@ def _flash_attn_cost(
         bwd_dx_ratio=2.5,
         bwd_dw_ratio=0.0,
         unit_flops={"tensor": flops_tc, "alu": 0.4 * flops_sm, "sfu": 0.6 * flops_sm},
+        extra_attrs={"b_heads": b_sz * heads, "m": n_q, "n": n_kv, "d": d_head, "is_causal": causal},
+    )
+
+
+def _sdpa_meta(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attn_mask: torch.Tensor | None = None,
+    dropout_p: float = 0.0,
+    is_causal: bool = False,
+    scale: float | None = None,
+    enable_gqa: bool = False,
+) -> torch.Tensor:
+    del key, attn_mask, dropout_p, is_causal, scale, enable_gqa
+    out_shape = (*query.shape[:-1], value.shape[-1])
+    return torch.empty(out_shape, device=query.device, dtype=query.dtype)
+
+
+def _sdpa_cost(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attn_mask: torch.Tensor | None = None,
+    dropout_p: float = 0.0,
+    is_causal: bool = False,
+    scale: float | None = None,
+    enable_gqa: bool = False,
+    *,
+    out: Any = None,
+) -> CustomOpCost:
+    del dropout_p, scale, enable_gqa
+    b_heads = 1
+    for s in query.shape[:-2]:
+        b_heads *= int(s)
+    n_q = int(query.shape[-2])
+    d_qk = int(query.shape[-1])
+    n_kv = int(key.shape[-2])
+    d_v = int(value.shape[-1])
+    causal = bool(is_causal)
+
+    factor = 1.0 if causal else 2.0
+    flops_tc = factor * float(b_heads * n_q * n_kv * (d_qk + d_v))
+    flops_sm = (0.5 if causal else 1.0) * float(6 * b_heads * n_q * n_kv)
+    if attn_mask is not None:
+        flops_sm += float(b_heads * n_q * n_kv)
+    flops = flops_tc + flops_sm
+
+    in_ts = [t for t in (query, key, value, attn_mask) if torch.is_tensor(t)]
+    out_ts = list(_iter_tensors(out))
+    return CustomOpCost(
+        name="scaled_dot_product_attention",
+        kind="sdpa",
+        flops_fwd=flops,
+        bytes_read=_dedup_tensor_bytes(in_ts),
+        bytes_write=sum(_tensor_nbytes(t) for t in out_ts),
+        kernels=1,
+        serial_steps=1.0,
+        bwd_dx_ratio=2.5,
+        bwd_dw_ratio=0.0,
+        unit_flops={"tensor": flops_tc, "alu": 0.4 * flops_sm, "sfu": 0.6 * flops_sm},
+        is_builtin_aten=True,
+        extra_attrs={"b_heads": b_heads, "m": n_q, "n": n_kv, "d": d_qk, "is_causal": causal},
+    )
+
+
+def _dcn_output_hw(
+    h_in: int,
+    w_in: int,
+    kernel_h: int,
+    kernel_w: int,
+    stride_h: int,
+    stride_w: int,
+    pad_h: int,
+    pad_w: int,
+    dilation_h: int,
+    dilation_w: int,
+) -> tuple[int, int]:
+    h_out = (h_in + 2 * pad_h - (dilation_h * (kernel_h - 1) + 1)) // max(1, stride_h) + 1
+    w_out = (w_in + 2 * pad_w - (dilation_w * (kernel_w - 1) + 1)) // max(1, stride_w) + 1
+    return max(1, int(h_out)), max(1, int(w_out))
+
+
+def _dcnv4_meta(
+    input_t: torch.Tensor,
+    offset_mask: torch.Tensor,
+    kernel_h: int = 3,
+    kernel_w: int = 3,
+    stride_h: int = 1,
+    stride_w: int = 1,
+    pad_h: int = 1,
+    pad_w: int = 1,
+    dilation_h: int = 1,
+    dilation_w: int = 1,
+    group: int = 4,
+    group_channels: int | None = None,
+    offset_scale: float = 1.0,
+    im2col_step: int = 256,
+    remove_center: int | bool = 0,
+    *rest: Any,
+    **kwargs: Any,
+) -> torch.Tensor:
+    del group, group_channels, offset_scale, im2col_step, remove_center, rest, kwargs
+    b_sz = int(input_t.shape[0])
+    c_dim = int(input_t.shape[-1])
+    if input_t.dim() == 4:
+        h_out, w_out = _dcn_output_hw(
+            int(input_t.shape[1]),
+            int(input_t.shape[2]),
+            int(kernel_h),
+            int(kernel_w),
+            int(stride_h),
+            int(stride_w),
+            int(pad_h),
+            int(pad_w),
+            int(dilation_h),
+            int(dilation_w),
+        )
+        return torch.empty((b_sz, h_out, w_out, c_dim), device=input_t.device, dtype=input_t.dtype)
+    l_out = int(offset_mask.shape[1]) if offset_mask.dim() == 3 else int(offset_mask.shape[1] * offset_mask.shape[2])
+    return torch.empty((b_sz, l_out, c_dim), device=input_t.device, dtype=input_t.dtype)
+
+
+def _dcnv4_cost(
+    input_t: torch.Tensor,
+    offset_mask: torch.Tensor,
+    kernel_h: int = 3,
+    kernel_w: int = 3,
+    stride_h: int = 1,
+    stride_w: int = 1,
+    pad_h: int = 1,
+    pad_w: int = 1,
+    dilation_h: int = 1,
+    dilation_w: int = 1,
+    group: int = 4,
+    group_channels: int | None = None,
+    offset_scale: float = 1.0,
+    im2col_step: int = 256,
+    remove_center: int | bool = 0,
+    *rest: Any,
+    out: Any = None,
+    **kwargs: Any,
+) -> CustomOpCost:
+    del stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w, group_channels, offset_scale, im2col_step, rest, kwargs
+    b_sz = int(input_t.shape[0])
+    c_dim = int(input_t.shape[-1])
+    out_t = out if torch.is_tensor(out) else input_t
+    l_out = int(out_t.numel() // max(1, b_sz * c_dim))
+    g = max(1, int(group))
+    k_pts = max(1, int(kernel_h) * int(kernel_w) - (1 if bool(remove_center) else 0))
+    # DCNv4 fused kernel: 4-corner bilinear interp (7 FLOPs/ch) + unbounded scalar modulation MAC (2 FLOPs/ch)
+    # + 2D sampling coordinate & bilinear weight arithmetic (10 FLOPs/group/point), all on vector ALU (no softmax).
+    flops = float(b_sz * l_out * k_pts * (9 * c_dim + 10 * g))
+    q_read = _dedup_tensor_bytes([input_t, offset_mask])
+    q_write = _tensor_nbytes(out_t)
+    return CustomOpCost(
+        name="dcnv4_func",
+        kind="deform_conv",
+        flops_fwd=flops,
+        bytes_read=q_read,
+        bytes_write=q_write,
+        kernels=1,
+        serial_steps=1.0,
+        bwd_dx_ratio=2.5,
+        bwd_dw_ratio=0.0,
+        unit_flops={"tensor": 0.0, "alu": flops, "sfu": 0.0},
+    )
+
+
+def _dcnv3_meta(
+    input_t: torch.Tensor,
+    offset: torch.Tensor,
+    mask: torch.Tensor,
+    kernel_h: int = 3,
+    kernel_w: int = 3,
+    stride_h: int = 1,
+    stride_w: int = 1,
+    pad_h: int = 1,
+    pad_w: int = 1,
+    dilation_h: int = 1,
+    dilation_w: int = 1,
+    group: int = 4,
+    group_channels: int | None = None,
+    offset_scale: float = 1.0,
+    im2col_step: int = 64,
+    remove_center: int | bool = 0,
+    *rest: Any,
+    **kwargs: Any,
+) -> torch.Tensor:
+    del mask
+    return _dcnv4_meta(
+        input_t,
+        offset,
+        kernel_h,
+        kernel_w,
+        stride_h,
+        stride_w,
+        pad_h,
+        pad_w,
+        dilation_h,
+        dilation_w,
+        group,
+        group_channels,
+        offset_scale,
+        im2col_step,
+        remove_center,
+        *rest,
+        **kwargs,
+    )
+
+
+def _dcnv3_cost(
+    input_t: torch.Tensor,
+    offset: torch.Tensor,
+    mask: torch.Tensor,
+    kernel_h: int = 3,
+    kernel_w: int = 3,
+    stride_h: int = 1,
+    stride_w: int = 1,
+    pad_h: int = 1,
+    pad_w: int = 1,
+    dilation_h: int = 1,
+    dilation_w: int = 1,
+    group: int = 4,
+    group_channels: int | None = None,
+    offset_scale: float = 1.0,
+    im2col_step: int = 64,
+    remove_center: int | bool = 0,
+    *rest: Any,
+    out: Any = None,
+    **kwargs: Any,
+) -> CustomOpCost:
+    del stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w, group_channels, offset_scale, im2col_step, rest, kwargs
+    b_sz = int(input_t.shape[0])
+    c_dim = int(input_t.shape[-1])
+    out_t = out if torch.is_tensor(out) else input_t
+    l_out = int(out_t.numel() // max(1, b_sz * c_dim))
+    g = max(1, int(group))
+    k_pts = max(1, int(kernel_h) * int(kernel_w) - (1 if bool(remove_center) else 0))
+    flops_alu = float(b_sz * l_out * k_pts * (9 * c_dim + 10 * g))
+    q_read = _dedup_tensor_bytes([input_t, offset, mask])
+    q_write = _tensor_nbytes(out_t)
+    return CustomOpCost(
+        name="dcnv3_func",
+        kind="deform_conv",
+        flops_fwd=flops_alu,
+        bytes_read=q_read,
+        bytes_write=q_write,
+        kernels=1,
+        serial_steps=1.0,
+        bwd_dx_ratio=2.5,
+        bwd_dw_ratio=0.0,
+        unit_flops={"tensor": 0.0, "alu": flops_alu, "sfu": 0.0},
+    )
+
+
+def _ms_deform_attn_meta(
+    value: torch.Tensor,
+    value_spatial_shapes: Any,
+    value_level_start_index: Any = None,
+    sampling_loc_or_packed: torch.Tensor | None = None,
+    attn_weight: torch.Tensor | None = None,
+    *rest: Any,
+    **kwargs: Any,
+) -> torch.Tensor:
+    del value_spatial_shapes, value_level_start_index, attn_weight, rest, kwargs
+    # value: (B, S_in, M_heads, D_head), sampling_loc_or_packed: (B, L_q, M_heads, ...)
+    b_sz = int(value.shape[0])
+    m_heads = int(value.shape[2])
+    d_head = int(value.shape[3])
+    l_q = int(sampling_loc_or_packed.shape[1]) if torch.is_tensor(sampling_loc_or_packed) else int(value.shape[1])
+    if attn_weight is None and torch.is_tensor(sampling_loc_or_packed) and sampling_loc_or_packed.dim() == 4:
+        # FlashDeformAttnFunction returns (B, L_q, M_heads * D_head)
+        return torch.empty((b_sz, l_q, m_heads * d_head), device=value.device, dtype=value.dtype)
+    return torch.empty((b_sz, l_q, m_heads * d_head), device=value.device, dtype=value.dtype)
+
+
+def _ms_deform_attn_cost(
+    value: torch.Tensor,
+    value_spatial_shapes: Any,
+    value_level_start_index: Any = None,
+    sampling_loc_or_packed: torch.Tensor | None = None,
+    attn_weight: torch.Tensor | None = None,
+    *rest: Any,
+    out: Any = None,
+    **kwargs: Any,
+) -> CustomOpCost:
+    del rest, kwargs
+    b_sz, _, m_heads, d_head = (int(s) for s in value.shape)
+    c_dim = m_heads * d_head
+    l_q = int(sampling_loc_or_packed.shape[1]) if torch.is_tensor(sampling_loc_or_packed) else int(value.shape[1])
+    if torch.is_tensor(attn_weight) and attn_weight.dim() >= 5:
+        total_pts = int(attn_weight.shape[3]) * int(attn_weight.shape[4])
+    elif torch.is_tensor(sampling_loc_or_packed) and sampling_loc_or_packed.dim() == 6:
+        total_pts = int(sampling_loc_or_packed.shape[3]) * int(sampling_loc_or_packed.shape[4])
+    elif torch.is_tensor(sampling_loc_or_packed) and sampling_loc_or_packed.dim() == 4:
+        # FlashDeformAttn packed (B, L_q, M, L * K * 3)
+        total_pts = max(1, int(sampling_loc_or_packed.shape[-1]) // 3)
+    else:
+        total_pts = 16
+    flops = float(b_sz * l_q * total_pts * (9 * c_dim + 10 * m_heads))
+    in_ts = [t for t in _iter_tensors((value, value_spatial_shapes, value_level_start_index, sampling_loc_or_packed, attn_weight))]
+    out_ts = list(_iter_tensors(out))
+    return CustomOpCost(
+        name="ms_deform_attn_func",
+        kind="deform_conv",
+        flops_fwd=flops,
+        bytes_read=_dedup_tensor_bytes(in_ts),
+        bytes_write=sum(_tensor_nbytes(t) for t in out_ts),
+        kernels=1,
+        serial_steps=1.0,
+        bwd_dx_ratio=2.5,
+        bwd_dw_ratio=0.0,
+        unit_flops={"tensor": 0.0, "alu": flops, "sfu": 0.0},
     )
 
 
 def _register_builtin_ops() -> None:
+    register_custom_op(
+        "scaled_dot_product_attention",
+        meta_fn=_sdpa_meta,
+        cost_fn=_sdpa_cost,
+        match_names=("scaled_dot_product_attention",),
+    )
     register_custom_op(
         "selective_scan_fn",
         meta_fn=_selective_scan_meta,
@@ -969,6 +1444,30 @@ def _register_builtin_ops() -> None:
         meta_fn=_flash_attn_meta,
         cost_fn=_flash_attn_cost,
         match_names=("flash_attn_func", "flash_attn_qkvpacked_func", "FlashAttnFunc", "FlashAttnQKVPackedFunc"),
+    )
+    register_custom_op(
+        "dcnv4_func",
+        meta_fn=_dcnv4_meta,
+        cost_fn=_dcnv4_cost,
+        match_names=("dcnv4_func", "DCNv4Function", "dcnv4_forward", "dcnv4_core_pytorch"),
+    )
+    register_custom_op(
+        "dcnv3_func",
+        meta_fn=_dcnv3_meta,
+        cost_fn=_dcnv3_cost,
+        match_names=("dcnv3_func", "DCNv3Function", "dcnv3_forward", "dcnv3_core_pytorch"),
+    )
+    register_custom_op(
+        "ms_deform_attn_func",
+        meta_fn=_ms_deform_attn_meta,
+        cost_fn=_ms_deform_attn_cost,
+        match_names=(
+            "ms_deform_attn_func",
+            "MSDeformAttnFunction",
+            "FlashDeformAttnFunction",
+            "ms_deform_attn_core_pytorch",
+            "flash_deform_attn",
+        ),
     )
 
 

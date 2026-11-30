@@ -31,6 +31,7 @@ from .custom_ops import (
     cast_module_for_meta,
     intercept_custom_ops,
     is_tracer_paused,
+    materialize_meta_inputs,
     meta_trace_guards,
 )
 from .devices import GPU, GPU_PRESETS, _coarse_grid_size, dtype_bytes
@@ -130,6 +131,8 @@ class _DAGTraceMeter(TorchDispatchMode):
         self.final_outputs_bytes: int = 0
         self.n_views: int = 0
         self.custom_ops_used: dict[str, int] = {}
+        self.dynamic_ops_used: dict[str, int] = {}
+        self.auto_inferred_ops: dict[str, str] = {}
 
     def register_model_inputs(self, x: Any) -> None:
         for t in torch_meter._iter_tensors(x):
@@ -176,7 +179,8 @@ class _DAGTraceMeter(TorchDispatchMode):
         return float(tot)
 
     def record_custom_op(self, cost: CustomOpCost, in_tensors: list[torch.Tensor], out: Any) -> None:
-        self.custom_ops_used[cost.name] = self.custom_ops_used.get(cost.name, 0) + 1
+        if not cost.is_builtin_aten:
+            self.custom_ops_used[cost.name] = self.custom_ops_used.get(cost.name, 0) + 1
         out_tensors = list(torch_meter._iter_tensors(out))
         in_infos = [self._get_info(t) for t in in_tensors]
 
@@ -211,7 +215,22 @@ class _DAGTraceMeter(TorchDispatchMode):
         q_in = float(cost.bytes_read) if cost.bytes_read is not None else float(sum(in_bytes_dedup.values()))
         out_bytes = float(cost.bytes_write) if cost.bytes_write is not None else float(sum(torch_meter._tensor_nbytes(ot) for ot in out_tensors))
         q_fwd = q_in + out_bytes
-        q_hk_fwd = float(cost.sram_hk_bytes_fwd) if cost.sram_hk_bytes_fwd is not None else q_fwd
+        if cost.sram_hk_bytes_fwd is not None:
+            q_hk_fwd = float(cost.sram_hk_bytes_fwd)
+        elif cost.kind == "sdpa" and cost.extra_attrs:
+            ea = cost.extra_attrs
+            q_hk_fwd = _hong_kung_sdpa_io(
+                int(ea.get("b_heads", 1)),
+                int(ea.get("m", 1)),
+                int(ea.get("n", 1)),
+                int(ea.get("d", 64)),
+                self.b_elem,
+                q_fwd,
+                self.sm_sram_bytes,
+                bool(ea.get("is_causal", False)),
+            )
+        else:
+            q_hk_fwd = q_fwd
 
         req_grad_in = self.input_requires_grad or (any_act_input and not depends_only_on_raw_input)
         req_grad_param = has_param
@@ -227,11 +246,13 @@ class _DAGTraceMeter(TorchDispatchMode):
         q_bwd_remat = out_bytes * (2.0 if req_grad_in else 1.0) + (param_b if req_grad_param else 0.0)
 
         node_attrs: dict[str, Any] = {
-            "is_custom_op": True,
+            "is_custom_op": not cost.is_builtin_aten,
             "act_in_bytes": act_save,
             "param_bytes": param_b,
             "out_bytes": out_bytes,
         }
+        if cost.extra_attrs:
+            node_attrs.update(cost.extra_attrs)
         act_in_roots = [root_id for root_id, _, _, is_p, _ in in_infos if not is_p]
         if act_in_roots:
             node_attrs["input_root_id"] = act_in_roots[0]
@@ -273,7 +294,9 @@ class _DAGTraceMeter(TorchDispatchMode):
             return func(*args, **kwargs)
         fname = str(func)
         short = torch_meter._short_op_name(fname)
-        out = torch_meter._dispatch_with_complex_fallback(func, short, args, kwargs)
+        out, handled_custom = torch_meter._dispatch_or_auto_synthesize(self, func, fname, short, args, kwargs)
+        if handled_custom:
+            return out
         kind = torch_meter._classify_op(fname)
         if kind == "prim":
             return out
@@ -294,6 +317,12 @@ class _DAGTraceMeter(TorchDispatchMode):
 
         short = torch_meter._short_op_name(fname)
         w_fwd = float(torch_meter._op_flops(fname, kind, args, kwargs, out))
+        if kind == "embedding" and len(in_tensors) >= 2:
+            w_t, idx_t = in_tensors[0], in_tensors[1]
+            emb_dim = int(w_t.shape[-1]) if w_t.dim() >= 2 else 1
+            gathered_b = min(torch_meter._tensor_nbytes(w_t), int(idx_t.numel()) * emb_dim * int(w_t.element_size()))
+            r0 = in_infos[0]
+            in_infos = [(r0[0], r0[1], gathered_b, r0[3], r0[4]), *in_infos[1:]]
         in_bytes_dedup: dict[int, int] = {}
         parent_ids: list[int] = []
         has_param = False
@@ -471,7 +500,6 @@ def dag_from_torch_module(
     g = gpu or GPU_PRESETS["rtx5090_measured"]
     target_dtype = torch_meter._parse_dtype(dtype)
     b_elem = dtype_bytes(target_dtype)
-    ex_shape = tuple(example_input.shape) if torch.is_tensor(example_input) else tuple(example_input)
 
     m_trace = cast_module_for_meta(model, target_dtype)
 
@@ -485,21 +513,21 @@ def dag_from_torch_module(
         m_trace, custom_ops=custom_ops, custom_modules=custom_modules, enabled=enable_custom_ops
     ):
         with FakeTensorMode(allow_non_fake_inputs=True):
-            x = torch.empty(*ex_shape, device="meta", dtype=target_dtype)
-            meter.register_model_inputs(x)
+            pos_in, kw_in = materialize_meta_inputs(example_input, target_dtype)
+            meter.register_model_inputs((pos_in, kw_in))
             with bind_active_tracer(meter), meter, torch.no_grad():
                 try:
-                    out_val = m_trace(x)
+                    out_val = m_trace(*pos_in, **kw_in)
                 except Exception as exc:
                     err = repr(exc)[:240]
 
         if out_val is None and err is not None:
             meter = _DAGTraceMeter(sm_sram_bytes=hbm_fast_bytes, b_elem=b_elem, input_requires_grad=input_requires_grad)
             p_bytes = meter.register_params(m_trace)
-            x_m = torch.empty(*ex_shape, device="meta", dtype=target_dtype)
-            meter.register_model_inputs(x_m)
+            pos_m, kw_m = materialize_meta_inputs(example_input, target_dtype)
+            meter.register_model_inputs((pos_m, kw_m))
             with bind_active_tracer(meter), meter, torch.no_grad():
-                out_val = m_trace(x_m)
+                out_val = m_trace(*pos_m, **kw_m)
 
     out_bytes = meter.finalize_outputs(out_val)
     in_bytes = float(sum(meter.ext_inputs_bytes.values()))
@@ -515,6 +543,8 @@ def dag_from_torch_module(
             "n_view_ops": meter.n_views,
             "trace_error": err,
             "custom_ops_used": dict(meter.custom_ops_used),
+            "auto_inferred_ops": dict(meter.auto_inferred_ops),
+            "dynamic_ops_used": dict(meter.dynamic_ops_used),
         },
     )
 

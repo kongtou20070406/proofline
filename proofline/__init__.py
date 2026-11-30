@@ -20,6 +20,8 @@ from .custom_ops import (
     CustomModuleSpec,
     CustomOpCost,
     CustomOpSpec,
+    DynamicTracePolicy,
+    dynamic_trace_context,
     intercept_custom_ops,
     list_custom_ops,
     register_custom_module,
@@ -30,6 +32,19 @@ from .custom_ops import (
 from .devices import GPU, GPU_PRESETS, Cost, DeviceSpec, bound_by, dtype_bytes, score
 from .graph_rewrites import RewriteGroup, RewriteVariant, enumerate_rewrite_candidates
 from .latency_bounds import phase_report, print_phase_report, trace_stages
+from .llm_moe import (
+    LLMConfig,
+    LLMQuantSpec,
+    MoELayerConfig,
+    analyze_llm_generation,
+    analyze_moe_routing_bounds,
+    emit_llm_trajectory_lean4_certificate,
+    llm_config_from_module,
+    llm_quantization_sweep,
+    prove_llm_trajectory_z3,
+    prove_moe_routing_bounds_z3,
+    trace_dynamic_module_bounds,
+)
 from .meter import analyze, compare_models, print_compare
 from .microarch import (
     compare_hardware,
@@ -40,7 +55,7 @@ from .microarch import (
 )
 from .precision import PrecisionSpec, precision_sweep, print_precision_sweep
 
-__version__ = "0.7.0"
+__version__ = "0.9.0"
 
 __all__ = [
     "__version__",
@@ -56,12 +71,25 @@ __all__ = [
     "CustomOpCost",
     "CustomOpSpec",
     "CustomModuleSpec",
+    "DynamicTracePolicy",
+    "dynamic_trace_context",
     "register_custom_op",
     "unregister_custom_op",
     "list_custom_ops",
     "register_custom_module",
     "unregister_custom_module",
     "intercept_custom_ops",
+    "LLMConfig",
+    "LLMQuantSpec",
+    "MoELayerConfig",
+    "llm_config_from_module",
+    "analyze_llm_generation",
+    "llm_quantization_sweep",
+    "analyze_moe_routing_bounds",
+    "trace_dynamic_module_bounds",
+    "prove_llm_trajectory_z3",
+    "prove_moe_routing_bounds_z3",
+    "emit_llm_trajectory_lean4_certificate",
     "score",
     "bound_by",
     "dtype_bytes",

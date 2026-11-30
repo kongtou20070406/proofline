@@ -19,7 +19,7 @@ from typing import Any
 
 import torch
 
-from .custom_ops import cast_module_for_meta, meta_trace_guards
+from .custom_ops import cast_module_for_meta, materialize_meta_inputs, meta_trace_guards
 from .devices import GPU_PRESETS
 from . import meter as torch_meter
 
@@ -145,6 +145,8 @@ def _module_flops(node: Any, mod: torch.nn.Module) -> float:
         ks = 1
         for v in mod.kernel_size:
             ks *= int(v)
+        if getattr(mod, "transposed", False):
+            return float(2 * _numel(x) * ks * (mod.out_channels // mod.groups))
         return float(2 * out_el * ks * (mod.in_channels // mod.groups))
     if isinstance(mod, (nn.LayerNorm, nn.GroupNorm, nn.modules.batchnorm._BatchNorm, nn.Softmax)):
         return float(6 * _numel(x))
@@ -300,23 +302,22 @@ def _resolve_machine(
     gpu: Any = None,
     dtype: Any = None,
     min_kernel: float = MIN_KERNEL,
-) -> tuple[float, float, float, torch.dtype, tuple[int, ...]]:
-    ex_shape = tuple(example_input.shape) if torch.is_tensor(example_input) else tuple(example_input)
+) -> tuple[float, float, float, torch.dtype, Any]:
     if dtype is not None:
         dt = torch_meter._parse_dtype(dtype)
-    elif torch.is_tensor(example_input):
+    elif torch.is_tensor(example_input) and example_input.is_floating_point():
         dt = example_input.dtype
     else:
         dt = torch.float32
 
     if peak_flops is not None and peak_bandwidth is not None:
-        return float(peak_flops), float(peak_bandwidth), float(min_kernel), dt, ex_shape
+        return float(peak_flops), float(peak_bandwidth), float(min_kernel), dt, example_input
 
     g = gpu or GPU_PRESETS["rtx5090_measured"]
     f_eff = float(peak_flops) if peak_flops is not None else float(g.peak_flops(dt))
     bw = float(peak_bandwidth) if peak_bandwidth is not None else float(g.BW)
     tau_g = float(getattr(g, "tau_graph", min_kernel))
-    return f_eff, bw, tau_g, dt, ex_shape
+    return f_eff, bw, tau_g, dt, example_input
 
 
 def theoretical_min(
@@ -383,11 +384,12 @@ def phase_report(
     )
 
     trace_path = "fx"
-    ex_tensor = torch.empty(ex_shape, device="meta", dtype=dt)
+    pos_ex, kw_ex = materialize_meta_inputs(ex_shape, dt)
+    ex_tensors = list(torch_meter._iter_tensors((pos_ex, kw_ex)))
     try:
-        if custom_ops is not None or custom_modules is not None:
-            raise RuntimeError("Explicit custom_ops/custom_modules requested")
-        stages = _trace_stages_fx(model, ex_tensor)
+        if custom_ops is not None or custom_modules is not None or len(pos_ex) != 1 or kw_ex:
+            raise RuntimeError("Multi-input or custom_ops/custom_modules uses FakeTensor CostMeter")
+        stages = _trace_stages_fx(model, pos_ex[0])
         q_min_io = 0.0
     except Exception:
         trace_path = "fake_tensor"
@@ -409,8 +411,9 @@ def phase_report(
 
     W_tot = sum(w for w, _ in stages)
     Q_tot = sum(q for _, q in stages)
-    in_out = 2.0 * ex_tensor.numel() * ex_tensor.element_size()
-    param_bytes_dt = sum(int(p.numel()) for p in model.parameters()) * float(ex_tensor.element_size())
+    in_out = 2.0 * sum(float(t.numel() * t.element_size()) for t in ex_tensors)
+    elem_sz = float(torch.empty(1, device="meta", dtype=dt).element_size())
+    param_bytes_dt = sum(int(p.numel()) for p in model.parameters()) * elem_sz
     if q_min_io <= 0.0:
         param_bytes = sum(int(p.numel()) * int(p.element_size()) for p in model.parameters())
         q_min_io = in_out + param_bytes

@@ -40,6 +40,10 @@ def _dtype_key(dtype: Any) -> str:
         return "bf16"
     if s in ("fp8", "float8", "float8_e4m3fn", "float8_e5m2", "fp8_e4m3", "fp8_e5m2"):
         return "fp8"
+    if s in ("w8a16", "int8_w8a16", "fp8_w8a16"):
+        return "w8a16"
+    if s in ("w4a16", "awq", "gptq", "nf4_w4a16", "int4_w4a16"):
+        return "w4a16"
     if s in ("int8", "qint8", "uint8"):
         return "int8"
     if s in ("int4", "uint4", "fp4", "nf4"):
@@ -53,9 +57,9 @@ def dtype_bytes(dtype: Any) -> float:
         return 8
     if k in ("fp32", "tf32"):
         return 4
-    if k in ("fp8", "int8"):
+    if k in ("fp8", "int8", "w8a16"):
         return 1
-    if k == "int4":
+    if k in ("int4", "w4a16"):
         return 0.5
     return 2
 
@@ -127,6 +131,9 @@ class GPU:
             base = self.F_int8 if self.F_int8 is not None else (self.F_fp8 if self.F_fp8 is not None else self.F * 2.0)
         elif k == "int4":
             base = self.F_fp4 if self.F_fp4 is not None else (self.F_fp8 * 2.0 if self.F_fp8 is not None else self.F * 4.0)
+        elif k in ("w8a16", "w4a16"):
+            # Weight-only quantization: weights read at 1B / 0.5B from HBM, dequantized in registers onto BF16/FP16 Tensor Cores
+            base = self.F
         else:
             base = self.F
         if sparse_24 and k not in ("fp32", "fp64"):

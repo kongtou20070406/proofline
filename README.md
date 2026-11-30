@@ -157,11 +157,14 @@ FP8(g128)+2:4  yes          20.54      19.53    14.604    2.00x serial   6 (norm
 [RewriteOpt] transformer_block T_base=30.69us -> T_rewrite=30.69us (1.00x) proven=True groups=16
 ```
 
-## Complex/Spectral Ops & Custom CUDA/Triton Extensions
+## Complex/Spectral Ops & Zero-Config Custom CUDA/Triton Synthesis
 
-Proofline v0.6 natively traces complex/spectral models and compiled third-party CUDA/Triton kernels on CPU without manual model wrappers:
-- **Complex & FFT accounting + `meta` guards**: Zero-copy complex views (`view_as_complex`, `view_as_real`, `real`, `imag`, `conj`) incur `0 FLOP` and `0 B`; complex arithmetic (`6x` real FLOPs per complex multiply, `4x` per complex GEMM/Conv) and `torch.fft` (`rfft2`/`irfft2`/`fft2`) are accounted automatically across `fp32`/`bf16`/`fp16`, while `torch.autocast(x.device.type, ...)` and `torch.cuda.device(x.device)` idioms are safely guarded on `meta` tensors.
-- **Custom CUDA/Triton analytical registry**: Built-in handlers automatically intercept widely used opaque extensions (`selective_scan_fn`, `mamba_chunk_scan_combined`, `cross_scan_fn`, `cross_merge_fn`, `flash_attn_func`) as fused stages/DAG nodes. Register your own compiled C++/CUDA/Triton kernels via Python or `--custom-ops file.py:setup`:
+Proofline v0.9 traces complex/spectral models and arbitrary unseen third-party `@triton.jit`, `torch.autograd.Function`, and `TORCH_LIBRARY` C++/CUDA extensions on CPU **without requiring manual registration**:
+- **Zero-registration automatic custom-op inference (`proofline/auto_custom.py`)**:
+  1. **`@triton.jit` / `@triton.autotune`**: Automatically intercepts `KernelInterface.__getitem__`, parses the kernel's Python AST (`tl.load`, `tl.store`, `tl.dot`, loops) and `grid(META)` launch dimensions, binds pre-allocated `meta` output tensors, and computes compulsory HBM traffic plus Tensor Core / ALU / SFU FLOPs.
+  2. **Unseen `torch.autograd.Function` & leaf CUDA wrappers**: Tries native execution first; when an uncompiled or CUDA-only extension fails on `meta`, automatically discovers any sibling pure-PyTorch reference (`*_ref`, `*_pytorch`, `*_core_pytorch`, `*_naive`) for exact shapes and FLOPs with 1-kernel fused HBM I/O, or synthesizes spatial/contraction/attention shapes and costs from `forward`'s signature.
+  3. **Unseen `torch.ops.<ns>.<op>` (`TORCH_LIBRARY`)**: Automatically synthesizes `meta` outputs and fused Roofline costs from `func._schema` when a `Meta` kernel is absent.
+- **Built-in exact handlers & `meta` guards**: Pre-calibrated analytical models for `DCNv4Function`, `DCNv3Function`, `MSDeformAttnFunction` / `FlashDeformAttnFunction`, `torchvision.ops.deform_conv2d`, `selective_scan_fn`, `mamba_chunk_scan_combined`, `cross_scan_fn`, `cross_merge_fn`, `flash_attn_func`, and `F.scaled_dot_product_attention`, plus `meta` guards for `torch.autocast`, `torch.cuda.device`, `.item()`, `torch.nonzero`, and boolean mask indexing. Optional manual overrides remain available via `register_custom_op`:
 
 ```python
 import torch
@@ -181,7 +184,13 @@ register_custom_op(
 
 ## Implementation-Invariant Canonical Optimal Graph (`--canonical`)
 
-Unoptimized PyTorch code often inflates raw FLOPs, kernel launches, and intermediate HBM traffic via zero-initialized accumulators (`0 + x`, `Linear(0, W)`), redundant loop-invariant subexpressions, split sibling projections (`[W_q(x), W_k(x), W_v(x)]`), or suboptimal `(X @ W1) @ W2` parenthesization. Proofline v0.7 normalizes any model into its **canonical optimal `ComputeDAG` $G^*$** (`trace_canonical_dag`, `canonical_report`, `--canonical`) and emits an **implementation-invariant Z3 + Lean 4 certificate** (`prove_canonical_bound_z3`, `emit_canonical_lean4_certificate`, [`proofs/CanonicalEquiv.lean`](proofs/CanonicalEquiv.lean)) so both the naive implementation and the extremely fused/reassociated implementation certify the **exact same speed-of-light lower bound** — plus `optimize_fx_module(model, example_input)` to materialize an executable `torch.fx.GraphModule`.
+Unoptimized PyTorch code often inflates raw FLOPs, kernel launches, and intermediate HBM traffic via zero-initialized accumulators (`0 + x`, `Linear(0, W)`), redundant loop-invariant subexpressions, split sibling projections (`[W_q(x), W_k(x), W_v(x)]`), unfused manual attention (`softmax(Q @ K^T * scale) @ V`), unfolded inference `Conv/Linear + BatchNorm`, or suboptimal `(X @ W1) @ W2` parenthesization. Proofline v0.8 normalizes any model—including multi-input / `dict`-kwarg Diffusion/DiT/World Models, sparse `nn.Embedding` token lookups, and `ConvTranspose` decoders—into its **canonical optimal `ComputeDAG` $G^*$** (`trace_canonical_dag`, `canonical_report`, `--canonical`) and emits an **implementation-invariant Z3 + Lean 4 certificate** (`prove_canonical_bound_z3`, `emit_canonical_lean4_certificate`, [`proofs/CanonicalEquiv.lean`](proofs/CanonicalEquiv.lean)) so both the naive implementation and the extremely fused/reassociated implementation certify the **exact same speed-of-light lower bound** — plus `optimize_fx_module(model, example_input)` to materialize an executable `torch.fx.GraphModule`.
+
+## Autoregressive LLM Decode Trajectory & Parametric MoE Skew Bounds
+
+Static single-forward profiling misses the two dominant serving dynamics of modern LLMs and Mixture-of-Experts models. Proofline v0.9 (`proofline/llm_moe.py` & [`proofs/MoEAndDecodeBounds.lean`](proofs/MoEAndDecodeBounds.lean)) models and certifies both:
+- **Two-phase `Prefill + Multi-Step KV-Cache Decode` (`analyze_llm_generation`, `llm_quantization_sweep`, `prove_llm_trajectory_z3`, `emit_llm_trajectory_lean4_certificate`)**: Models compute-bound Prefill `(B, L_0, D)` followed by $T_{\text{gen}}$ memory-bound Decode steps reading model weights plus linearly growing GQA/MQA/MHA KV cache $2 L B H_{kv} (L_0 + t) D_h b_{\text{kv}}$, along with `W4A16` / `W8A16` weight-only quantization (`0.5` / `1.0` B/weight in HBM dequantized onto `bf16` Tensor Cores, shifting the GEMV arithmetic intensity ridge point by `4x` / `2x`).
+- **Data-dependent control flow & Top-$K$ MoE load-skew envelope (`analyze_moe_routing_bounds`, `trace_dynamic_module_bounds`, `prove_moe_routing_bounds_z3`)**: Proves the universal active-expert envelope $K \le A(\mathbf{n}) \le \min(E, K N)$ across all valid token assignments $\sum_{e=1}^E n_e = K N$, $0 \le n_e \le N$, reporting optimistic collapsed (`A = K`), balanced uniform, parametric skew, and worst-case skewed HBM weight-traffic / EP straggler bounds.
 
 ## Machine-Checked Certificates & Explicit Assumptions (Z3 + SymPy + Lean 4)
 
@@ -196,7 +205,7 @@ Within that explicit model:
 - **Lean 4 (pure `import Std`, zero `sorry`, `lean -DwarningAsError=true`)**:
   - [`proofs/OperationalBounds.lean`](proofs/OperationalBounds.lean): Derives compute, memory, three-unit (`TC`/`ALU`/`SFU`), and critical-path lower bounds from local per-tick hardware capacity traces via Fubini double-summation swap (`OpTrace`, without assuming global `compute`/`memory` inequality fields).
   - [`proofs/PebbleIOBounds.lean`](proofs/PebbleIOBounds.lean): Proves cold-miss, pigeonhole VRAM spill (`|req| - V <= loadCount`), and Hong–Kung epoch access bounds (`<= M + loadCount`) by structural induction over an explicit cache state machine (`CacheState` + `ValidRun`).
-  - [`proofs/PerfRulerBounds.lean`](proofs/PerfRulerBounds.lean) & `emit_lean4_certificate`: Universal DAG makespan theorems and auto-generated per-model certificates (sample in [`proofs/examples/RecurrentWM_RTX5090_Cert.lean`](proofs/examples/RecurrentWM_RTX5090_Cert.lean)).
+  - [`proofs/PerfRulerBounds.lean`](proofs/PerfRulerBounds.lean) & [`proofs/MoEAndDecodeBounds.lean`](proofs/MoEAndDecodeBounds.lean): Universal DAG makespan theorems, quadratic KV-cache decode trajectory bounds, Top-$K$ MoE active-expert HBM envelope theorems, and auto-generated per-model certificates (sample in [`proofs/examples/RecurrentWM_RTX5090_Cert.lean`](proofs/examples/RecurrentWM_RTX5090_Cert.lean)).
 
 ## Contributing & License
 

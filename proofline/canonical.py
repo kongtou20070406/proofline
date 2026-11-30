@@ -44,6 +44,7 @@ from .custom_ops import (
     decompose_custom_refs_context,
     intercept_custom_ops,
     is_tracer_paused,
+    materialize_meta_inputs,
     meta_trace_guards,
 )
 from .devices import GPU, GPU_PRESETS, dtype_bytes
@@ -148,6 +149,7 @@ class _CanonicalTraceMeter(TorchDispatchMode):
         self.ext_inputs_bytes: dict[int, int] = {}
         self.param_bytes_by_vn: dict[int, int] = {}
         self.used_param_vns: set[int] = set()
+        self.sparse_param_bytes_used: dict[int, int] = {}
         self.custom_ops_used: dict[str, int] = {}
 
         # Diagnostics of eliminated inefficiencies
@@ -156,6 +158,8 @@ class _CanonicalTraceMeter(TorchDispatchMode):
         self.cse_eliminated_flops: float = 0.0
         self.cse_eliminated_ops: int = 0
         self.n_views: int = 0
+        self.dynamic_ops_used: dict[str, int] = {}
+        self.auto_inferred_ops: dict[str, str] = {}
 
     def _alloc_vn(self, key: Any | None = None) -> int:
         if key is not None:
@@ -290,7 +294,8 @@ class _CanonicalTraceMeter(TorchDispatchMode):
         )
 
     def record_custom_op(self, cost: CustomOpCost, in_tensors: list[torch.Tensor], out: Any) -> None:
-        self.custom_ops_used[cost.name] = self.custom_ops_used.get(cost.name, 0) + 1
+        if not cost.is_builtin_aten:
+            self.custom_ops_used[cost.name] = self.custom_ops_used.get(cost.name, 0) + 1
         out_tensors = list(torch_meter._iter_tensors(out))
         in_infos = [self._get_info(t) for t in in_tensors]
 
@@ -356,7 +361,22 @@ class _CanonicalTraceMeter(TorchDispatchMode):
         q_in = float(cost.bytes_read) if cost.bytes_read is not None else float(sum(in_bytes_dedup.values()))
         out_bytes = float(cost.bytes_write) if cost.bytes_write is not None else float(sum(torch_meter._tensor_nbytes(ot) for ot in out_tensors))
         q_fwd = q_in + out_bytes
-        q_hk_fwd = float(cost.sram_hk_bytes_fwd) if cost.sram_hk_bytes_fwd is not None else q_fwd
+        if cost.sram_hk_bytes_fwd is not None:
+            q_hk_fwd = float(cost.sram_hk_bytes_fwd)
+        elif cost.kind == "sdpa" and cost.extra_attrs:
+            ea = cost.extra_attrs
+            q_hk_fwd = _hong_kung_sdpa_io(
+                int(ea.get("b_heads", 1)),
+                int(ea.get("m", 1)),
+                int(ea.get("n", 1)),
+                int(ea.get("d", 64)),
+                self.b_elem,
+                q_fwd,
+                self.sm_sram_bytes,
+                bool(ea.get("is_causal", False)),
+            )
+        else:
+            q_hk_fwd = q_fwd
 
         req_grad_in = self.input_requires_grad or (any_act_input and not depends_only_on_raw_input)
         req_grad_param = has_param
@@ -370,11 +390,13 @@ class _CanonicalTraceMeter(TorchDispatchMode):
         q_bwd_remat = out_bytes * (2.0 if req_grad_in else 1.0) + (param_b if req_grad_param else 0.0)
 
         node_attrs: dict[str, Any] = {
-            "is_custom_op": True,
+            "is_custom_op": not cost.is_builtin_aten,
             "act_in_bytes": act_save,
             "param_bytes": param_b,
             "out_bytes": out_bytes,
         }
+        if cost.extra_attrs:
+            node_attrs.update(cost.extra_attrs)
         act_roots = [inf.base_vn for inf in in_infos if not inf.is_param and inf.const_kind is None]
         if act_roots:
             node_attrs["input_root_id"] = act_roots[0]
@@ -433,7 +455,9 @@ class _CanonicalTraceMeter(TorchDispatchMode):
             return func(*args, **kwargs)
         fname = str(func)
         short = torch_meter._short_op_name(fname)
-        out = torch_meter._dispatch_with_complex_fallback(func, short, args, kwargs)
+        out, handled_custom = torch_meter._dispatch_or_auto_synthesize(self, func, fname, short, args, kwargs)
+        if handled_custom:
+            return out
         kind = torch_meter._classify_op(fname)
         if kind == "prim":
             return out
@@ -701,18 +725,36 @@ class _CanonicalTraceMeter(TorchDispatchMode):
         depends_only_on_raw_input = True
         any_act_input = False
 
-        for inf in in_infos:
-            if inf.const_kind is None:
-                in_bytes_dedup[inf.base_vn] = max(in_bytes_dedup.get(inf.base_vn, 0), inf.nbytes)
-            if inf.producer_nid is not None and inf.producer_nid not in parent_ids:
-                parent_ids.append(inf.producer_nid)
-            if inf.is_param:
+        if kind == "embedding" and len(in_infos) >= 2 and len(in_tensors) >= 2:
+            w_inf, idx_inf = in_infos[0], in_infos[1]
+            w_t, idx_t = in_tensors[0], in_tensors[1]
+            emb_dim = int(w_t.shape[-1]) if w_t.dim() >= 2 else 1
+            gathered_b = min(w_inf.nbytes, int(idx_t.numel()) * emb_dim * int(w_t.element_size()))
+            in_bytes_dedup[w_inf.base_vn] = gathered_b
+            if idx_inf.const_kind is None:
+                in_bytes_dedup[idx_inf.base_vn] = idx_inf.nbytes
+            for inf in in_infos:
+                if inf.producer_nid is not None and inf.producer_nid not in parent_ids:
+                    parent_ids.append(inf.producer_nid)
+            if w_inf.is_param:
                 has_param = True
-                self.used_param_vns.add(inf.base_vn)
-            elif inf.const_kind is None:
-                any_act_input = True
-                if not inf.is_model_input:
-                    depends_only_on_raw_input = False
+                prev_sp = self.sparse_param_bytes_used.get(w_inf.base_vn, 0)
+                self.sparse_param_bytes_used[w_inf.base_vn] = min(w_inf.nbytes, prev_sp + gathered_b)
+            any_act_input = idx_inf.const_kind is None
+            depends_only_on_raw_input = idx_inf.is_model_input
+        else:
+            for inf in in_infos:
+                if inf.const_kind is None:
+                    in_bytes_dedup[inf.base_vn] = max(in_bytes_dedup.get(inf.base_vn, 0), inf.nbytes)
+                if inf.producer_nid is not None and inf.producer_nid not in parent_ids:
+                    parent_ids.append(inf.producer_nid)
+                if inf.is_param:
+                    has_param = True
+                    self.used_param_vns.add(inf.base_vn)
+                elif inf.const_kind is None:
+                    any_act_input = True
+                    if not inf.is_model_input:
+                        depends_only_on_raw_input = False
 
         out_bytes = sum(torch_meter._tensor_nbytes(ot) for ot in out_tensors)
         q_in = sum(in_bytes_dedup.values())
@@ -1236,6 +1278,230 @@ def _canonicalize_shared_input_projections(
     return _reindex_nodes(new_nodes, old_to_merged), n_groups, bytes_saved
 
 
+def _canonicalize_manual_sdpa_patterns(
+    nodes: list[OpNode],
+    device: GPU,
+    b_elem: int,
+) -> tuple[list[OpNode], int, float]:
+    """Collapse manual `(Q @ K^T [* scale]) -> softmax -> @ V` subgraphs into canonical fused `sdpa`.
+
+    Unifies manual eager attention, `F.scaled_dot_product_attention`, and `flash_attn_func`
+    onto the exact same `OpNode` FLOPs, compulsory QKVO bytes, and Hong-Kung SRAM spill.
+    """
+    if len(nodes) < 3:
+        return nodes, 0, 0.0
+
+    use_count: dict[int, int] = {n.id: 0 for n in nodes}
+    for n in nodes:
+        for p in n.parents:
+            if p in use_count:
+                use_count[p] += 1
+    by_id = {n.id: n for n in nodes}
+
+    consumed: set[int] = set()
+    replacements: dict[int, OpNode] = {}
+    old_to_new: dict[int, int] = {}
+    n_collapsed = 0
+    bytes_saved = 0.0
+    hbm_fast = max(float(device.sram_bytes), float(device.sm_sram_bytes))
+
+    for av in reversed(nodes):
+        if av.id in consumed or av.kind != "gemm" or av.name not in ("bmm", "matmul") or av.requires_grad_param:
+            continue
+        av_shapes = av.attrs.get("in_shapes", ())
+        if len(av_shapes) < 2 or len(av_shapes[0]) < 2 or len(av_shapes[1]) < 2:
+            continue
+
+        # Find softmax parent of `av`
+        sm_node: OpNode | None = None
+        for pid in av.parents:
+            cand = by_id.get(pid)
+            if cand is not None and "softmax" in cand.name and use_count.get(cand.id, 0) == 1:
+                sm_node = cand
+                break
+        if sm_node is None or len(sm_node.parents) != 1:
+            continue
+
+        # Walk through optional scalar scale (`mul`/`div`/`true_divide`) or causal `masked_fill`
+        mid_nodes: list[OpNode] = []
+        is_causal = False
+        cur_p = by_id.get(sm_node.parents[0])
+        while (
+            cur_p is not None
+            and cur_p.id not in consumed
+            and use_count.get(cur_p.id, 0) == 1
+            and cur_p.name in ("mul", "div", "true_divide", "masked_fill")
+            and not cur_p.requires_grad_param
+            and len(cur_p.parents) == 1
+        ):
+            if cur_p.name == "masked_fill":
+                is_causal = True
+            mid_nodes.append(cur_p)
+            cur_p = by_id.get(cur_p.parents[0])
+
+        if cur_p is None or cur_p.kind != "gemm" or cur_p.name not in ("bmm", "matmul") or cur_p.requires_grad_param:
+            continue
+        if use_count.get(cur_p.id, 0) != 1:
+            continue
+        qk_node = cur_p
+        qk_shapes = qk_node.attrs.get("in_shapes", ())
+        if len(qk_shapes) < 2 or len(qk_shapes[0]) < 2 or len(qk_shapes[1]) < 2:
+            continue
+
+        # Optional pre-scaled Q (`(Q * scale) @ K^T`)
+        pre_scale_nodes: list[OpNode] = []
+        for q_pid in qk_node.parents:
+            qc = by_id.get(q_pid)
+            if (
+                qc is not None
+                and qc.id not in consumed
+                and use_count.get(qc.id, 0) == 1
+                and qc.name in ("mul", "div", "true_divide")
+                and not qc.requires_grad_param
+                and len(qc.attrs.get("in_shapes", ())) == 1
+            ):
+                pre_scale_nodes.append(qc)
+
+        q_shp, kt_shp = qk_shapes[0], qk_shapes[1]
+        v_shp = av_shapes[1]
+        n_q = int(q_shp[-2])
+        d_qk = int(q_shp[-1])
+        n_kv = int(kt_shp[-1])
+        d_v = int(v_shp[-1])
+        if int(kt_shp[-2]) != d_qk or int(v_shp[-2]) != n_kv or int(av_shapes[0][-2]) != n_q:
+            continue
+
+        b_heads = 1
+        for s in q_shp[:-2]:
+            b_heads *= int(s)
+
+        pattern_ids = {qk_node.id, sm_node.id, *(m.id for m in mid_nodes), *(p.id for p in pre_scale_nodes)}
+        ext_parents: set[int] = set()
+        for pid in (*qk_node.parents, *av.parents, *(p for ps in pre_scale_nodes for p in ps.parents)):
+            if pid not in pattern_ids and pid != av.id:
+                ext_parents.add(pid)
+
+        factor = 1.0 if is_causal else 2.0
+        w_tc = factor * float(b_heads * n_q * n_kv * (d_qk + d_v))
+        w_sm = (0.5 if is_causal else 1.0) * float(6 * b_heads * n_q * n_kv)
+        w_sdpa = w_tc + w_sm
+
+        # Deduplicate Q/K/V base roots if they come from a single packed QKV tensor vs separate tensors
+        qkv_base_vns = list(qk_node.attrs.get("in_base_vns", ())) + list(av.attrs.get("in_base_vns", ())[1:])
+        q_bytes = float(b_heads * n_q * d_qk * b_elem)
+        k_bytes = float(torch_meter._prod(kt_shp) * b_elem)
+        v_bytes = float(torch_meter._prod(v_shp) * b_elem)
+        out_b = float(b_heads * n_q * d_v * b_elem)
+        q_in = q_bytes + k_bytes + v_bytes
+        q_fwd = q_in + out_b
+        q_hk = _hong_kung_sdpa_io(b_heads, n_q, n_kv, d_qk, b_elem, q_fwd, hbm_fast, is_causal)
+
+        q_unfused = sum(by_id[i].Q_fwd for i in (*pattern_ids, av.id))
+        bytes_saved += max(0.0, q_unfused - q_fwd)
+        n_collapsed += 1
+
+        req_in = any(by_id[i].requires_grad_in for i in (*pattern_ids, av.id))
+        for pid in pattern_ids:
+            consumed.add(pid)
+            old_to_new[pid] = av.id
+
+        replacements[av.id] = OpNode(
+            id=av.id,
+            name="scaled_dot_product_attention",
+            kind="sdpa",
+            W_fwd=w_sdpa,
+            W_bwd_dx=2.5 * w_sdpa if req_in else 0.0,
+            W_bwd_dw=0.0,
+            Q_fwd=q_fwd,
+            Q_bwd_store=out_b * (2.0 if req_in else 1.0) + q_in,
+            Q_bwd_remat=out_b * (2.0 if req_in else 1.0),
+            Q_hk_fwd=q_hk,
+            Q_hk_bwd=2.5 * q_hk if req_in else q_fwd,
+            act_save_bytes=q_in,
+            remat_flops=w_sdpa,
+            tau_fwd=1.0,
+            tau_bwd=1.0 if req_in else 0.0,
+            parents=tuple(sorted(ext_parents)),
+            requires_grad_in=req_in,
+            requires_grad_param=False,
+            attrs={
+                "b_heads": b_heads,
+                "m": n_q,
+                "n": n_kv,
+                "d": d_qk,
+                "is_causal": is_causal,
+                "act_in_bytes": q_in,
+                "param_bytes": 0.0,
+                "out_bytes": out_b,
+                "unit_flops": {"tensor": w_tc, "alu": 0.4 * w_sm, "sfu": 0.6 * w_sm},
+                "qkv_roots": tuple(qkv_base_vns),
+            },
+        )
+
+    if not replacements:
+        return nodes, 0, 0.0
+
+    new_nodes = [replacements.get(n.id, n) for n in nodes if n.id not in consumed]
+    return _reindex_nodes(new_nodes, old_to_new), n_collapsed, bytes_saved
+
+
+def _canonicalize_eval_bn_folding(
+    nodes: list[OpNode],
+    live_param_bytes: float,
+) -> tuple[list[OpNode], float, int, float]:
+    """Fold inference-mode (`eval`) BatchNorm into its single-consumer preceding Conv or Linear node."""
+    if len(nodes) < 2:
+        return nodes, live_param_bytes, 0, 0.0
+
+    use_count: dict[int, int] = {n.id: 0 for n in nodes}
+    for n in nodes:
+        for p in n.parents:
+            if p in use_count:
+                use_count[p] += 1
+    by_id = {n.id: n for n in nodes}
+
+    dropped_bn: set[int] = set()
+    updated_conv: dict[int, OpNode] = {}
+    old_to_conv: dict[int, int] = {}
+    n_folded = 0
+    flops_saved = 0.0
+
+    for n in nodes:
+        if "batch_norm" not in n.name or len(n.parents) != 1:
+            continue
+        p_id = n.parents[0]
+        p_node = updated_conv.get(p_id, by_id.get(p_id))
+        if p_node is None or use_count.get(p_id, 0) != 1:
+            continue
+        if not (p_node.kind == "conv" or (p_node.kind == "gemm" and p_node.attrs.get("is_linear", False))):
+            continue
+
+        bn_param_b = float(n.attrs.get("param_bytes", 0.0))
+        had_bias = bool(p_node.attrs.get("has_bias", False))
+        added_bias_b = 0.0 if had_bias else 0.5 * bn_param_b
+        live_param_bytes = max(0.0, live_param_bytes - bn_param_b + added_bias_b)
+
+        cp = copy.copy(p_node)
+        cp.Q_fwd = float(p_node.Q_fwd) + added_bias_b
+        cp.Q_hk_fwd = max(float(p_node.Q_hk_fwd), cp.Q_fwd)
+        cp.attrs = {
+            **p_node.attrs,
+            "has_bias": True,
+            "param_bytes": float(p_node.attrs.get("param_bytes", 0.0)) + added_bias_b,
+        }
+        updated_conv[p_id] = cp
+        dropped_bn.add(n.id)
+        old_to_conv[n.id] = p_id
+        n_folded += 1
+        flops_saved += float(n.W_fwd)
+
+    if not dropped_bn:
+        return nodes, live_param_bytes, 0, 0.0
+
+    new_nodes = [updated_conv.get(n.id, n) for n in nodes if n.id not in dropped_bn]
+    return _reindex_nodes(new_nodes, old_to_conv), live_param_bytes, n_folded, flops_saved
+
+
 def trace_canonical_dag(
     model: nn.Module,
     example_input: Any,
@@ -1250,7 +1516,6 @@ def trace_canonical_dag(
     g = gpu or GPU_PRESETS["rtx5090_measured"]
     target_dtype = torch_meter._parse_dtype(dtype)
     b_elem = int(max(1, math.ceil(dtype_bytes(target_dtype))))
-    ex_shape = tuple(example_input.shape) if torch.is_tensor(example_input) else tuple(example_input)
 
     m_trace = cast_module_for_meta(model, target_dtype)
     hbm_fast_bytes = max(float(g.sram_bytes), float(g.sm_sram_bytes))
@@ -1263,11 +1528,11 @@ def trace_canonical_dag(
         m_trace, custom_ops=custom_ops, custom_modules=custom_modules, enabled=True
     ):
         with FakeTensorMode(allow_non_fake_inputs=True):
-            x = torch.empty(*ex_shape, device="meta", dtype=target_dtype)
-            meter.register_model_inputs(x)
+            pos_in, kw_in = materialize_meta_inputs(example_input, target_dtype)
+            meter.register_model_inputs((pos_in, kw_in))
             with bind_active_tracer(meter), meter, torch.no_grad():
                 try:
-                    out_val = m_trace(x)
+                    out_val = m_trace(*pos_in, **kw_in)
                 except Exception as exc:
                     err = repr(exc)[:240]
 
@@ -1286,11 +1551,22 @@ def trace_canonical_dag(
     in_bytes = float(sum(meter.ext_inputs_bytes.values()))
     live_nodes, dce_pruned = _prune_dead_nodes(meter.nodes, live_leaf_nids)
 
-    # Recompute strictly live parameter bytes (dead/zero-multiplied parameters excluded)
-    live_param_bytes = float(sum(meter.param_bytes_by_vn[vn] for vn in meter.used_param_vns if vn in meter.param_bytes_by_vn))
+    # Recompute strictly live parameter bytes (dense params + sparse embedding rows when not dense-tied)
+    live_param_bytes = float(
+        sum(meter.param_bytes_by_vn[vn] for vn in meter.used_param_vns if vn in meter.param_bytes_by_vn)
+        + sum(nb for vn, nb in meter.sparse_param_bytes_used.items() if vn not in meter.used_param_vns)
+    )
+
+    # Pass 0a: Collapse manual `(Q @ K^T) * scale -> softmax -> @ V` into canonical fused `sdpa`
+    nodes_sdpa, n_sdpa_collapsed, sdpa_saved_bytes = _canonicalize_manual_sdpa_patterns(live_nodes, g, b_elem)
+
+    # Pass 0b: Fold inference-mode `Conv/Linear + BatchNorm` into preceding `Conv/Linear`
+    nodes_bn, live_param_bytes, n_bn_folded, bn_saved_flops = _canonicalize_eval_bn_folding(
+        nodes_sdpa, live_param_bytes
+    )
 
     # Pass A: Flatten associative MatMul chains & apply optimal Matrix-Chain DP
-    nodes_assoc, n_reassoc, assoc_saved_flops = _canonicalize_assoc_matmul_trees(live_nodes, g, b_elem)
+    nodes_assoc, n_reassoc, assoc_saved_flops = _canonicalize_assoc_matmul_trees(nodes_bn, g, b_elem)
 
     # Pass B: Merge sibling shared-input Linear / 1x1-Conv projections
     nodes_merged, n_merged_groups, merged_saved_bytes = _canonicalize_shared_input_projections(nodes_assoc, g, b_elem)
@@ -1308,6 +1584,8 @@ def trace_canonical_dag(
             "trace_error": err,
             "n_view_ops": meter.n_views,
             "custom_ops_used": dict(meter.custom_ops_used),
+            "auto_inferred_ops": dict(meter.auto_inferred_ops),
+            "dynamic_ops_used": dict(meter.dynamic_ops_used),
         },
     )
 
@@ -1321,6 +1599,10 @@ def trace_canonical_dag(
         "cse_eliminated_ops": meter.cse_eliminated_ops,
         "cse_eliminated_GFLOP": meter.cse_eliminated_flops / 1e9,
         "dce_pruned_ops": dce_pruned,
+        "manual_sdpa_collapsed": n_sdpa_collapsed,
+        "manual_sdpa_saved_MB": sdpa_saved_bytes / 1e6,
+        "eval_bn_folded": n_bn_folded,
+        "eval_bn_saved_GFLOP": bn_saved_flops / 1e9,
         "assoc_chains_canonicalized": n_reassoc,
         "assoc_saved_GFLOP": assoc_saved_flops / 1e9,
         "shared_input_groups_fused": n_merged_groups,
@@ -1445,7 +1727,7 @@ def evaluate_canonical_bounds(
 
 def canonical_report(
     model: nn.Module,
-    input_shape: tuple[int, ...],
+    input_shape: Any,
     gpu: GPU | None = None,
     dtype: Any = "fp32",
     phase: str = "forward",
@@ -1504,8 +1786,43 @@ def optimize_fx_module(
     one_nodes: set[fx.Node] = set()
     zero_elim = 0
     cse_elim = 0
+    bn_folded = 0
     fused_linears = 0
     reassoc_chains = 0
+
+    # Pass 0: Fold inference Conv+BatchNorm and Linear+BatchNorm modules
+    from torch.nn.utils.fusion import fuse_conv_bn_eval, fuse_linear_bn_eval
+
+    for node in list(gm.graph.nodes):
+        if node.op == "call_module" and len(node.args) == 1 and isinstance(node.args[0], fx.Node):
+            bn_mod = modules.get(str(node.target))
+            prev_node = node.args[0]
+            if (
+                isinstance(bn_mod, nn.modules.batchnorm._BatchNorm)
+                and not bn_mod.training
+                and prev_node.op == "call_module"
+                and len(prev_node.users) == 1
+            ):
+                p_mod = modules.get(str(prev_node.target))
+                if isinstance(p_mod, nn.modules.conv._ConvNd) and not getattr(p_mod, "transposed", False):
+                    fused_c = fuse_conv_bn_eval(p_mod, bn_mod)
+                    f_name = f"_proofline_folded_conv_bn_{bn_folded}"
+                    bn_folded += 1
+                    gm.add_submodule(f_name, fused_c)
+                    with gm.graph.inserting_before(node):
+                        f_call = gm.graph.call_module(f_name, prev_node.args, prev_node.kwargs)
+                    node.replace_all_uses_with(f_call)
+                elif isinstance(p_mod, nn.Linear):
+                    fused_l = fuse_linear_bn_eval(p_mod, bn_mod)
+                    f_name = f"_proofline_folded_linear_bn_{bn_folded}"
+                    bn_folded += 1
+                    gm.add_submodule(f_name, fused_l)
+                    with gm.graph.inserting_before(node):
+                        f_call = gm.graph.call_module(f_name, prev_node.args, prev_node.kwargs)
+                    node.replace_all_uses_with(f_call)
+
+    gm.graph.eliminate_dead_code()
+    modules = dict(gm.named_modules())
 
     # Pass 1: Zero / One algebraic identities
     for node in list(gm.graph.nodes):
@@ -1676,6 +1993,7 @@ def optimize_fx_module(
     gm.graph.eliminate_dead_code()
     gm.recompile()
     return gm, {
+        "eval_bn_folded": bn_folded,
         "zero_identity_eliminated": zero_elim,
         "cse_eliminated": cse_elim,
         "reassociated_matmul_chains": reassoc_chains,

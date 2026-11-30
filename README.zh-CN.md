@@ -157,11 +157,14 @@ FP8(g128)+2:4  yes          20.54      19.53    14.604    2.00x serial   6 (norm
 [RewriteOpt] transformer_block T_base=30.69us -> T_rewrite=30.69us (1.00x) proven=True groups=16
 ```
 
-## 复数/频域算子与自定义 CUDA/Triton 扩展
+## 复数/频域算子与零配置自定义 CUDA/Triton 自动推断
 
-Proofline v0.6 原生支持复数/FFT 网络与第三方编译态 CUDA/Triton 扩展的纯 CPU 追踪，无需手工包裹业务模型：
-- **复数与 FFT 精确记账 + `meta` 上下文防护**：复数零拷贝视图（`view_as_complex`、`view_as_real`、`real`、`imag`、`conj`）计为 `0 FLOP` 与 `0 B`；自动按复数乘加倍率（复数乘法 `6x`、复数矩阵乘/卷积 `4x`）与 `torch.fft`（`rfft2`/`irfft2`/`fft2`）统计计算量和访存，并在 `meta` 设备上安全兼容 `torch.autocast(x.device.type, ...)` 与 `torch.cuda.device(x.device)`。
-- **黑盒 CUDA/Triton 扩展解析注册表**：内置常见融合扩展（`selective_scan_fn`、`mamba_chunk_scan_combined`、`cross_scan_fn`、`cross_merge_fn`、`flash_attn_func`）的解析代价规则，直接接入整网阶段融合与 Z3/Lean 4 DAG。自定义 C++/CUDA/Triton 算子可通过 Python API 或 `--custom-ops file.py:setup` 一键挂载：
+Proofline v0.9 原生支持复数/FFT 网络，并对任意未注册的第三方 `@triton.jit`、`torch.autograd.Function` 与 `TORCH_LIBRARY` C++/CUDA 算子实现**零手动注册自动推断**：
+- **零注册自定义算子自动发现与代价合成（`proofline/auto_custom.py`）**：
+  1. **`@triton.jit` / `@triton.autotune` 自动解析**：拦截 `KernelInterface.__getitem__`，静态解析 Triton Python AST（`tl.load`、`tl.store`、`tl.dot` 与循环次数）及 `grid(META)` 启动维度，自动绑定预分配的 `meta` 输出张量并精确计入必选 HBM 读写与 Tensor Core / ALU / SFU 计算量。
+  2. **未注册 `torch.autograd.Function` 与底层 CUDA 包装函数**：优先尝试原生执行；当未编译或仅限 CUDA 的扩展在 `meta` 上报错时，自动在同模块检索纯 PyTorch 参考实现（`*_ref`、`*_pytorch`、`*_core_pytorch`、`*_naive`）以提取精确输出形状与数学 FLOPs（同时按融合单核计边界 HBM 流量），或依据 `forward` 卷积/张量缩并签名自动合成形状与代价。
+  3. **未注册 `torch.ops.<ns>.<op>`（`TORCH_LIBRARY`）**：当算子缺失 `Meta` 实现时自动解析 `func._schema` 合成 `meta` 输出与融合代价，保证整网追踪不断裂。
+- **内置精确规则与动态控制流防护**：内置 `DCNv4Function`、`DCNv3Function`、`MSDeformAttnFunction` / `FlashDeformAttnFunction`、`torchvision.ops.deform_conv2d`、`selective_scan_fn`、`mamba_chunk_scan_combined`、`cross_scan_fn`、`cross_merge_fn`、`flash_attn_func` 与 `F.scaled_dot_product_attention` 规则，并在 `meta` 上安全兜底 `torch.autocast`、`torch.cuda.device`、`.item()`、`torch.nonzero` 与布尔掩码索引。如需手工覆盖特定解析代价，仍可调用 `register_custom_op`：
 
 ```python
 import torch
@@ -181,7 +184,13 @@ register_custom_op(
 
 ## 实现无关的最优规范计算图与统一下界（`--canonical`）
 
-未优化的朴素 PyTorch 实现常常混入全零状态空转（`0 + x`、`Linear(0, W)`）、循环内不变量重复求值、未合并的同输入投影（`[W_q(x), W_k(x), W_v(x)]`）或次优矩阵链括号顺序 `(X @ W1) @ W2`。Proofline v0.7 通过零元消去、视图归并哈希公共子表达式消除（CSE/LICM）、矩阵链结合律动态规划与同源投影合并，自动构建**最优规范计算图 $G^*$**（`trace_canonical_dag`、`canonical_report`、`--canonical`），并输出**实现无关的 Z3 + Lean 4 下界证书**（`prove_canonical_bound_z3`、`emit_canonical_lean4_certificate`、[`proofs/CanonicalEquiv.lean`](proofs/CanonicalEquiv.lean)），保证同一算子的朴素写法与极限优化写法证明出**完全一致的硬件时延下界**；对静态图还可调用 `optimize_fx_module(model, example_input)` 直接产出可执行、数值等价的加速后 `torch.fx.GraphModule`。
+未优化的朴素 PyTorch 实现常常混入全零状态空转（`0 + x`、`Linear(0, W)`）、循环内不变量重复求值、未合并的同输入投影（`[W_q(x), W_k(x), W_v(x)]`）、手写分步注意力（`softmax(Q @ K^T * scale) @ V`）、推理态未折叠的 `Conv/Linear + BatchNorm` 或次优矩阵链括号顺序 `(X @ W1) @ W2`。Proofline v0.8 支持多位置/字典参数模型（Diffusion/DiT/世界模型）、稀疏词表 `nn.Embedding` 按实际索引行计访存以及 `ConvTranspose` 精确计数，通过零元消去、视图归并哈希公共子表达式消除（CSE/LICM）、手写注意力归并 FlashAttention、推理 BN 仿射折叠、矩阵链结合律动态规划与同源投影合并，自动构建**最优规范计算图 $G^*$**（`trace_canonical_dag`、`canonical_report`、`--canonical`），并输出**实现无关的 Z3 + Lean 4 下界证书**（`prove_canonical_bound_z3`、`emit_canonical_lean4_certificate`、[`proofs/CanonicalEquiv.lean`](proofs/CanonicalEquiv.lean)），保证同一算子的朴素写法与极限优化写法证明出**完全一致的硬件时延下界**；对静态图还可调用 `optimize_fx_module(model, example_input)` 直接产出可执行、数值等价的加速后 `torch.fx.GraphModule`。
+
+## 自回归大模型两阶段解码轨迹与 MoE 负载倾斜双界建模
+
+单次静态形状前向无法刻画自回归生成的动态 KV 缓存增长与专家路由倾斜。Proofline v0.9（`proofline/llm_moe.py` 与 [`proofs/MoEAndDecodeBounds.lean`](proofs/MoEAndDecodeBounds.lean)）对两类场景给出了精确建模与形式化证明：
+- **两阶段 `Prefill + 多步 KV-Cache Decode` 与权重量化拐点平移（`analyze_llm_generation`、`llm_quantization_sweep`、`prove_llm_trajectory_z3`、`emit_llm_trajectory_lean4_certificate`）**：联合建模算力受限的 Prefill `(B, L_0, D)` 与 $T_{\text{gen}}$ 步显存带宽受限的逐词元 Decode（每步重读模型权重并读取线性增长的 GQA/MQA/MHA KV 缓存 $2 L B H_{kv} (L_0 + t) D_h b_{\text{kv}}$），原生支持 `W4A16` / `W8A16` 权重量化（权重按 `0.5` / `1.0` 字节读 HBM、寄存器反量化后按 `bf16` 上 Tensor Core，将解码算术强度拐点平移 `4x` / `2x`）。
+- **数据依赖控制流与 Top-$K$ MoE 均衡/倾斜双界（`analyze_moe_routing_bounds`、`trace_dynamic_module_bounds`、`prove_moe_routing_bounds_z3`）**：在全体合法路由分配 $\sum_{e=1}^E n_e = K N, \, 0 \le n_e \le N$ 上证明激活专家数严格包络 $K \le A(\mathbf{n}) \le \min(E, K N)$，同步输出集中下界（`A = K`）、均匀命中下界、参数化倾斜曲线以及最坏专家表扇出与多卡 EP 木桶拥塞时延界。
 
 ## 机器核验下界证书与三层显式假设（Z3 + SymPy + Lean 4）
 
@@ -196,7 +205,7 @@ Proofline 将纯 CPU 图追踪与**显式理想化 Roofline / 调度模型**下�
 - **Lean 4（纯 `import Std`、零 `sorry`、`lean -DwarningAsError=true` 零警告）**：
   - [`proofs/OperationalBounds.lean`](proofs/OperationalBounds.lean)：从离散时间步的局部硬件容量轨迹出发，通过 Fubini 双重求和交换直接推导出算力、访存、三单元（`TC`/`ALU`/`SFU`）与关键路径下界（不再把全局不等式假设为结构字段）。
   - [`proofs/PebbleIOBounds.lean`](proofs/PebbleIOBounds.lean)：在显式缓存状态机（`CacheState` + `ValidRun`）上按结构归纳证明冷启动未命中、鸽笼显存溢出（`|req| - V <= loadCount`）与 Hong–Kung 时间片访问上界（`<= M + loadCount`）。
-  - [`proofs/PerfRulerBounds.lean`](proofs/PerfRulerBounds.lean) 与 `emit_lean4_certificate`：通用调度下界定理与逐模型自动证书（参考样例 [`proofs/examples/RecurrentWM_RTX5090_Cert.lean`](proofs/examples/RecurrentWM_RTX5090_Cert.lean)）。
+  - [`proofs/PerfRulerBounds.lean`](proofs/PerfRulerBounds.lean) 与 [`proofs/MoEAndDecodeBounds.lean`](proofs/MoEAndDecodeBounds.lean)：通用调度下界定理、KV-Cache 二次累积流量恒等式、Top-$K$ MoE 激活专家显存流量上下包络定理与逐模型自动证书（参考样例 [`proofs/examples/RecurrentWM_RTX5090_Cert.lean`](proofs/examples/RecurrentWM_RTX5090_Cert.lean)）。
 
 ## 参与贡献与开源协议
 

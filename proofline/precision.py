@@ -70,7 +70,7 @@ class PrecisionSpec:
     @property
     def label(self) -> str:
         tag = self.key.upper()
-        if self.key in ("fp8", "int8", "int4") and self.group_size > 0:
+        if self.key in ("fp8", "int8", "int4", "w8a16", "w4a16") and self.group_size > 0:
             tag += f"(g{self.group_size})"
         if self.sparse_24:
             tag += "+2:4"
@@ -87,15 +87,15 @@ class PrecisionSpec:
         if self.sparse_24 and k not in ("fp32", "fp64"):
             # 2:4 keeps 50% weights + 2-bit index per nonzero (0.125 B per original elem)
             base = 0.5 * base + 0.125
-        if k in ("fp8", "int8", "int4") and self.group_size > 0:
+        if k in ("fp8", "int8", "int4", "w8a16", "w4a16") and self.group_size > 0:
             # FP16/BF16 group scale = 2 bytes per group_size elements
             base += 2.0 / float(self.group_size)
         return base
 
     def act_bytes_per_elem(self) -> float:
         k = self.key
-        if k == "int4":
-            # W4A16: activations stay in BF16/FP16
+        if k in ("int4", "w4a16", "w8a16"):
+            # Weight-only quantization keeps activations in BF16/FP16 (2 bytes)
             return 2.0
         return float(dtype_bytes(k))
 

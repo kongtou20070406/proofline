@@ -29,9 +29,13 @@ from .custom_ops import (
     CustomOpSpec,
     bind_active_tracer,
     cast_module_for_meta,
+    get_active_tracer,
+    get_dynamic_trace_policy,
     intercept_custom_ops,
     is_tracer_paused,
+    materialize_meta_inputs,
     meta_trace_guards,
+    pause_active_tracer,
 )
 
 
@@ -131,8 +135,12 @@ def _classify_op(func_name: str) -> str:
     short = _short_op_name(func_name)
     if short in _VIEW_OPS:
         return "view"
+    if short == "embedding":
+        return "embedding"
     if short in _FFT_OPS or short.startswith("_fft_"):
         return "fft"
+    if short == "deform_conv2d":
+        return "deform_conv"
     if "convolution" in short or short.startswith("conv"):
         return "conv"
     if short.startswith("_scaled_dot_product") or "flash_attention" in short or "efficient_attention" in short:
@@ -189,8 +197,53 @@ def _complex_pair_mul_factor(a: torch.Tensor, b: torch.Tensor) -> int:
     return 1
 
 
+def _record_dynamic_op(op_tag: str) -> None:
+    tracer = get_active_tracer()
+    if tracer is not None:
+        dyn = getattr(tracer, "dynamic_ops_used", None)
+        if isinstance(dyn, dict):
+            dyn[op_tag] = dyn.get(op_tag, 0) + 1
+
+
 def _dispatch_with_complex_fallback(func: Any, short: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
-    """Execute ATen op on FakeTensor/meta with safe promotion for unsupported complex/half scalarTypes."""
+    """Execute ATen op on FakeTensor/meta with safe promotion for complex/half and data-dependent dynamic ops."""
+    if short == "_local_scalar_dense" and args and torch.is_tensor(args[0]) and args[0].device.type == "meta":
+        _record_dynamic_op("item_scalar")
+        pol = get_dynamic_trace_policy()
+        t0 = args[0]
+        if t0.dtype == torch.bool:
+            return bool(pol.scalar_default)
+        if t0.is_floating_point():
+            return float(pol.scalar_default)
+        return int(pol.scalar_default)
+
+    if short in ("nonzero", "nonzero_numpy") and args and torch.is_tensor(args[0]) and args[0].device.type == "meta":
+        _record_dynamic_op(short)
+        pol = get_dynamic_trace_policy()
+        t0 = args[0]
+        n_el = int(t0.numel())
+        nnz = max(1, int(round(pol.nonzero_ratio * n_el))) if (n_el > 0 and pol.nonzero_ratio > 0.0) else 0
+        with pause_active_tracer():
+            if short == "nonzero_numpy":
+                return tuple(torch.empty((nnz,), device="meta", dtype=torch.long) for _ in range(max(1, t0.dim())))
+            return torch.empty((nnz, max(1, t0.dim())), device="meta", dtype=torch.long)
+
+    if short == "index" and len(args) >= 2 and isinstance(args[1], (list, tuple)):
+        idx_list = args[1]
+        if any(torch.is_tensor(idx) and idx.dtype == torch.bool and idx.device.type == "meta" for idx in idx_list):
+            _record_dynamic_op("bool_mask_index")
+            pol = get_dynamic_trace_policy()
+            expanded: list[Any] = []
+            with pause_active_tracer():
+                for idx in idx_list:
+                    if torch.is_tensor(idx) and idx.dtype == torch.bool and idx.device.type == "meta":
+                        n_el = int(idx.numel())
+                        nnz = max(1, int(round(pol.nonzero_ratio * n_el))) if (n_el > 0 and pol.nonzero_ratio > 0.0) else 0
+                        expanded.extend(torch.empty((nnz,), device="meta", dtype=torch.long) for _ in range(max(1, idx.dim())))
+                    else:
+                        expanded.append(idx)
+            args = (args[0], expanded, *args[2:])
+
     if short == "view_as_complex" and args and torch.is_tensor(args[0]):
         t0 = args[0]
         if t0.dtype in (torch.bfloat16, torch.float16):
@@ -273,6 +326,34 @@ def _dispatch_with_complex_fallback(func: Any, short: str, args: tuple[Any, ...]
         raise
 
 
+def _dispatch_or_auto_synthesize(
+    tracer: Any,
+    func: Any,
+    fname: str,
+    short: str,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> tuple[Any, bool]:
+    """Dispatch `func` on meta, or auto-synthesize output & fused Roofline cost if `func` is
+    an unregistered `TORCH_LIBRARY` / `torch.ops.<ns>.<op>` operator lacking a `Meta` kernel.
+    """
+    try:
+        return _dispatch_with_complex_fallback(func, short, args, kwargs), False
+    except (NotImplementedError, RuntimeError) as exc:
+        if not fname.startswith(("aten.", "prim.")):
+            in_ts = list(_iter_tensors((args, kwargs)))
+            if in_ts and any(t.device.type == "meta" for t in in_ts):
+                from .auto_custom import synthesize_missing_meta_custom_op
+
+                out, cost = synthesize_missing_meta_custom_op(func, args, kwargs)
+                tracer.record_custom_op(cost, in_ts, out)
+                auto_rec = getattr(tracer, "auto_inferred_ops", None)
+                if isinstance(auto_rec, dict):
+                    auto_rec[cost.name] = "torch_ops_schema"
+                return out, True
+        raise
+
+
 def _op_flops(func_name: str, kind: str, args: tuple[Any, ...], kwargs: dict[str, Any], out: Any) -> int:
     short = _short_op_name(func_name)
     tensors_in = [x for x in _iter_tensors(args)]
@@ -333,9 +414,25 @@ def _op_flops(func_name: str, kind: str, args: tuple[Any, ...], kwargs: dict[str
             w = tensors_in[1]
             ks = _prod(w.shape[2:]) if w.dim() >= 3 else 1
             cf = _complex_pair_mul_factor(tensors_in[0], w)
-            # w.shape[1] already equals in_channels // groups in PyTorch aten.convolution
-            flops = cf * 2 * out_el * int(w.shape[1]) * ks
+            is_transposed = bool(kwargs.get("transposed", args[6] if len(args) > 6 and isinstance(args[6], bool) else False))
+            if is_transposed:
+                # ConvTranspose: weight is (C_in, C_out // groups, *K) and each input element scatters K*C_out/g MACs
+                flops = cf * 2 * int(tensors_in[0].numel()) * int(w.shape[1]) * ks
+            else:
+                # w.shape[1] already equals in_channels // groups in PyTorch aten.convolution
+                flops = cf * 2 * out_el * int(w.shape[1]) * ks
             return int(flops)
+
+        if kind == "deform_conv" and len(tensors_in) >= 3:
+            # torchvision::deform_conv2d(input, weight, offset, mask, bias, ...)
+            inp, w = tensors_in[0], tensors_in[1]
+            ks = _prod(w.shape[2:]) if w.dim() >= 3 else 1
+            conv_flops = 2 * out_el * int(w.shape[1]) * ks
+            b_sz, c_in = int(inp.shape[0]), int(inp.shape[1])
+            spatial_out = out_el // max(1, b_sz * int(out_t.shape[1]))
+            use_mask = bool(args[13]) if len(args) > 13 and isinstance(args[13], bool) else (len(tensors_in) >= 4)
+            interp_flops = (8 if use_mask else 7) * b_sz * c_in * spatial_out * ks
+            return int(conv_flops + interp_flops)
 
         if kind == "sdpa" and len(tensors_in) >= 2:
             q, k = tensors_in[0], tensors_in[1]
@@ -432,6 +529,8 @@ class CostMeter(TorchDispatchMode):
         self._stage_escaped: list[dict[int, int]] = []
         self.external_inputs_seen: dict[int, int] = {}
         self.custom_ops_used: dict[str, int] = {}
+        self.dynamic_ops_used: dict[str, int] = {}
+        self.auto_inferred_ops: dict[str, str] = {}
 
     def _register_external(self, t: torch.Tensor) -> tuple[int, int | None, int]:
         tid = id(t)
@@ -495,7 +594,8 @@ class CostMeter(TorchDispatchMode):
     def record_custom_op(self, cost: CustomOpCost, in_tensors: list[torch.Tensor], out: Any) -> None:
         self.n_ops += 1
         self.n_kernels += int(cost.kernels)
-        self.custom_ops_used[cost.name] = self.custom_ops_used.get(cost.name, 0) + 1
+        if not cost.is_builtin_aten:
+            self.custom_ops_used[cost.name] = self.custom_ops_used.get(cost.name, 0) + 1
 
         out_tensors = list(_iter_tensors(out))
         in_infos = [self._register_external(t) for t in in_tensors]
@@ -512,7 +612,7 @@ class CostMeter(TorchDispatchMode):
 
         q_read_raw = int(cost.bytes_read) if cost.bytes_read is not None else sum(_tensor_nbytes(t) for t in in_tensors)
         q_write_raw = int(cost.bytes_write) if cost.bytes_write is not None else sum(_tensor_nbytes(t) for t in out_tensors)
-        op_key = f"custom.{cost.name}"
+        op_key = f"aten.{cost.name}" if cost.is_builtin_aten else f"custom.{cost.name}"
         r = self.rec.setdefault(op_key, {"count": 0, "flops": 0, "bytes": 0})
         r["count"] += 1
         r["flops"] += int(cost.flops_fwd)
@@ -545,7 +645,9 @@ class CostMeter(TorchDispatchMode):
             return func(*args, **kwargs)
         name = str(func)
         short = _short_op_name(name)
-        out = _dispatch_with_complex_fallback(func, short, args, kwargs)
+        out, handled_custom = _dispatch_or_auto_synthesize(self, func, name, short, args, kwargs)
+        if handled_custom:
+            return out
         kind = _classify_op(name)
         if kind == "prim":
             return out
@@ -573,7 +675,14 @@ class CostMeter(TorchDispatchMode):
 
         self.n_kernels += 1
         flops = _op_flops(name, kind, args, kwargs, out)
-        unfused_bytes = sum(_tensor_nbytes(t) for t in in_tensors) + sum(_tensor_nbytes(t) for t in out_tensors)
+        if kind == "embedding" and len(in_tensors) >= 2:
+            w_t, idx_t = in_tensors[0], in_tensors[1]
+            emb_dim = int(w_t.shape[-1]) if w_t.dim() >= 2 else 1
+            gathered_b = min(_tensor_nbytes(w_t), int(idx_t.numel()) * emb_dim * int(w_t.element_size()))
+            unfused_bytes = gathered_b + _tensor_nbytes(idx_t) + sum(_tensor_nbytes(t) for t in out_tensors)
+            in_infos = [(in_infos[0][0], in_infos[0][1], gathered_b), *in_infos[1:]]
+        else:
+            unfused_bytes = sum(_tensor_nbytes(t) for t in in_tensors) + sum(_tensor_nbytes(t) for t in out_tensors)
         r = self.rec.setdefault(name, {"count": 0, "flops": 0, "bytes": 0})
         r["count"] += 1
         r["flops"] += flops
@@ -610,7 +719,7 @@ class CostMeter(TorchDispatchMode):
 
 def analyze(
     model: torch.nn.Module,
-    input_shape: tuple[int, ...],
+    input_shape: Any,
     gpu: Any,
     warmup: bool = True,
     quiet: bool = True,
@@ -631,10 +740,10 @@ def analyze(
         m_trace, custom_ops=custom_ops, custom_modules=custom_modules, enabled=enable_custom_ops
     ):
         with FakeTensorMode(allow_non_fake_inputs=True):
-            x = torch.empty(*input_shape, device="meta", dtype=target_dtype)
+            pos_in, kw_in = materialize_meta_inputs(input_shape, target_dtype)
             with bind_active_tracer(cm), cm, torch.no_grad():
                 try:
-                    out_val = m_trace(x)
+                    out_val = m_trace(*pos_in, **kw_in)
                 except Exception as exc:
                     fwd_error = repr(exc)[:240]
 
@@ -642,10 +751,10 @@ def analyze(
             # Clean fallback in case custom module rejects FakeTensorMode nesting.
             cm = CostMeter()
             fwd_error = None
-            x_meta = torch.empty(*input_shape, device="meta", dtype=target_dtype)
+            pos_meta, kw_meta = materialize_meta_inputs(input_shape, target_dtype)
             with bind_active_tracer(cm), cm, torch.no_grad():
                 try:
-                    out_val = m_trace(x_meta)
+                    out_val = m_trace(*pos_meta, **kw_meta)
                 except Exception as exc:
                     fwd_error = repr(exc)[:240]
 
@@ -732,6 +841,8 @@ def analyze(
         "fusion_gain_x": t_eager / max(t_stage_fwd, 1e-18),
         "top_ops": [(_short_op_name(k), v["count"]) for k, v in top],
         "custom_ops_used": dict(cm.custom_ops_used),
+        "auto_inferred_ops": dict(cm.auto_inferred_ops),
+        "dynamic_ops_used": dict(cm.dynamic_ops_used),
         "rec": {k: dict(v) for k, v in per.items()},
         "stages": stages,
     }
