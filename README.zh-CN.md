@@ -200,6 +200,12 @@ register_custom_op(
 - **尾声融合、手写注意力折叠、SSM 持久核与代数冗余清理**：逐项核算消除中间张量 HBM 落盘、合并细碎状态递推算子与清除死分支/零元冗余的真实收益。
 - **权共享循环 L2 驻留与免费规划批大小（`--recurrent-rollout`）、矩阵分解/点云散射诊断与离线 Trace 四段式归因（`--from-trace` / `--profile-gap`）**：Proofline v1.1 自动识别展开循环中的共享权重，计算 L2 驻留态时延与不显著增加单步延迟的**免费并行候选轨迹数 $B_{\text{free}}$**；补齐 `torch.linalg.{qr,svd,cholesky,solve_triangular}` 的逐列串行步数与主机同步屏障识别，以及 `cdist`、`index_add`、`scatter_reduce` 高扇入原子写冲突与二维相图扫描（`sweep_2d_phase_surface`）；并支持直接读取 Colab/本地导出的 `torch.profiler` JSON 将实测时延拆解为调度空转、未融合读写、算子核效率差距与规范图下界四部分。
 
+## 训练饱和规划与多路程序并发下界（`--train-saturate` / `--pack-jobs`）
+
+仅看单模型前反向会漏掉优化器状态读写、梯度裁剪同步以及同卡多任务争抢。Proofline v1.3（`proofline/training_and_concurrency.py` 与 [`proofs/ConcurrencyAndTrainingBounds.lean`](proofs/ConcurrencyAndTrainingBounds.lean)）统一建模并证明这两块边界：
+- **完整训练步六段式饱和规划（`analyze_training_saturation`、`--train-saturate`）**：将一步训练拆解为 `前向 + 反向 + 激活保存/重计算 + 梯度裁剪 + 优化器更新（AdamW 未融合 vs fused=True）+ 锁页 H2D 喂数`，精确给出避开共享内存换页的最大微批大小 `B_max_vram_store` / `B_max_vram_remat`、吃满算力的饱和批大小 `B_saturation`、激活重计算净吞吐判据、梯度累加步数与最低 DataLoader 吞吐要求。
+- **多路程序与锁死超参多种子并发下界（`analyze_concurrent_workloads`、`sweep_optimal_job_packing`、`residual_gpu_envelope`、`prove_concurrent_makespan_z3`、`emit_concurrent_lean4_certificate`）**：对共享同一张芯片 Tensor Core、FP32 ALU、SFU、HBM 带宽、L2 容量、显存容量与 PCIe 通道的 $P$ 个同构/异构任务联合求守恒下界，定量区分异构互补重叠（$T_{\text{conc}} < \sum T_p$）、同构撞墙、L2 互踢悬崖与总显存越界导致的并发慢于串行排队，并在科学实验锁死 `batch_size` 时给出最优同卡并跑路数 $P^*$（对比多进程与单进程 `vmap` 合包）。
+
 ## 机器核验下界证书与三层显式假设（Z3 + SymPy + Lean 4）
 
 Proofline 将纯 CPU 图追踪与**显式理想化 Roofline / 调度模型**下的机器核验绑定在一起。Z3 与 Lean 4 证明的是“在该组显式调度与硬件公理内部不存在更快的合法调度”，而不是对真实芯片微码、驱动或编译器实现做端到端语义验证。每份证书都显式依赖三层假设：

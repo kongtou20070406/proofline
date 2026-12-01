@@ -86,6 +86,25 @@ def main() -> None:
         action="store_true",
         help="run idle-gated live Eager vs CUDAGraph timing and decompose gap into 4 Roofline buckets",
     )
+    p.add_argument(
+        "--train-saturate",
+        action="store_true",
+        help="run full 6-stage training saturation planner (B_max, B_sat, remat test, AdamW fused, and multi-job P*)",
+    )
+    p.add_argument(
+        "--lock-batch",
+        action="store_true",
+        help="treat input batch_size as scientifically locked during --train-saturate and focus on multi-seed packing",
+    )
+    p.add_argument(
+        "--pack-jobs",
+        type=int,
+        default=0,
+        help="evaluate concurrent co-scheduling makespan & throughput across P jobs (or all --model specs if P=1)",
+    )
+    p.add_argument("--bg-vram-gb", type=float, default=0.0, help="background occupied VRAM in GB for residual envelope")
+    p.add_argument("--bg-tc-util-pct", type=float, default=0.0, help="background Tensor/ALU utilization %% (0..98)")
+    p.add_argument("--bg-bw-util-pct", type=float, default=0.0, help="background HBM bandwidth utilization %% (0..98)")
     a = p.parse_args()
 
     from .calibrate import load_profile
@@ -109,6 +128,16 @@ def main() -> None:
     if a.profile:
         gpu, a0, _ = load_profile(a.profile)
         print("using calibrated profile: %s  a0=%.3fms" % (gpu, a0 * 1e3))
+    if a.bg_vram_gb > 0.0 or a.bg_tc_util_pct > 0.0 or a.bg_bw_util_pct > 0.0:
+        from .training_and_concurrency import residual_gpu_envelope
+
+        gpu = residual_gpu_envelope(
+            gpu,
+            used_vram_gb=a.bg_vram_gb,
+            tc_util_pct=a.bg_tc_util_pct,
+            bw_util_pct=a.bg_bw_util_pct,
+        )
+        print("using residual GPU envelope: %s" % gpu)
 
     if a.advise_gguf:
         from .advisor import advise_gguf_graph, print_graph_advice
@@ -324,6 +353,31 @@ def main() -> None:
             grep = profile_live_gap(mod, shape, gpu=gpu, dtype=a.dtype)
             print(f"\n[Live Gap Attribution] {mname}:")
             print(_json.dumps(grep, indent=2, ensure_ascii=False))
+
+    if a.train_saturate:
+        import json as _json
+        from .training_and_concurrency import analyze_training_saturation
+
+        for mname, mod in models.items():
+            srep = analyze_training_saturation(
+                mod, shape, gpu=gpu, dtype=a.dtype, lock_batch_size=a.lock_batch
+            )
+            print(f"\n[Training Saturation & Packing] {mname}:")
+            print(_json.dumps(srep, indent=2, ensure_ascii=False))
+
+    if a.pack_jobs > 0:
+        import json as _json
+        from .training_and_concurrency import analyze_concurrent_workloads, workload_from_module
+
+        t_phase = "forward" if a.phase == "forward" else "train"
+        wls = []
+        for mname, mod in models.items():
+            w = workload_from_module(mod, shape, gpu=gpu, name=mname, dtype=a.dtype, phase=t_phase)
+            wls.extend([w] * (a.pack_jobs if len(models) == 1 else 1))
+        mp_c = analyze_concurrent_workloads(wls, gpu=gpu, mode="multiprocess")
+        pk_c = analyze_concurrent_workloads(wls, gpu=gpu, mode="shared_process_packed")
+        print("\n[Concurrent Multi-Program Bounds]")
+        print(_json.dumps({"multiprocess": mp_c, "shared_process_packed": pk_c}, indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":

@@ -73,8 +73,19 @@ from .recurrent_and_gap import (
     profile_live_gap,
     sweep_2d_phase_surface,
 )
+from .training_and_concurrency import (
+    ConcurrentWorkloadSpec,
+    analyze_concurrent_workloads,
+    analyze_training_saturation,
+    emit_concurrent_lean4_certificate,
+    prove_concurrent_makespan_z3,
+    residual_gpu_envelope,
+    sweep_optimal_job_packing,
+    workload_from_llm,
+    workload_from_module,
+)
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 __all__ = [
     "__version__",
@@ -90,6 +101,15 @@ __all__ = [
     "sweep_2d_phase_surface",
     "attribute_from_profiler_trace",
     "profile_live_gap",
+    "ConcurrentWorkloadSpec",
+    "workload_from_module",
+    "workload_from_llm",
+    "residual_gpu_envelope",
+    "analyze_concurrent_workloads",
+    "sweep_optimal_job_packing",
+    "analyze_training_saturation",
+    "prove_concurrent_makespan_z3",
+    "emit_concurrent_lean4_certificate",
     "trace_canonical_dag",
     "canonicalize_dag",
     "evaluate_canonical_bounds",
