@@ -71,6 +71,21 @@ def main() -> None:
     )
     p.add_argument("--draft-gguf", default=None, help="optional speculative draft .gguf file for --advise-gguf")
     p.add_argument("--spec-tokens", type=int, default=0, help="speculative draft token count K_spec for --advise-gguf")
+    p.add_argument(
+        "--recurrent-rollout",
+        action="store_true",
+        help="analyze weight-shared recurrent L2 residency, CUDAGraph gain, and free planning batch size B_free",
+    )
+    p.add_argument(
+        "--from-trace",
+        default=None,
+        help="path to offline torch.profiler Chrome trace JSON for 4-bucket Measured-vs-Roofline attribution",
+    )
+    p.add_argument(
+        "--profile-gap",
+        action="store_true",
+        help="run idle-gated live Eager vs CUDAGraph timing and decompose gap into 4 Roofline buckets",
+    )
     a = p.parse_args()
 
     from .calibrate import load_profile
@@ -101,8 +116,17 @@ def main() -> None:
         )
         print_graph_advice(rep_g)
         return
+    if a.from_trace and (not a.model or not a.input):
+        import json as _json
+        from .recurrent_and_gap import attribute_from_profiler_trace
+
+        gpu_t = GPU_PRESETS.get(a.gpu)
+        if gpu_t is None:
+            raise SystemExit("unknown gpu %r; see --list-gpus" % a.gpu)
+        print(_json.dumps(attribute_from_profiler_trace(a.from_trace, gpu=gpu_t, dtype=a.dtype), indent=2, ensure_ascii=False))
+        return
     if not a.model or not a.input:
-        raise SystemExit("--model and --input are required (or use --list-gpus / --symbolic / --advise-gguf)")
+        raise SystemExit("--model and --input are required (or use --list-gpus / --symbolic / --advise-gguf / --from-trace)")
 
     gpu = GPU_PRESETS.get(a.gpu)
     if gpu is None:
@@ -265,6 +289,45 @@ def main() -> None:
         for mname, mod in models.items():
             adv_rep = advise_torch_graph(mod, shape, gpu=gpu, dtype=a.dtype)
             print_graph_advice(adv_rep)
+
+    if a.recurrent_rollout:
+        import json as _json
+        from .recurrent_and_gap import analyze_recurrent_rollout
+
+        for mname, mod in models.items():
+            rrep = analyze_recurrent_rollout(mod, shape, gpu=gpu, dtype=a.dtype)
+            print(
+                "\n[Recurrent Rollout & Planning] %-14s reuse_steps=%d L2_resident=%s CUDAGraph_ok=%s "
+                "T_eager=%.1fus -> T_graph_L2=%.1fus (%.2fx) | B_free=%d"
+                % (
+                    mname,
+                    rrep["max_param_reuse_steps"],
+                    rrep["l2_recurrent_resident_b1"],
+                    rrep["cudagraph_compatible"],
+                    rrep["T_eager_b1_us"],
+                    rrep["T_cudagraph_l2_b1_us"],
+                    rrep["cudagraph_speedup_vs_eager_x"],
+                    rrep["free_planning_batch_size"],
+                )
+            )
+
+    if a.from_trace:
+        import json as _json
+        from .recurrent_and_gap import attribute_from_profiler_trace
+
+        for mname, mod in models.items():
+            trep = attribute_from_profiler_trace(a.from_trace, model=mod, example_input=shape, gpu=gpu, dtype=a.dtype)
+            print(f"\n[Offline Trace Attribution] {mname}:")
+            print(_json.dumps(trep, indent=2, ensure_ascii=False))
+
+    if a.profile_gap:
+        import json as _json
+        from .recurrent_and_gap import profile_live_gap
+
+        for mname, mod in models.items():
+            grep = profile_live_gap(mod, shape, gpu=gpu, dtype=a.dtype)
+            print(f"\n[Live Gap Attribution] {mname}:")
+            print(_json.dumps(grep, indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":

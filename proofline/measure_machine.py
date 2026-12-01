@@ -3,11 +3,153 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
+import os
 import platform
+import re
+import subprocess
+import sys
 import time
 
 import torch
+
+try:
+    import triton
+    import triton.language as tl
+
+    HAS_TRITON = True
+except Exception:
+    HAS_TRITON = False
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _sfu_register_chain_kernel(in_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+        pid = tl.program_id(axis=0)
+        offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offs < n_elements
+        v = tl.load(in_ptr + offs, mask=mask, other=0.5)
+        # 64 bounded non-cancelling iterations in registers: v <- rsqrt(exp2(v)) in (0.73, 0.97)
+        # Each iteration issues 1 `mufu.ex2` + 1 `mufu.rsq` = 2 pure hardware SFU ops (128 SFU ops / elem).
+        for _ in tl.static_range(64):
+            v = tl.rsqrt(tl.math.exp2(v))
+        tl.store(out_ptr + offs, v, mask=mask)
+
+
+def _detect_host_ram_gb() -> float:
+    """Detect physical host / unified RAM in decimal GB across macOS, Linux, and Windows."""
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=3).strip()
+            return float(int(out)) / 1e9
+        if sys.platform.startswith("linux") and hasattr(os, "sysconf"):
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_sz = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and page_sz > 0:
+                return float(pages * page_sz) / 1e9
+        if sys.platform == "win32":
+
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return float(stat.ullTotalPhys) / 1e9
+    except Exception:
+        pass
+    return 0.0
+
+
+def _detect_apple_silicon_chip() -> str:
+    """Detect exact Apple Silicon SoC brand string (e.g. 'Apple M3 Max') on macOS."""
+    if sys.platform == "darwin":
+        try:
+            brand = subprocess.check_output(
+                ["sysctl", "-n", "machdep.cpu.brand_string"], text=True, stderr=subprocess.DEVNULL, timeout=3
+            ).strip()
+            if brand:
+                return brand
+        except Exception:
+            pass
+        try:
+            sp = subprocess.check_output(
+                ["system_profiler", "SPHardwareDataType"], text=True, stderr=subprocess.DEVNULL, timeout=5
+            )
+            m = re.search(r"Chip:\s*(.+)", sp)
+            if m:
+                return m.group(1).strip()
+        except Exception:
+            pass
+    return f"Apple-MPS ({platform.machine()})"
+
+
+def _sfu_chain_32(v: torch.Tensor) -> torch.Tensor:
+    for _ in range(32):
+        v = torch.rsqrt(torch.exp2(v))
+    return v
+
+
+def _measure_sfu_peak(backend: str, it_bw: int) -> tuple[float, str]:
+    """Measure pure SFU throughput via register-fused non-cancelling chains rather than unfused HBM ops."""
+    # Tier 1: Triton register-resident 128-SFU-op chain on CUDA (16.0 FLOP/Byte arithmetic intensity)
+    if backend == "cuda" and HAS_TRITON:
+        try:
+            sfu_n = 1024 * 1024
+            s_in = torch.rand(sfu_n, device=backend, dtype=torch.float32) * 0.8 + 0.1
+            s_out = torch.empty_like(s_in)
+            grid = (sfu_n // 256,)
+            t_sfu = _best(
+                lambda: _sfu_register_chain_kernel[grid](s_in, s_out, sfu_n, BLOCK_SIZE=256),
+                backend=backend,
+                it=max(10, it_bw * 2),
+                rep=3,
+            )
+            return (128.0 * sfu_n) / t_sfu, "triton_register_chain_128op"
+        except Exception:
+            pass
+
+    # Tier 2: `torch.compile` fused 64-SFU-op register chain (works on CUDA / MPS / CPU when compiler exists)
+    if hasattr(torch, "compile"):
+        try:
+            sfu_n = 1024 * 1024 if backend != "cpu" else 65536
+            s_in = torch.rand(sfu_n, device=backend, dtype=torch.float32) * 0.8 + 0.1
+            compiled_fn = torch.compile(_sfu_chain_32)
+            _ = compiled_fn(s_in)
+            _sync(backend)
+            t_sfu = _best(lambda: compiled_fn(s_in), backend=backend, it=it_bw, rep=3)
+            return (64.0 * sfu_n) / t_sfu, "torch_compile_register_chain_64op"
+        except Exception:
+            pass
+
+    # Tier 3: L2/SLC-resident 1 MB working set (262,144 fp32 elems, captured in CUDAGraph on CUDA)
+    sfu_n = 262144 if backend != "cpu" else 65536
+    s_in = torch.rand(sfu_n, device=backend, dtype=torch.float32) * 0.8 + 0.1
+    if backend == "cuda":
+        g_sfu = torch.cuda.CUDAGraph()
+        s_out = torch.empty_like(s_in)
+        with torch.cuda.graph(g_sfu):
+            v = s_in
+            for _ in range(16):
+                v = torch.rsqrt(torch.exp2(v))
+            s_out.copy_(v)
+        t_sfu = _best(lambda: g_sfu.replay(), backend=backend, it=max(10, it_bw * 2), rep=3)
+        return (32.0 * sfu_n) / t_sfu, "cudagraph_l2_resident_32op"
+
+    t_sfu = _best(lambda: _sfu_chain_32(s_in), backend=backend, it=max(3, it_bw), rep=3)
+    return (64.0 * sfu_n) / t_sfu, "l2_resident_chain_64op"
 
 
 def detect_backend() -> str:
@@ -48,13 +190,18 @@ def measure(dev: str | None = None, n: int | None = None) -> dict:
         n_vec = 1024 * 1024
         it_fast, it_gemm, it_bw = 200, 5, 5
         device_name = platform.processor() or "CPU"
-        vram_gb = 0.0
+        vram_gb = _detect_host_ram_gb()
     elif backend == "mps":
         n_gemm = int(n) if n is not None else 4096
         n_vec = 32 * 1024 * 1024
         it_fast, it_gemm, it_bw = 500, 10, 10
-        device_name = f"Apple-MPS ({platform.machine()})"
-        vram_gb = 0.0
+        device_name = _detect_apple_silicon_chip()
+        vram_gb = _detect_host_ram_gb()
+        if vram_gb <= 0.0 and hasattr(torch, "mps") and hasattr(torch.mps, "recommended_max_memory"):
+            try:
+                vram_gb = float(torch.mps.recommended_max_memory()) / 1e9
+            except Exception:
+                vram_gb = 0.0
     else:
         n_gemm = int(n) if n is not None else 8192
         n_vec = 128 * 1024 * 1024
@@ -111,12 +258,8 @@ def measure(dev: str | None = None, n: int | None = None) -> dict:
         if backend == "cuda" and prev_tf32 is not None:
             torch.backends.cuda.matmul.allow_tf32 = prev_tf32
 
-    # SFU throughput (exp + rsqrt)
-    sfu_n = min(n_vec, 16 * 1024 * 1024)
-    s_in = torch.rand(sfu_n, device=backend, dtype=torch.float32) + 0.1
-    t_sfu = _best(lambda: torch.rsqrt(torch.exp(s_in)), backend=backend, it=it_bw, rep=3)
-    f_sfu = (2.0 * sfu_n) / t_sfu
-    del s_in
+    # SFU throughput via register-fused non-cancelling exp2+rsqrt chain
+    f_sfu, sfu_method = _measure_sfu_peak(backend, it_bw)
 
     # Device memory streaming bandwidth (read + write = 2 * numel * element_size)
     big = torch.randn(n_vec, device=backend, dtype=torch.float16)
@@ -144,6 +287,7 @@ def measure(dev: str | None = None, n: int | None = None) -> dict:
         "F_bf16": f_bf16,
         "F_fp32": f_fp32,
         "F_sfu": f_sfu,
+        "sfu_method": sfu_method,
         "BW": bw,
         "host_bw_gbs": host_bw_gbs,
         "t": tau_eager,
@@ -163,10 +307,11 @@ def main(argv: list[str] | None = None) -> None:
     print(json.dumps(r, indent=2))
     if not args.json:
         print()
+        clean_tag = re.sub(r"\s+", "-", r["device_name"].strip()) or backend
         print(
             '    GPU("%s", %.3e, %.3e, %.3e, F_fp32=%.3e, F_sfu=%.3e, tau_graph=%.3e, tau_eager=%.3e, vram_gb=%.2f, host_bw_gbs=%.2f),'
             % (
-                r["device_name"].split()[-1],
+                clean_tag,
                 r["F_bf16"],
                 r["BW"],
                 r["tau_eager"],

@@ -436,6 +436,18 @@ class _DAGTraceMeter(TorchDispatchMode):
             # Softmax / Norm backward ~1.5-2x forward for activation grad
             w_bwd_dx = (1.5 if "softmax" in short else 1.5) * w_fwd if req_grad_in else 0.0
             w_bwd_dw = (0.5 * w_fwd) if req_grad_param else 0.0
+        elif kind == "linalg_decomp" and in_tensors and in_tensors[0].dim() >= 2:
+            p_dim = min(int(in_tensors[0].shape[-2]), int(in_tensors[0].shape[-1]))
+            tau_fwd = float(max(1, p_dim // 16)) if "triangular" in short else float(max(2, p_dim))
+            tau_bwd = tau_fwd
+            node_attrs["matrix_rank_min"] = p_dim
+            node_attrs["matrix_shape"] = (int(in_tensors[0].shape[-2]), int(in_tensors[0].shape[-1]))
+        elif kind == "scatter_atomic" and len(in_tensors) >= 3:
+            dst_n = max(1, int(in_tensors[0].shape[0]))
+            src_n = int(in_tensors[-1].shape[0])
+            node_attrs["atomic_fan_in"] = float(src_n) / float(dst_n)
+            node_attrs["src_rows"] = src_n
+            node_attrs["dst_rows"] = dst_n
         elif kind == "pointwise":
             w_bwd_dx = w_fwd if req_grad_in else 0.0
             w_bwd_dw = 0.0

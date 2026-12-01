@@ -198,6 +198,7 @@ register_custom_op(
 - **同源投影横向合并与混合量化阻断诊断**：自动揪出共享同一输入激活的兄弟矩阵乘（`Q+K+V`、`ffn_gate+ffn_up`、混合线性注意力的 `attn_gate+ssm_alpha+ssm_beta`），计入合并前后的 SM 波次尾数收益，并明确标出阻断合并的混合量化格式（例如 `Q5_K` 与 `IQ4_XS` 混排）。
 - **窄矩阵 SM 波次空转与投机批验 `M=1+K` 分派退化**：定位输出行数不足 `0.5 * N_SM` 的极窄投影（如 `N=48` 在 170 SM 卡上的空转），量化非线性查表量化（`IQ4_XS` 等）在小批量投机验证时的 `MMVQ/MMQ` 分派损耗，并在 `MMVQ_MAX_BATCH_SIZE=8` 边界内自动扫描最优 `spec_tokens` 与置信度门限。
 - **尾声融合、手写注意力折叠、SSM 持久核与代数冗余清理**：逐项核算消除中间张量 HBM 落盘、合并细碎状态递推算子与清除死分支/零元冗余的真实收益。
+- **权共享循环 L2 驻留与免费规划批大小（`--recurrent-rollout`）、矩阵分解/点云散射诊断与离线 Trace 四段式归因（`--from-trace` / `--profile-gap`）**：Proofline v1.1 自动识别展开循环中的共享权重，计算 L2 驻留态时延与不显著增加单步延迟的**免费并行候选轨迹数 $B_{\text{free}}$**；补齐 `torch.linalg.{qr,svd,cholesky,solve_triangular}` 的逐列串行步数与主机同步屏障识别，以及 `cdist`、`index_add`、`scatter_reduce` 高扇入原子写冲突与二维相图扫描（`sweep_2d_phase_surface`）；并支持直接读取 Colab/本地导出的 `torch.profiler` JSON 将实测时延拆解为调度空转、未融合读写、算子核效率差距与规范图下界四部分。
 
 ## 机器核验下界证书与三层显式假设（Z3 + SymPy + Lean 4）
 

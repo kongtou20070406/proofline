@@ -106,8 +106,21 @@ _TRANSCENDENTAL_PW_OPS = {
 _MEMORY_ONLY_BARRIER_OPS = {
     "constant_pad_nd", "reflection_pad1d", "reflection_pad2d", "reflection_pad3d",
     "replication_pad1d", "replication_pad2d", "replication_pad3d",
-    "gather", "scatter", "scatter_add", "index_select", "index",
+    "gather", "scatter", "index_select", "index",
 }
+
+_SCATTER_ATOMIC_OPS = {
+    "index_add", "index_add_", "scatter_add", "scatter_add_",
+    "scatter_reduce", "scatter_reduce_", "index_put", "index_put_",
+}
+
+_LINALG_DECOMP_OPS = {
+    "linalg_qr", "_linalg_svd", "linalg_svd", "linalg_cholesky", "linalg_cholesky_ex",
+    "linalg_solve_triangular", "triangular_solve", "linalg_inv", "linalg_inv_ex",
+    "linalg_solve", "linalg_solve_ex", "linalg_eigh", "_linalg_eigh",
+}
+
+_CDIST_OPS = {"_euclidean_dist", "_cdist_forward", "cdist"}
 
 _ZERO_FLOP_PW_OPS = {
     "clone", "_to_copy", "copy_", "fill_", "zero_", "zeros_like", "ones_like",
@@ -133,10 +146,18 @@ def _classify_op(func_name: str) -> str:
     if func_name.startswith("prim."):
         return "prim"
     short = _short_op_name(func_name)
+    if short == "_linalg_check_errors":
+        return "prim"
     if short in _VIEW_OPS:
         return "view"
     if short == "embedding":
         return "embedding"
+    if short in _LINALG_DECOMP_OPS:
+        return "linalg_decomp"
+    if short in _CDIST_OPS:
+        return "cdist"
+    if short in _SCATTER_ATOMIC_OPS:
+        return "scatter_atomic"
     if short in _FFT_OPS or short.startswith("_fft_"):
         return "fft"
     if short == "deform_conv2d":
@@ -464,6 +485,40 @@ def _op_flops(func_name: str, kind: str, args: tuple[Any, ...], kwargs: dict[str
                 return int(2 * in_el)
             return int(in_el)
 
+        if kind == "linalg_decomp" and tensors_in:
+            a0 = tensors_in[0]
+            cf = 4 if a0.is_complex() else 1
+            b_sz = _prod(a0.shape[:-2]) if a0.dim() > 2 else 1
+            m_d = int(a0.shape[-2]) if a0.dim() >= 2 else 1
+            n_d = int(a0.shape[-1]) if a0.dim() >= 2 else 1
+            p_min, q_max = min(m_d, n_d), max(m_d, n_d)
+            if "qr" in short:
+                # Householder QR + Q formation in reduced mode
+                return int(cf * b_sz * max(1.0, 4.0 * q_max * (p_min**2) - (4.0 / 3.0) * (p_min**3)))
+            if "svd" in short:
+                return int(cf * b_sz * (6.0 * q_max * (p_min**2) + 20.0 * (p_min**3)))
+            if "cholesky" in short:
+                return int(cf * b_sz * max(1.0, (1.0 / 3.0) * (n_d**3)))
+            if "triangular" in short and len(tensors_in) >= 2:
+                rhs = tensors_in[1]
+                k_rhs = int(rhs.shape[-1]) if rhs.dim() >= 2 else 1
+                return int(cf * b_sz * (n_d**2) * k_rhs)
+            if "eigh" in short or "inv" in short:
+                return int(cf * b_sz * max(1.0, (8.0 / 3.0) * (n_d**3)))
+            return int(cf * b_sz * max(1.0, (2.0 / 3.0) * (n_d**3)))
+
+        if kind == "cdist" and len(tensors_in) >= 2:
+            x1, x2 = tensors_in[0], tensors_in[1]
+            b_sz = _prod(x1.shape[:-2]) if x1.dim() > 2 else 1
+            p_n = int(x1.shape[-2]) if x1.dim() >= 2 else 1
+            d_f = int(x1.shape[-1]) if x1.dim() >= 1 else 1
+            r_n = int(x2.shape[-2]) if x2.dim() >= 2 else 1
+            return int(b_sz * p_n * r_n * (3 * d_f + 1))
+
+        if kind == "scatter_atomic" and tensors_in:
+            src_t = tensors_in[-1]
+            return int(src_t.numel())
+
         if kind == "spatial_mem":
             if short == "scatter_add" and len(tensors_in) >= 3:
                 return int(tensors_in[2].numel())
@@ -528,9 +583,19 @@ class CostMeter(TorchDispatchMode):
         self._stage_read_roots: list[dict[int, int]] = []
         self._stage_escaped: list[dict[int, int]] = []
         self.external_inputs_seen: dict[int, int] = {}
+        self.param_root_ids: set[int] = set()
+        self.param_stage_reads: dict[int, int] = {}
+        self.host_sync_ops: dict[str, int] = {}
         self.custom_ops_used: dict[str, int] = {}
         self.dynamic_ops_used: dict[str, int] = {}
         self.auto_inferred_ops: dict[str, str] = {}
+
+    def register_parameters(self, model: torch.nn.Module) -> None:
+        for p in model.parameters():
+            if p is None:
+                continue
+            root_id, _, _ = self._register_external(p)
+            self.param_root_ids.add(root_id)
 
     def _register_external(self, t: torch.Tensor) -> tuple[int, int | None, int]:
         tid = id(t)
@@ -554,6 +619,8 @@ class CostMeter(TorchDispatchMode):
         if delta > 0:
             self._stage_read_roots[sid][root_id] = new_total
             self.stage_ext_read_bytes[sid] += delta
+            if root_id in self.param_root_ids:
+                self.param_stage_reads[root_id] = self.param_stage_reads.get(root_id, 0) + 1
         if p_sid is None:
             prev_ext = self.external_inputs_seen.get(root_id, 0)
             self.external_inputs_seen[root_id] = max(prev_ext, min(max_nb, already + nb))
@@ -645,6 +712,8 @@ class CostMeter(TorchDispatchMode):
             return func(*args, **kwargs)
         name = str(func)
         short = _short_op_name(name)
+        if short == "_linalg_check_errors":
+            self.host_sync_ops[short] = self.host_sync_ops.get(short, 0) + 1
         out, handled_custom = _dispatch_or_auto_synthesize(self, func, name, short, args, kwargs)
         if handled_custom:
             return out
@@ -681,12 +750,22 @@ class CostMeter(TorchDispatchMode):
             gathered_b = min(_tensor_nbytes(w_t), int(idx_t.numel()) * emb_dim * int(w_t.element_size()))
             unfused_bytes = gathered_b + _tensor_nbytes(idx_t) + sum(_tensor_nbytes(t) for t in out_tensors)
             in_infos = [(in_infos[0][0], in_infos[0][1], gathered_b), *in_infos[1:]]
+        elif kind == "scatter_atomic" and len(in_tensors) >= 3:
+            # Irregular atomic RMW (`index_add`, `scatter_reduce`): source + index read + atomic target read+write
+            src_b = _tensor_nbytes(in_tensors[-1])
+            idx_b = sum(_tensor_nbytes(t) for t in in_tensors[1:-1])
+            unfused_bytes = 3 * src_b + idx_b
         else:
             unfused_bytes = sum(_tensor_nbytes(t) for t in in_tensors) + sum(_tensor_nbytes(t) for t in out_tensors)
         r = self.rec.setdefault(name, {"count": 0, "flops": 0, "bytes": 0})
         r["count"] += 1
         r["flops"] += flops
         r["bytes"] += unfused_bytes
+
+        op_serial = 1.0
+        if kind == "linalg_decomp" and in_tensors and in_tensors[0].dim() >= 2:
+            p_dim = min(int(in_tensors[0].shape[-2]), int(in_tensors[0].shape[-1]))
+            op_serial = float(max(1, p_dim // 16)) if "triangular" in short else float(max(2, p_dim))
 
         producer_sids = [p_sid for _, p_sid, _ in in_infos if p_sid is not None]
         if kind == "pointwise" and producer_sids:
@@ -697,7 +776,7 @@ class CostMeter(TorchDispatchMode):
             self.stage_flops.append(0.0)
             self.stage_ext_read_bytes.append(0)
             self.stage_kinds.append(kind)
-            self.stage_serial_steps.append(1.0)
+            self.stage_serial_steps.append(op_serial)
             self.stage_bwd_ratios.append(2.0)
             self._stage_read_roots.append({})
             self._stage_escaped.append({})
@@ -740,6 +819,7 @@ def analyze(
         m_trace, custom_ops=custom_ops, custom_modules=custom_modules, enabled=enable_custom_ops
     ):
         with FakeTensorMode(allow_non_fake_inputs=True):
+            cm.register_parameters(m_trace)
             pos_in, kw_in = materialize_meta_inputs(input_shape, target_dtype)
             with bind_active_tracer(cm), cm, torch.no_grad():
                 try:
@@ -750,6 +830,7 @@ def analyze(
         if out_val is None and fwd_error is not None:
             # Clean fallback in case custom module rejects FakeTensorMode nesting.
             cm = CostMeter()
+            cm.register_parameters(m_trace)
             fwd_error = None
             pos_meta, kw_meta = materialize_meta_inputs(input_shape, target_dtype)
             with bind_active_tracer(cm), cm, torch.no_grad():
@@ -806,12 +887,28 @@ def analyze(
     # Stage breakdown determines overall binding regime cleanly.
     stage_comp_tot = sum(w / f_eff for w, _ in stages)
     stage_mem_tot = sum(q / bw for _, q in stages)
-    stage_ser_tot = n_stages * tau_g
+    stage_ser_tot = sum(serial_steps_list) * tau_g if stages else 0.0
     binding = max(
         {"compute": stage_comp_tot, "memory": stage_mem_tot, "serial": stage_ser_tot}.items(),
         key=lambda kv: kv[1],
     )[0]
     ai = W_total / max(Q_fused, 1.0)
+
+    # Weight-shared recurrent L2 cache reuse detection
+    max_param_reuse = max(cm.param_stage_reads.values(), default=1)
+    unique_param_bytes = sum(cm._root_bytes.get(rid, 0) for rid in cm.param_stage_reads)
+    repeated_param_bytes = sum(
+        max(0, cnt - 1) * cm._root_bytes.get(rid, 0) for rid, cnt in cm.param_stage_reads.items()
+    )
+    l2_cap = float(getattr(gpu, "sram_bytes", 0.0) or 0.0)
+    l2_bw = float(getattr(gpu, "l2_bw_gbs", 0.0) or 0.0) * 1e9
+    l2_recurrent_resident = bool(max_param_reuse > 1 and l2_cap > 0 and unique_param_bytes <= 0.85 * l2_cap)
+    if l2_recurrent_resident and l2_bw > bw and stages:
+        q_hbm_rec = max(0.0, Q_fused - float(repeated_param_bytes))
+        t_mem_rec = q_hbm_rec / bw + float(repeated_param_bytes) / l2_bw
+        t_stage_l2_rec = max(t_compute, t_mem_rec, t_serial)
+    else:
+        t_stage_l2_rec = t_stage_fwd
 
     top = sorted(per.items(), key=lambda kv: -kv[1]["count"])[:12]
     out: dict[str, Any] = {
@@ -833,6 +930,11 @@ def analyze(
         "T_memory_us": t_memory * 1e6,
         "T_serial_us": t_serial * 1e6,
         "T_stage_fwd_us": t_stage_fwd * 1e6,
+        "T_stage_l2_recurrent_us": t_stage_l2_rec * 1e6,
+        "max_param_reuse_steps": int(max_param_reuse),
+        "l2_recurrent_resident": l2_recurrent_resident,
+        "repeated_param_MB": repeated_param_bytes / 1e6,
+        "host_sync_ops": dict(cm.host_sync_ops),
         "T_stage_train_us": t_stage_train * 1e6,
         "T_abs_floor_fwd_us": t_abs_floor_fwd * 1e6,
         "T_no_fusion_us": t_no_fusion * 1e6,

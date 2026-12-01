@@ -62,8 +62,14 @@ from .microarch import (
     print_hardware_compare,
 )
 from .precision import PrecisionSpec, precision_sweep, print_precision_sweep
+from .recurrent_and_gap import (
+    analyze_recurrent_rollout,
+    attribute_from_profiler_trace,
+    profile_live_gap,
+    sweep_2d_phase_surface,
+)
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 __all__ = [
     "__version__",
@@ -75,6 +81,10 @@ __all__ = [
     "advise_torch_graph",
     "advise_gguf_graph",
     "print_graph_advice",
+    "analyze_recurrent_rollout",
+    "sweep_2d_phase_surface",
+    "attribute_from_profiler_trace",
+    "profile_live_gap",
     "trace_canonical_dag",
     "canonicalize_dag",
     "evaluate_canonical_bounds",

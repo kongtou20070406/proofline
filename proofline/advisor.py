@@ -270,6 +270,72 @@ def advise_torch_graph(
             )
         )
 
+    # 6. Weight-Shared Recurrent Loop L2 Residency & CUDA Graph Replay
+    if int(m_rep.get("max_param_reuse_steps", 1)) >= 3 and bool(m_rep.get("l2_recurrent_resident", False)):
+        saved_l2_us = max(0.0, float(m_rep["T_stage_fwd_us"]) - float(m_rep["T_stage_l2_recurrent_us"]))
+        if saved_l2_us > 0.2:
+            raw_items.append(
+                (
+                    "recurrent_l2_residency_and_cudagraph",
+                    f"{m_rep['max_param_reuse_steps']}-step weight-shared loop ({m_rep['repeated_param_MB']:.2f} MB reused in L2)",
+                    saved_l2_us,
+                    True,
+                    f"Capture the {m_rep['max_param_reuse_steps']}-step weight-shared rollout inside `torch.cuda.CUDAGraph` "
+                    f"so shared weights stay resident in the {device.sram_bytes / 1e6:.0f} MB L2 cache across steps instead of "
+                    f"paying Python dispatch and cold HBM reload overhead.",
+                    {
+                        "reuse_steps": m_rep["max_param_reuse_steps"],
+                        "reused_param_MB": round(float(m_rep["repeated_param_MB"]), 3),
+                        "T_l2_recurrent_us": round(float(m_rep["T_stage_l2_recurrent_us"]), 3),
+                    },
+                )
+            )
+
+    # 7. cuSOLVER Sequential Panel Decompositions (`linalg.qr` / `svd` / `cholesky`) & Host Sync Barriers
+    linalg_nodes = [n for n in raw_dag.nodes if n.kind == "linalg_decomp"]
+    if linalg_nodes:
+        linalg_ser_us = sum((n.tau_fwd - 1.0) * tau_g * 1e6 for n in linalg_nodes) + (
+            len(m_rep.get("host_sync_ops", {})) * tau_e * 1e6
+        )
+        small_rank = [n for n in linalg_nodes if int(n.attrs.get("matrix_rank_min", 999)) <= 64]
+        raw_items.append(
+            (
+                "linalg_panel_serialization_and_sync",
+                f"{len(linalg_nodes)} decomposition op(s) ({', '.join(sorted({n.name for n in linalg_nodes}))})",
+                max(1.0, linalg_ser_us),
+                len(small_rank) == 0,
+                f"cuSOLVER panel factorizations incur O(rank) sequential steps and implicit host error-check syncs "
+                f"(blocking `CUDAGraph` capture). For small subspace rank <= 64, compare fixed-step Tensor-Core "
+                f"Newton-Schulz / Cayley / Gram-Schmidt orthogonalization.",
+                {
+                    "count": len(linalg_nodes),
+                    "small_rank_count": len(small_rank),
+                    "host_sync_ops": m_rep.get("host_sync_ops", {}),
+                },
+            )
+        )
+
+    # 8. Irregular Point-Cloud / Graph Scatter Atomic Contention (`index_add`, `scatter_reduce`)
+    high_fanin_scatters = [
+        n for n in raw_dag.nodes if n.kind == "scatter_atomic" and float(n.attrs.get("atomic_fan_in", 1.0)) >= 4.0
+    ]
+    if high_fanin_scatters:
+        max_fi = max(float(n.attrs.get("atomic_fan_in", 1.0)) for n in high_fanin_scatters)
+        scat_bytes = sum(n.Q_fwd for n in high_fanin_scatters)
+        # Random atomic RMW contention penalty (~3x slower effective BW than sorted segment-reduce)
+        saved_scat_us = (2.0 * scat_bytes / bw) * 1e6
+        raw_items.append(
+            (
+                "scatter_atomic_contention_csr",
+                f"{len(high_fanin_scatters)} scatter/index_add node(s) (max fan-in={max_fi:.1f} edges/node)",
+                max(0.5, saved_scat_us),
+                True,
+                f"Sort edge indices by destination node once per graph and replace random `index_add`/`scatter_reduce` "
+                f"(fan-in {max_fi:.1f}) with coalesced CSR segment reduction to avoid L2 atomic RMW serialization.",
+                {"count": len(high_fanin_scatters), "max_fan_in": round(max_fi, 2)},
+            )
+        )
+
     raw_items.sort(key=lambda x: x[2], reverse=True)
     denom = max(headroom_us, sum(x[2] for x in raw_items), 1e-9)
     prescriptions = [
