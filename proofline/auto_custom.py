@@ -191,23 +191,63 @@ def _parse_triton_kernel_ast(jf: Any) -> _ParsedTritonAST:
     return parsed
 
 
-def _eval_scalar_ast(node: ast.AST, env: dict[str, Any]) -> int | float | None:
-    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+def _eval_scalar_ast(node: ast.AST, env: dict[str, Any]) -> int | float | bool | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, bool)):
         return node.value
     if isinstance(node, ast.Name):
+        if node.id not in env:
+            return None
         val = env.get(node.id)
         if hasattr(val, "value"):
             val = val.value
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if isinstance(val, (int, float, bool)):
             return val
         return None
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+    if isinstance(node, ast.UnaryOp):
         v = _eval_scalar_ast(node.operand, env)
-        return -v if v is not None else None
+        if v is None:
+            return None
+        if isinstance(node.op, ast.USub):
+            return -v
+        if isinstance(node.op, ast.Not):
+            return not bool(v)
+        return None
+    if isinstance(node, ast.BoolOp):
+        vals = [_eval_scalar_ast(v, env) for v in node.values]
+        if isinstance(node.op, ast.And):
+            if any(v is not None and not bool(v) for v in vals):
+                return False
+            if all(v is not None for v in vals):
+                return all(bool(v) for v in vals)
+            return None
+        if isinstance(node.op, ast.Or):
+            if any(v is not None and bool(v) for v in vals):
+                return True
+            if all(v is not None for v in vals):
+                return any(bool(v) for v in vals)
+            return None
+    if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
+        l = _eval_scalar_ast(node.left, env)
+        r = _eval_scalar_ast(node.comparators[0], env)
+        if l is None or r is None:
+            return None
+        op = node.ops[0]
+        if isinstance(op, ast.Eq):
+            return l == r
+        if isinstance(op, ast.NotEq):
+            return l != r
+        if isinstance(op, ast.Lt):
+            return l < r  # type: ignore[operator]
+        if isinstance(op, ast.LtE):
+            return l <= r  # type: ignore[operator]
+        if isinstance(op, ast.Gt):
+            return l > r  # type: ignore[operator]
+        if isinstance(op, ast.GtE):
+            return l >= r  # type: ignore[operator]
     if isinstance(node, ast.BinOp):
         l = _eval_scalar_ast(node.left, env)
         r = _eval_scalar_ast(node.right, env)
-        if l is None or r is None:
+        if l is None or r is None or isinstance(l, bool) or isinstance(r, bool):
             return None
         if isinstance(node.op, ast.Add):
             return l + r
@@ -224,7 +264,7 @@ def _eval_scalar_ast(node: ast.AST, env: dict[str, Any]) -> int | float | None:
         if cname == "cdiv" and len(node.args) == 2:
             a = _eval_scalar_ast(node.args[0], env)
             b = _eval_scalar_ast(node.args[1], env)
-            if a is not None and b is not None and b > 0:
+            if a is not None and b is not None and not isinstance(a, bool) and not isinstance(b, bool) and b > 0:
                 return int(math.ceil(a / b))
         if cname in ("max", "maximum") and len(node.args) >= 2:
             vals = [_eval_scalar_ast(a, env) for a in node.args]
@@ -353,7 +393,13 @@ def _estimate_triton_ast_flops(
 
             if cname == "load" and arg_results:
                 ptr_shp = arg_results[0][0] or (default_blk,)
+                io_acc[0] += float(_prod_ints(ptr_shp))
                 return ptr_shp, True, tc_s, alu_s, sfu_s
+
+            if cname in ("store", "atomic_add", "atomic_max", "atomic_min") and len(arg_results) >= 2:
+                val_shp = arg_results[1][0] or arg_results[0][0] or (default_blk,)
+                io_acc[1] += float(_prod_ints(val_shp))
+                return val_shp, True, tc_s, alu_s, sfu_s
 
             if cname == "dot" and len(arg_results) >= 2:
                 sa = arg_results[0][0]
@@ -419,22 +465,33 @@ def _estimate_triton_ast_flops(
 
         return (), False, 0.0, 0.0, 0.0
 
-    def _walk_block(stmts: list[ast.stmt], mult: float) -> tuple[float, float, float]:
+    io_acc = [0.0, 0.0]  # [load_elems_per_call, store_elems_per_call]
+    unresolved_cf = [False]
+
+    def _walk_block(stmts: list[ast.stmt], mult: float) -> tuple[float, float, float, float, float]:
+        if mult <= 0.0:
+            return 0.0, 0.0, 0.0, 0.0, 0.0
         tc_tot = 0.0
         alu_tot = 0.0
         sfu_tot = 0.0
+        ld_tot = 0.0
+        st_tot = 0.0
         for st in stmts:
             if isinstance(st, ast.Assign):
+                io_acc[0] = io_acc[1] = 0.0
                 shp, is_d, tc, alu, sfu = _infer_expr(st.value)
                 tc_tot += mult * tc
                 alu_tot += mult * alu
                 sfu_tot += mult * sfu
+                ld_tot += mult * io_acc[0]
+                st_tot += mult * io_acc[1]
                 for tgt in st.targets:
                     if isinstance(tgt, ast.Name):
                         shape_env[tgt.id] = shp
                         if is_d:
                             data_tainted.add(tgt.id)
             elif isinstance(st, ast.AugAssign):
+                io_acc[0] = io_acc[1] = 0.0
                 s_tgt = shape_env.get(st.target.id, ()) if isinstance(st.target, ast.Name) else ()
                 d_tgt = (st.target.id in data_tainted) if isinstance(st.target, ast.Name) else False
                 s_val, d_val, tc, alu, sfu = _infer_expr(st.value)
@@ -444,45 +501,80 @@ def _estimate_triton_ast_flops(
                 tc_tot += mult * tc
                 alu_tot += mult * (alu + extra_alu)
                 sfu_tot += mult * sfu
+                ld_tot += mult * io_acc[0]
+                st_tot += mult * io_acc[1]
                 if isinstance(st.target, ast.Name):
                     shape_env[st.target.id] = b_shp
                     if is_d:
                         data_tainted.add(st.target.id)
             elif isinstance(st, ast.Expr):
+                io_acc[0] = io_acc[1] = 0.0
                 _, _, tc, alu, sfu = _infer_expr(st.value)
                 tc_tot += mult * tc
                 alu_tot += mult * alu
                 sfu_tot += mult * sfu
+                ld_tot += mult * io_acc[0]
+                st_tot += mult * io_acc[1]
             elif isinstance(st, ast.For):
-                trips = 1.0
+                trips: float | None = None
                 if isinstance(st.iter, ast.Call) and _call_func_name(st.iter) in ("range", "static_range"):
                     r_args = st.iter.args
                     if len(r_args) == 1:
                         stop = _eval_scalar_ast(r_args[0], scalar_env)
-                        if stop is not None and stop > 0:
-                            trips = float(stop)
+                        if stop is not None and not isinstance(stop, bool):
+                            trips = float(max(0, int(stop)))
                     elif len(r_args) >= 2:
-                        start = _eval_scalar_ast(r_args[0], scalar_env) or 0
+                        start = _eval_scalar_ast(r_args[0], scalar_env)
                         stop = _eval_scalar_ast(r_args[1], scalar_env)
-                        step = (_eval_scalar_ast(r_args[2], scalar_env) if len(r_args) >= 3 else 1) or 1
-                        if stop is not None and stop > start and step > 0:
-                            trips = float(math.ceil((stop - start) / step))
-                btc, balu, bsfu = _walk_block(st.body, mult * max(1.0, trips))
-                tc_tot += btc
-                alu_tot += balu
-                sfu_tot += bsfu
+                        step = _eval_scalar_ast(r_args[2], scalar_env) if len(r_args) >= 3 else 1
+                        if (
+                            start is not None
+                            and stop is not None
+                            and step is not None
+                            and not isinstance(start, bool)
+                            and not isinstance(stop, bool)
+                            and not isinstance(step, bool)
+                            and step != 0
+                        ):
+                            if (step > 0 and stop <= start) or (step < 0 and stop >= start):
+                                trips = 0.0
+                            else:
+                                trips = float(math.ceil((stop - start) / step))
+                if trips is None:
+                    unresolved_cf[0] = True
+                    trips = 1.0
+                if trips > 0.0:
+                    btc, balu, bsfu, bld, bst = _walk_block(st.body, mult * trips)
+                    tc_tot += btc
+                    alu_tot += balu
+                    sfu_tot += bsfu
+                    ld_tot += bld
+                    st_tot += bst
             elif isinstance(st, ast.If):
-                # Conservatively take max of if/else branches so conditional guards don't double-count
-                tc_t, alu_t, sfu_t = _walk_block(st.body, mult)
-                tc_e, alu_e, sfu_e = _walk_block(st.orelse, mult) if st.orelse else (0.0, 0.0, 0.0)
-                tc_tot += max(tc_t, tc_e)
-                alu_tot += max(alu_t, alu_e)
-                sfu_tot += max(sfu_t, sfu_e)
-        return tc_tot, alu_tot, sfu_tot
+                cond_v = _eval_scalar_ast(st.test, scalar_env)
+                if cond_v is not None:
+                    chosen = st.body if bool(cond_v) else st.orelse
+                    if chosen:
+                        btc, balu, bsfu, bld, bst = _walk_block(chosen, mult)
+                        tc_tot += btc
+                        alu_tot += balu
+                        sfu_tot += bsfu
+                        ld_tot += bld
+                        st_tot += bst
+                else:
+                    unresolved_cf[0] = True
+                    tc_t, alu_t, sfu_t, ld_t, st_t = _walk_block(st.body, mult)
+                    tc_e, alu_e, sfu_e, ld_e, st_e = _walk_block(st.orelse, mult) if st.orelse else (0.0, 0.0, 0.0, 0.0, 0.0)
+                    tc_tot += min(tc_t, tc_e)
+                    alu_tot += min(alu_t, alu_e)
+                    sfu_tot += min(sfu_t, sfu_e)
+                    ld_tot += min(ld_t, ld_e)
+                    st_tot += min(st_t, st_e)
+        return tc_tot, alu_tot, sfu_tot, ld_tot, st_tot
 
-    tc_prog, alu_prog, sfu_prog = _walk_block(fn_def.body, 1.0)
+    tc_prog, alu_prog, sfu_prog, ld_prog, st_prog = _walk_block(fn_def.body, 1.0)
     scale = float(n_programs)
-    return tc_prog * scale, alu_prog * scale, sfu_prog * scale
+    return tc_prog * scale, alu_prog * scale, sfu_prog * scale, ld_prog * scale, st_prog * scale, unresolved_cf[0]
 
 
 def _handle_triton_launch(kernel_obj: Any, grid: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
@@ -539,21 +631,31 @@ def _handle_triton_launch(kernel_obj: Any, grid: Any, args: tuple[Any, ...], kwa
         in_tensors = [t for t in all_ts if id(t) not in out_ids] or list(all_ts[:1])
 
     out_elems = sum(int(t.numel()) for t in out_tensors)
-    tc_flops, alu_flops, sfu_flops = _estimate_triton_ast_flops(parsed.tree, bound_map, n_programs, out_elems)
+    tc_flops, alu_flops, sfu_flops, ld_elems, st_elems, unresolved_cf = _estimate_triton_ast_flops(
+        parsed.tree, bound_map, n_programs, out_elems
+    )
     total_flops = tc_flops + alu_flops + sfu_flops
+
+    in_dedup_b = _dedup_tensor_bytes(in_tensors)
+    out_dedup_b = _dedup_tensor_bytes(out_tensors)
+    in_elem_b = max((int(t.element_size()) for t in in_tensors), default=4)
+    out_elem_b = max((int(t.element_size()) for t in out_tensors), default=4)
+    est_read_b = min(in_dedup_b, int(math.ceil(ld_elems * in_elem_b))) if ld_elems > 0 else (0 if total_flops == 0 and st_elems == 0 else in_dedup_b)
+    est_write_b = min(out_dedup_b, int(math.ceil(st_elems * out_elem_b))) if st_elems > 0 else (0 if total_flops == 0 and ld_elems == 0 else out_dedup_b)
 
     kind = "gemm" if tc_flops > 0 else "custom_triton"
     cost = CustomOpCost(
         name=parsed.fn_name,
         kind=kind,
         flops_fwd=total_flops,
-        bytes_read=_dedup_tensor_bytes(in_tensors),
-        bytes_write=_dedup_tensor_bytes(out_tensors),
+        bytes_read=est_read_b,
+        bytes_write=est_write_b,
         kernels=1,
         serial_steps=1.0,
         bwd_dx_ratio=2.0,
         bwd_dw_ratio=0.5 if len(in_tensors) >= 2 else 0.0,
         unit_flops={"tensor": tc_flops, "alu": alu_flops, "sfu": sfu_flops},
+        extra_attrs={"triton_unresolved_control_flow": unresolved_cf},
     )
     tracer.record_custom_op(cost, in_tensors, out_tensors[0] if len(out_tensors) == 1 else tuple(out_tensors))
     auto_rec = getattr(tracer, "auto_inferred_ops", None)
@@ -654,9 +756,26 @@ def _is_genuine_aten_shape_bug(exc: BaseException) -> bool:
     msg = str(exc).lower()
     if any(
         tok in msg
-        for tok in ("cuda", "meta", "faketensor", "not implemented", "backend", "data_ptr", "storage", "triton", "extension", "gpu")
+        for tok in (
+            "cuda",
+            "meta",
+            "faketensor",
+            "not implemented",
+            "notimplemented",
+            "backend",
+            "data_ptr",
+            "storage",
+            "triton",
+            "extension",
+            "gpu",
+            "pointer",
+            "_c.",
+            "compiled",
+        )
     ):
         return False
+    if isinstance(exc, (ValueError, TypeError, IndexError, KeyError, AssertionError)):
+        return True
     return any(
         tok in msg
         for tok in (
@@ -777,7 +896,12 @@ def _infer_generic_shape_and_flops(
             )
 
     # Case C: Linear / Matrix Contraction `(..., K)` with 2D weight `(N, K)` or `(K, N)`
-    if len(in_tensors) >= 2 and x0.dim() >= 2 and in_tensors[1].dim() == 2 and x0.is_floating_point():
+    # Require explicit contraction naming so elementwise binary ops on `[N, N]` tensors are never misclassified as GEMMs.
+    low_op = op_name.lower()
+    has_gemm_hint = any(tok in low_op for tok in ("linear", "matmul", "gemm", "mm", "proj", "fc", "mlp", "dense", "expert")) or (
+        len(p_low) >= 2 and any(wt in p_low[1] for wt in ("weight", "w", "kernel", "proj"))
+    )
+    if has_gemm_hint and len(in_tensors) >= 2 and x0.dim() >= 2 and in_tensors[1].dim() == 2 and x0.is_floating_point():
         w = in_tensors[1]
         k_in = int(x0.shape[-1])
         if int(w.shape[1]) == k_in:
@@ -793,6 +917,7 @@ def _infer_generic_shape_and_flops(
                 bytes_write=_tensor_nbytes(out),
                 kernels=1,
                 unit_flops={"tensor": flops, "alu": 0.0, "sfu": 0.0},
+                extra_attrs={"unverified_signature_heuristic": True},
             )
         if int(w.shape[0]) == k_in:
             n_out = int(w.shape[1])
@@ -807,14 +932,14 @@ def _infer_generic_shape_and_flops(
                 bytes_write=_tensor_nbytes(out),
                 kernels=1,
                 unit_flops={"tensor": flops, "alu": 0.0, "sfu": 0.0},
+                extra_attrs={"unverified_signature_heuristic": True},
             )
 
-    # Case D: Shape-preserving fused custom kernel (RMSNorm, RoPE, fused activation, recurrent scan, token permute)
+    # Case D: Shape-preserving custom kernel
     out = torch.empty(x0.shape, device="meta", dtype=x0.dtype if x0.is_floating_point() or x0.is_complex() else torch.float32)
     out_el = int(out.numel())
     low_name = op_name.lower()
     if any(tok in low_name for tok in ("scan", "rnn", "wkv", "gla", "delta", "ssm")):
-        # Infer state dimension from secondary inputs if present
         d_state = 16
         for t in in_tensors[1:]:
             if t.dim() >= 2 and int(t.shape[-1]) != int(x0.shape[-1]):
@@ -823,8 +948,10 @@ def _infer_generic_shape_and_flops(
         flops = float(9 * out_el * d_state)
     elif any(tok in low_name for tok in ("norm", "rope", "rotary", "softmax", "cross_entropy")):
         flops = float(6 * out_el)
+    elif any(tok in low_name for tok in ("add", "sub", "mul", "div", "relu", "neg", "abs", "clamp")):
+        flops = float(out_el)
     else:
-        flops = float(4 * out_el)
+        flops = float(out_el)
 
     return out, CustomOpCost(
         name=op_name,
@@ -834,6 +961,7 @@ def _infer_generic_shape_and_flops(
         bytes_write=_tensor_nbytes(out),
         kernels=1,
         unit_flops={"tensor": 0.0, "alu": flops, "sfu": 0.0},
+        extra_attrs={"unverified_signature_heuristic": True},
     )
 
 
@@ -850,10 +978,12 @@ def make_auto_autograd_wrapper(cls: type, orig_apply: Callable[..., Any]) -> Cal
             return orig_apply(*args, **kwargs)
 
         # 1. Try executing `orig_apply` natively first (works if pure PyTorch or `@triton.jit`!)
+        prog_before = _tracer_progress_count(tracer)
         try:
             return orig_apply(*args, **kwargs)
-        except Exception:
-            pass
+        except Exception as exc:
+            if _tracer_progress_count(tracer) != prog_before or _is_genuine_aten_shape_bug(exc):
+                raise
 
         op_name = cls.__name__
 

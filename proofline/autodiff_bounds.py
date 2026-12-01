@@ -438,16 +438,26 @@ class _DAGTraceMeter(TorchDispatchMode):
             w_bwd_dw = (0.5 * w_fwd) if req_grad_param else 0.0
         elif kind == "linalg_decomp" and in_tensors and in_tensors[0].dim() >= 2:
             p_dim = min(int(in_tensors[0].shape[-2]), int(in_tensors[0].shape[-1]))
-            tau_fwd = float(max(1, p_dim // 16)) if "triangular" in short else float(max(2, p_dim))
-            tau_bwd = tau_fwd
+            # Intra-kernel panel dependencies are stored diagnostically; compulsory kernel launch floor remains 1.0.
+            tau_fwd = 1.0
+            tau_bwd = 1.0
             node_attrs["matrix_rank_min"] = p_dim
+            node_attrs["panel_serial_steps"] = p_dim
             node_attrs["matrix_shape"] = (int(in_tensors[0].shape[-2]), int(in_tensors[0].shape[-1]))
-        elif kind == "scatter_atomic" and len(in_tensors) >= 3:
-            dst_n = max(1, int(in_tensors[0].shape[0]))
-            src_n = int(in_tensors[-1].shape[0])
-            node_attrs["atomic_fan_in"] = float(src_n) / float(dst_n)
-            node_attrs["src_rows"] = src_n
-            node_attrs["dst_rows"] = dst_n
+        elif kind == "scatter_atomic" and in_tensors:
+            out_primary = out_tensors[0] if out_tensors else None
+            n_upd, unf_b, is_accum, (src_rows, dst_rows) = torch_meter._scatter_domain_info(
+                short, args, kwargs, in_tensors, out_primary
+            )
+            q_fwd = float(unf_b)
+            q_hk_fwd = q_fwd
+            q_hk_bwd = q_fwd
+            w_bwd_dx = float(n_upd) if (req_grad_in and is_accum) else 0.0
+            w_bwd_dw = 0.0
+            node_attrs["atomic_fan_in"] = float(src_rows) / float(max(1, dst_rows))
+            node_attrs["src_rows"] = int(src_rows)
+            node_attrs["dst_rows"] = int(dst_rows)
+            node_attrs["is_accumulating_rmw"] = bool(is_accum)
         elif kind == "pointwise":
             w_bwd_dx = w_fwd if req_grad_in else 0.0
             w_bwd_dw = 0.0
@@ -536,21 +546,25 @@ def dag_from_torch_module(
         if out_val is None and err is not None:
             meter = _DAGTraceMeter(sm_sram_bytes=hbm_fast_bytes, b_elem=b_elem, input_requires_grad=input_requires_grad)
             p_bytes = meter.register_params(m_trace)
+            err = None
             pos_m, kw_m = materialize_meta_inputs(example_input, target_dtype)
             meter.register_model_inputs((pos_m, kw_m))
             with bind_active_tracer(meter), meter, torch.no_grad():
-                out_val = m_trace(*pos_m, **kw_m)
+                try:
+                    out_val = m_trace(*pos_m, **kw_m)
+                except Exception as exc:
+                    err = repr(exc)[:240]
 
     out_bytes = meter.finalize_outputs(out_val)
-    in_bytes = float(sum(meter.ext_inputs_bytes.values()))
+    in_bytes = float(sum(meter.ext_inputs_bytes.values())) if meter.nodes else 0.0
     dt_str = str(target_dtype).replace("torch.", "")
     return ComputeDAG(
         name=model.__class__.__name__,
         nodes=meter.nodes,
         dtype=dt_str,
-        param_bytes=p_bytes,
+        param_bytes=p_bytes if meter.nodes else 0.0,
         input_bytes=in_bytes,
-        output_bytes=out_bytes,
+        output_bytes=out_bytes if meter.nodes else 0.0,
         notes={
             "n_view_ops": meter.n_views,
             "trace_error": err,

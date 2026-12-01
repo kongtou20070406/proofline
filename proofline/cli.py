@@ -102,31 +102,6 @@ def main() -> None:
         for k, v in GPU_PRESETS.items():
             print("%-18s -> %s" % (k, v))
         return
-    if a.advise_gguf:
-        from .advisor import advise_gguf_graph, print_graph_advice
-
-        gpu_g = GPU_PRESETS.get(a.gpu)
-        if gpu_g is None:
-            raise SystemExit("unknown gpu %r; see --list-gpus" % a.gpu)
-        rep_g = advise_gguf_graph(
-            a.advise_gguf,
-            gpu_g,
-            draft_gguf_path=a.draft_gguf,
-            spec_tokens=a.spec_tokens,
-        )
-        print_graph_advice(rep_g)
-        return
-    if a.from_trace and (not a.model or not a.input):
-        import json as _json
-        from .recurrent_and_gap import attribute_from_profiler_trace
-
-        gpu_t = GPU_PRESETS.get(a.gpu)
-        if gpu_t is None:
-            raise SystemExit("unknown gpu %r; see --list-gpus" % a.gpu)
-        print(_json.dumps(attribute_from_profiler_trace(a.from_trace, gpu=gpu_t, dtype=a.dtype), indent=2, ensure_ascii=False))
-        return
-    if not a.model or not a.input:
-        raise SystemExit("--model and --input are required (or use --list-gpus / --symbolic / --advise-gguf / --from-trace)")
 
     gpu = GPU_PRESETS.get(a.gpu)
     if gpu is None:
@@ -134,6 +109,28 @@ def main() -> None:
     if a.profile:
         gpu, a0, _ = load_profile(a.profile)
         print("using calibrated profile: %s  a0=%.3fms" % (gpu, a0 * 1e3))
+
+    if a.advise_gguf:
+        from .advisor import advise_gguf_graph, print_graph_advice
+
+        rep_g = advise_gguf_graph(
+            a.advise_gguf,
+            gpu,
+            draft_gguf_path=a.draft_gguf,
+            spec_tokens=a.spec_tokens,
+        )
+        print_graph_advice(rep_g)
+        return
+    if a.from_trace and not a.model and not a.input:
+        import json as _json
+        from .recurrent_and_gap import attribute_from_profiler_trace
+
+        print(_json.dumps(attribute_from_profiler_trace(a.from_trace, gpu=gpu, dtype=a.dtype), indent=2, ensure_ascii=False))
+        return
+    if a.from_trace and bool(a.model) != bool(a.input):
+        raise SystemExit("--from-trace requires BOTH --model and --input when providing a model baseline, or NEITHER for trace-only mode")
+    if not a.model or not a.input:
+        raise SystemExit("--model and --input are required (or use --list-gpus / --symbolic / --advise-gguf / --from-trace)")
 
     if a.custom_ops:
         for hook_spec in a.custom_ops:
@@ -167,9 +164,8 @@ def main() -> None:
                 title=f"\n[Microarch Hardware Compare] {mname} (input={shape}, dtype={a.dtype}, phase={target_phase})",
                 show_advice=a.microarch,
             )
-        return
-
-    print_compare(models, shape, gpu, use=a.use, dtype=a.dtype, phase=a.phase)
+    else:
+        print_compare(models, shape, gpu, use=a.use, dtype=a.dtype, phase=a.phase)
 
     if a.microarch:
         from .microarch import microarch_report

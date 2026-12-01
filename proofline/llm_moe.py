@@ -132,6 +132,16 @@ class LLMConfig:
     top_k: int = 0
     n_shared_experts: int = 0
     d_expert: int | None = None
+    # Hybrid Linear-Attention / Gated-DeltaNet + Sparse Attention (QSA) + N-gram / MTP extensions
+    d_head_v: int | None = None
+    full_attention_interval: int = 1
+    ssm_state_size: int = 0
+    ssm_heads: int = 0
+    ssm_inner_size: int = 0
+    sparse_attn_kv_budget: int = 0
+    ngram_params: int = 0
+    ngram_lookup_rows_per_tok: int = 4
+    mtp_params: int = 0
 
     @property
     def kv_heads(self) -> int:
@@ -140,6 +150,10 @@ class LLMConfig:
     @property
     def head_dim(self) -> int:
         return int(self.d_head) if self.d_head is not None else max(1, int(self.d_model) // max(1, int(self.n_q_heads)))
+
+    @property
+    def value_head_dim(self) -> int:
+        return int(self.d_head_v) if self.d_head_v is not None else self.head_dim
 
     @property
     def gqa_group_size(self) -> float:
@@ -221,35 +235,103 @@ def llm_config_from_module(
     )
 
 
-def _layer_param_breakdown(cfg: LLMConfig, n_tokens: int, moe_mode: str) -> tuple[int, int, int, int]:
-    """Return (active_compute_params_per_layer, active_read_params_per_layer, stored_params_per_layer, active_ff_dim)."""
+def qwen3_8_flash_next_config() -> LLMConfig:
+    """Preset for `Qwen3.8-Flash-Next` (~125B backbone, ~6B active/tok, 512E Top-10 + 1 shared,
+    3:1 Gated-DeltaNet + QSA 2048-token sparse attention, 51.2B host-offloaded N-gram table, 4B MTP).
+    """
+    return LLMConfig(
+        name="Qwen3.8-Flash-Next-125B-A6B",
+        n_layers=48,
+        d_model=2560,
+        n_q_heads=24,
+        n_kv_heads=2,
+        d_head=256,
+        d_head_v=256,
+        d_ff=2560,
+        mlp_type="swiglu",
+        vocab_size=151936,
+        n_routed_experts=512,
+        top_k=10,
+        n_shared_experts=1,
+        d_expert=640,
+        full_attention_interval=4,
+        ssm_state_size=128,
+        ssm_heads=32,
+        ssm_inner_size=4096,
+        sparse_attn_kv_budget=2048,
+        ngram_params=51_200_000_000,
+        ngram_lookup_rows_per_tok=4,
+        mtp_params=4_000_000_000,
+    )
+
+
+def qwen3_5_122b_a10b_config() -> LLMConfig:
+    """Preset for `Qwen3.5-122B-A10B` (~122B total, ~10B active/tok, 256E Top-8 + 1 shared, 3:1 Gated-DeltaNet + GQA)."""
+    return LLMConfig(
+        name="Qwen3.5-122B-A10B",
+        n_layers=48,
+        d_model=3072,
+        n_q_heads=32,
+        n_kv_heads=4,
+        d_head=128,
+        d_head_v=128,
+        d_ff=4096,
+        mlp_type="swiglu",
+        vocab_size=151936,
+        n_routed_experts=256,
+        top_k=8,
+        n_shared_experts=1,
+        d_expert=1024,
+        full_attention_interval=4,
+        ssm_state_size=128,
+        ssm_heads=32,
+        ssm_inner_size=4096,
+    )
+
+
+def _layer_param_breakdown(cfg: LLMConfig, n_tokens: int, moe_mode: str) -> tuple[int, float, int, int]:
+    """Return `(active_compute_params_per_layer, active_read_params_per_layer, stored_params_per_layer, active_ff_dim)`."""
     d = int(cfg.d_model)
     hq = int(cfg.n_q_heads)
     hkv = int(cfg.kv_heads)
-    dh = int(cfg.head_dim)
+    dh_k = int(cfg.head_dim)
+    dh_v = int(cfg.value_head_dim)
     m_cnt = int(cfg.mlp_matrix_count)
 
-    p_attn = d * (hq * dh) + 2 * d * (hkv * dh) + (hq * dh) * d
+    p_full_attn = d * (hq * dh_k) + d * (hkv * dh_k) + d * (hkv * dh_v) + (hq * dh_v) * d
+    fa_int = max(1, int(cfg.full_attention_interval))
+    if fa_int > 1 and int(cfg.ssm_inner_size) > 0:
+        # Hybrid average mixer params per layer across (1/fa_int) Attention and (1 - 1/fa_int) Gated-DeltaNet layers
+        p_gdn_proj = 4 * d * int(cfg.ssm_inner_size)
+        p_attn = int(round((p_full_attn + (fa_int - 1) * p_gdn_proj) / float(fa_int)))
+    else:
+        p_attn = p_full_attn
+
     if not cfg.is_moe:
         p_mlp = m_cnt * d * int(cfg.d_ff)
-        return p_attn + p_mlp, p_attn + p_mlp, p_attn + p_mlp, int(cfg.d_ff)
+        return p_attn + p_mlp, float(p_attn + p_mlp), p_attn + p_mlp, int(cfg.d_ff)
 
     e_tot = int(cfg.n_routed_experts)
     k_top = min(e_tot, max(1, int(cfg.top_k)))
     e_sh = int(cfg.n_shared_experts)
     d_exp = int(cfg.d_expert) if cfg.d_expert is not None else int(cfg.d_ff)
+    d_sh = int(cfg.d_ff) if cfg.d_expert is not None else d_exp
     p_one_exp = m_cnt * d * d_exp
+    p_shared = e_sh * m_cnt * d * d_sh
     p_gate = d * e_tot
 
+    m_tok = max(1, int(n_tokens))
     if moe_mode == "collapsed_min_io":
-        a_read = k_top
+        a_read = float(k_top)
+    elif moe_mode == "expected_iid":
+        a_read = float(e_tot) * (1.0 - ((1.0 - float(k_top) / float(e_tot)) ** m_tok))
     else:
-        a_read = min(e_tot, k_top * max(1, n_tokens))
+        a_read = float(min(e_tot, k_top * m_tok))
 
-    p_comp = p_attn + p_gate + (k_top + e_sh) * p_one_exp
-    p_read = p_attn + p_gate + (a_read + e_sh) * p_one_exp
-    p_stored = p_attn + p_gate + (e_tot + e_sh) * p_one_exp
-    return p_comp, p_read, p_stored, (k_top + e_sh) * d_exp
+    p_comp = p_attn + p_gate + p_shared + k_top * p_one_exp
+    p_read = float(p_attn + p_gate + p_shared) + a_read * float(p_one_exp)
+    p_stored = p_attn + p_gate + p_shared + e_tot * p_one_exp
+    return p_comp, p_read, p_stored, k_top * d_exp + e_sh * d_sh
 
 
 def analyze_llm_generation(
@@ -282,7 +364,13 @@ def analyze_llm_generation(
     hq = int(cfg.n_q_heads)
     hkv = int(cfg.kv_heads)
     dh = int(cfg.head_dim)
+    dh_v = int(cfg.value_head_dim)
+    dh_kv_sum = dh + dh_v
     v_sz = int(cfg.vocab_size)
+    fa_int = max(1, int(cfg.full_attention_interval))
+    n_full = layers // fa_int if fa_int > 1 else layers
+    n_ssm = layers - n_full
+    qsa_budget = max(0, int(cfg.sparse_attn_kv_budget))
 
     b_w = qspec.weight_bytes_per_elem()
     b_a = qspec.act_bytes_per_elem()
@@ -295,24 +383,29 @@ def analyze_llm_generation(
 
     p_head = v_sz * d
     act_mult = 5 if cfg.mlp_matrix_count == 3 else 4
+    ssm_dv = int(cfg.ssm_inner_size) // max(1, int(cfg.ssm_heads)) if cfg.ssm_heads > 0 else 0
+    q_ssm_state_one_way = float(b_sz * n_ssm * int(cfg.ssm_heads) * ssm_dv * int(cfg.ssm_state_size) * 4)
+    q_ngram_per_tok = float(int(cfg.ngram_lookup_rows_per_tok) * d * b_a) if cfg.ngram_params > 0 else 0.0
 
     # ---------------- Phase 1: Prefill (B, L_0) ----------------
     p_comp_pre, p_read_pre, p_stored_layer, d_ff_active = _layer_param_breakdown(cfg, b_sz * l0, moe_mode)
     l_logits = l0 if cfg.prefill_full_logits else 1
+    l0_att_eff = min(l0, qsa_budget) if qsa_budget > 0 else l0
 
     w_pre_lin_tc = float(2 * b_sz * l0 * layers * p_comp_pre + 2 * b_sz * l_logits * p_head)
-    w_pre_attn_tc = float(layers * 2 * b_sz * hq * l0 * l0 * dh)  # causal 0.5 * 4 * B * H_q * L_0^2 * D_h
-    w_pre_attn_sm = float(layers * 3 * b_sz * hq * l0 * l0)  # causal 0.5 * 6 * B * H_q * L_0^2
+    w_pre_attn_tc = float(n_full * b_sz * hq * l0 * l0_att_eff * dh_kv_sum)
+    w_pre_ssm_scan = float(n_ssm * 6 * b_sz * int(cfg.ssm_heads) * l0 * ssm_dv * int(cfg.ssm_state_size))
+    w_pre_attn_sm = float(n_full * 3 * b_sz * hq * l0 * l0_att_eff) + w_pre_ssm_scan
     w_pre_elem = float(
-        (2 * layers + 1) * 6 * b_sz * l0 * d  # RMSNorms
-        + layers * 6 * b_sz * l0 * (hq + hkv) * dh  # RoPE
-        + layers * act_mult * b_sz * l0 * d_ff_active  # SwiGLU / GeLU
+        (2 * layers + 1) * 6 * b_sz * l0 * d
+        + n_full * 6 * b_sz * l0 * (hq + hkv) * dh
+        + layers * act_mult * b_sz * l0 * d_ff_active
     )
     w_prefill_total = w_pre_lin_tc + w_pre_attn_tc + w_pre_attn_sm + w_pre_elem
 
     q_pre_weights = float((layers * p_read_pre + p_head) * b_w)
-    q_pre_emb = float(min(v_sz * d, b_sz * l0 * d) * b_a)
-    q_pre_kv_write = float(2 * layers * b_sz * hkv * l0 * dh * b_kv)
+    q_pre_emb = float(min(v_sz * d, b_sz * l0 * d) * b_a) + q_ngram_per_tok * float(b_sz * l0)
+    q_pre_kv_write = float(n_full * b_sz * hkv * l0 * dh_kv_sum * b_kv) + q_ssm_state_one_way
     q_pre_logits_write = float(b_sz * l_logits * v_sz * b_a)
     q_prefill_compulsory = q_pre_weights + q_pre_emb + q_pre_kv_write + q_pre_logits_write
 
@@ -330,16 +423,17 @@ def analyze_llm_generation(
     # ---------------- Phase 2: Multi-Step KV-Cache Decode (t = 0 .. T_gen - 1) ----------------
     p_comp_dec, p_read_dec, _, d_ff_dec = _layer_param_breakdown(cfg, b_sz, moe_mode)
     q_dec_weights_step = float((layers * p_read_dec + p_head) * b_w)
-    q_dec_emb_step = float(min(v_sz * d, b_sz * d) * b_a)
+    q_dec_emb_step = float(min(v_sz * d, b_sz * d) * b_a) + q_ngram_per_tok * float(b_sz) + 2.0 * q_ssm_state_one_way
     q_dec_logits_step = float(b_sz * v_sz * b_a)
-    kv_bytes_per_seq_pos = float(2 * layers * b_sz * hkv * dh * b_kv)
+    kv_bytes_per_seq_pos = float(n_full * b_sz * hkv * dh_kv_sum * b_kv)
     q_dec_kv_write_step = kv_bytes_per_seq_pos
 
     w_dec_lin_tc_step = float(2 * b_sz * (layers * p_comp_dec + p_head))
     w_dec_elem_step = float(
         (2 * layers + 1) * 6 * b_sz * d
-        + layers * 6 * b_sz * (hq + hkv) * dh
+        + n_full * 6 * b_sz * (hq + hkv) * dh
         + layers * act_mult * b_sz * d_ff_dec
+        + n_ssm * 6 * b_sz * int(cfg.ssm_heads) * ssm_dv * int(cfg.ssm_state_size)
     )
     s_dec_stages = float(2 * layers + 1)
 
@@ -349,17 +443,20 @@ def analyze_llm_generation(
     t_dec_ser_sum = 0.0
     w_decode_total = 0.0
     q_decode_total = 0.0
+    q_kv_read_accum = 0.0
     t_first_step_s = 0.0
     t_last_step_s = 0.0
 
     for t in range(t_gen):
-        # At step t: reads L_0 + t cached KV tokens, writes 1 new KV token, attends over L_0 + t + 1 keys/values
-        s_attend = l0 + t + 1
-        q_kv_read_t = kv_bytes_per_seq_pos * float(l0 + t)
+        raw_cached = l0 + t
+        eff_cached = min(raw_cached, qsa_budget) + (raw_cached // 32) if qsa_budget > 0 else raw_cached
+        s_attend = min(raw_cached + 1, qsa_budget) if qsa_budget > 0 else (raw_cached + 1)
+        q_kv_read_t = kv_bytes_per_seq_pos * float(eff_cached)
+        q_kv_read_accum += q_kv_read_t
         q_step = q_dec_weights_step + q_dec_emb_step + q_kv_read_t + q_dec_kv_write_step + q_dec_logits_step
 
-        w_attn_tc_t = float(layers * 4 * b_sz * hq * s_attend * dh)
-        w_attn_sm_t = float(layers * 6 * b_sz * hq * s_attend)
+        w_attn_tc_t = float(n_full * 2 * b_sz * hq * s_attend * dh_kv_sum)
+        w_attn_sm_t = float(n_full * 6 * b_sz * hq * s_attend)
         w_step = w_dec_lin_tc_step + w_attn_tc_t + w_attn_sm_t + w_dec_elem_step
 
         tc_t = (w_dec_lin_tc_step + w_attn_tc_t) / f_tc
@@ -380,9 +477,8 @@ def analyze_llm_generation(
         w_decode_total += w_step
         q_decode_total += q_step
 
-    # Exact closed-form KV read check: 2 * L * B * H_kv * D_h * b_kv * (T_gen * L_0 + T_gen * (T_gen - 1) / 2)
     kv_steps_sum = t_gen * l0 + (t_gen * (t_gen - 1)) // 2
-    q_kv_read_total_exact = kv_bytes_per_seq_pos * float(kv_steps_sum)
+    q_kv_read_total_exact = q_kv_read_accum if qsa_budget > 0 else (kv_bytes_per_seq_pos * float(kv_steps_sum))
     q_kv_write_total_exact = q_pre_kv_write + kv_bytes_per_seq_pos * float(t_gen)
 
     decode_bound_by = (
@@ -396,9 +492,12 @@ def analyze_llm_generation(
     critical_batch_decode = ridge_ai * (b_w / 2.0)
     kv_eq_weight_seq_len = q_dec_weights_step / max(kv_bytes_per_seq_pos, 1e-12)
 
-    p_stored_total = layers * p_stored_layer + p_head + (0 if cfg.tie_word_embeddings else v_sz * d)
-    vram_weights_gb = (p_stored_total * b_w) / 1e9
-    vram_kv_end_gb = (kv_bytes_per_seq_pos * float(l0 + t_gen)) / 1e9
+    p_stored_backbone = layers * p_stored_layer + p_head + (0 if cfg.tie_word_embeddings else v_sz * d)
+    p_active_per_tok = layers * p_comp_dec + p_head
+    vram_weights_gb = (p_stored_backbone * b_w) / 1e9
+    host_ngram_gb = (int(cfg.ngram_params) * b_w) / 1e9
+    mtp_weights_gb = (int(cfg.mtp_params) * b_w) / 1e9
+    vram_kv_end_gb = (kv_bytes_per_seq_pos * float(l0 + t_gen) + q_ssm_state_one_way) / 1e9
 
     t_e2e_s = t_prefill_s + t_decode_total_s
     tpot_mean_ms = (t_decode_total_s * 1e3 / t_gen) if t_gen > 0 else 0.0
@@ -414,6 +513,13 @@ def analyze_llm_generation(
         "prompt_len": l0,
         "gen_len": t_gen,
         "gqa_group_size": cfg.gqa_group_size,
+        "n_full_attn_layers": n_full,
+        "n_ssm_layers": n_ssm,
+        "sparse_attn_kv_budget": qsa_budget,
+        "active_params_B": p_active_per_tok / 1e9,
+        "backbone_params_B": p_stored_backbone / 1e9,
+        "ngram_params_B": int(cfg.ngram_params) / 1e9,
+        "mtp_params_B": int(cfg.mtp_params) / 1e9,
         "weight_bytes_per_elem": b_w,
         "act_bytes_per_elem": b_a,
         "kv_bytes_per_elem": b_kv,
@@ -439,6 +545,8 @@ def analyze_llm_generation(
         "Q_weights_per_step_MB": q_dec_weights_step / 1e6,
         "T_e2e_total_ms": t_e2e_s * 1e3,
         "vram_weights_GB": vram_weights_gb,
+        "host_ngram_offload_GB": host_ngram_gb,
+        "mtp_weights_GB": mtp_weights_gb,
         "vram_kv_cache_GB": vram_kv_end_gb,
         "vram_total_min_GB": vram_weights_gb + vram_kv_end_gb,
         "fits_vram": (vram_weights_gb + vram_kv_end_gb) <= float(device.vram_gb),
@@ -511,10 +619,60 @@ class MoELayerConfig:
         return 3 if self.mlp_type.lower() in ("swiglu", "geglu", "gated") else 2
 
 
-def _construct_uniform_loads(n_tokens: int, e_tot: int, k_top: int) -> list[int]:
+def _construct_uniform_loads(n_tokens: int, e_tot: int, k_top: int, ep_degree: int = 1) -> list[int]:
+    """Distribute `K * N` assignments evenly across EP ranks first, then across experts within each rank."""
+    if e_tot <= 0 or n_tokens <= 0 or k_top <= 0:
+        return [0] * max(0, e_tot)
     total = k_top * n_tokens
+    ep = max(1, min(e_tot, int(ep_degree)))
+    exps_per_rank = max(1, math.ceil(e_tot / ep))
+    # Build rank-interleaved expert order (`[rank0_e0, rank1_e0, ..., rank0_e1, rank1_e1, ...]`)
+    order: list[int] = []
+    for slot in range(exps_per_rank):
+        for r in range(ep):
+            idx = r * exps_per_rank + slot
+            if idx < e_tot:
+                order.append(idx)
     base, rem = divmod(total, e_tot)
-    return [base + (1 if i < rem else 0) for i in range(e_tot)]
+    loads = [base] * e_tot
+    for j in range(rem):
+        loads[order[j]] += 1
+    return loads
+
+
+def _construct_ep_optimistic_loads(n_tokens: int, e_tot: int, k_top: int, ep_degree: int = 1) -> list[int]:
+    """Construct the exact EP-rank lower-bound witness achieving simultaneously:
+      - `max_r a_r = ceil(K / ep_degree)` (minimum active expert weight reads per rank), and
+      - `max_r tok_r = ceil(K * N / min(ep_degree, K * N))` (minimum token compute/act load per rank).
+    """
+    if e_tot <= 0 or n_tokens <= 0 or k_top <= 0:
+        return [0] * max(0, e_tot)
+    total = k_top * n_tokens
+    ep = max(1, min(e_tot, int(ep_degree)))
+    exps_per_rank = max(1, math.ceil(e_tot / ep))
+    q_per_rank = max(1, math.ceil(k_top / ep))
+
+    chosen_experts: list[int] = []
+    for slot in range(q_per_rank):
+        for r in range(ep):
+            idx = r * exps_per_rank + slot
+            if idx < e_tot and len(chosen_experts) < min(e_tot, total):
+                chosen_experts.append(idx)
+    if not chosen_experts:
+        return [0] * e_tot
+
+    loads = [0] * e_tot
+    base, rem = divmod(total, len(chosen_experts))
+    for j, e_idx in enumerate(chosen_experts):
+        loads[e_idx] = min(n_tokens, base + (1 if j < rem else 0))
+    leftover = total - sum(loads)
+    for e_idx in range(e_tot):
+        if leftover <= 0:
+            break
+        add = min(leftover, max(0, n_tokens - loads[e_idx]))
+        loads[e_idx] += add
+        leftover -= add
+    return loads
 
 
 def _construct_worst_skewed_loads(n_tokens: int, e_tot: int, k_top: int) -> list[int]:
@@ -676,11 +834,13 @@ def analyze_moe_routing_bounds(
     k_top = min(e_tot, max(1, int(cfg.top_k)))
 
     collapsed_loads = [n_tok if i < k_top else 0 for i in range(e_tot)]
-    unif_loads = _construct_uniform_loads(n_tok, e_tot, k_top)
+    ep_opt_loads = _construct_ep_optimistic_loads(n_tok, e_tot, k_top, cfg.ep_degree)
+    unif_loads = _construct_uniform_loads(n_tok, e_tot, k_top, cfg.ep_degree)
     skew_loads = _construct_worst_skewed_loads(n_tok, e_tot, k_top)
     param_loads = _interpolate_loads(unif_loads, skew_loads, skew, n_tok, k_top * n_tok)
 
     ev_collapsed = _evaluate_moe_loads(collapsed_loads, cfg, n_tok, device, qspec)
+    ev_ep_opt = _evaluate_moe_loads(ep_opt_loads, cfg, n_tok, device, qspec)
     ev_uniform = _evaluate_moe_loads(unif_loads, cfg, n_tok, device, qspec)
     ev_skewed = _evaluate_moe_loads(skew_loads, cfg, n_tok, device, qspec)
     ev_param = _evaluate_moe_loads(param_loads, cfg, n_tok, device, qspec)
@@ -688,7 +848,11 @@ def analyze_moe_routing_bounds(
     # Expected active experts under i.i.d. uniform Top-K without replacement: E * (1 - (1 - K/E)^N)
     expected_iid_active = float(e_tot) * (1.0 - ((1.0 - float(k_top) / float(e_tot)) ** n_tok))
 
-    t_optimistic_us = min(ev_collapsed["T_lower_bound_us"], ev_uniform["T_lower_bound_us"])
+    t_optimistic_us = min(
+        ev_collapsed["T_lower_bound_us"],
+        ev_ep_opt["T_lower_bound_us"],
+        ev_uniform["T_lower_bound_us"],
+    )
     t_pessimistic_us = max(ev_collapsed["T_lower_bound_us"], ev_skewed["T_lower_bound_us"])
 
     return {
@@ -827,18 +991,47 @@ def prove_moe_routing_bounds_z3(
     max_witness_sat = s.check() == z3.sat
     s.pop()
 
+    # 3. Also prove EP per-rank Pigeonhole lower bound (`max_r a_r >= ceil(K / ep)` and `max_r tok_r >= ceil(K*N / ep)`)
+    ep = max(1, int(cfg.ep_degree))
+    exps_per_rank = max(1, math.ceil(e_tot / ep))
+    min_rank_active = math.ceil(k_top / ep)
+    min_rank_tok = math.ceil((k_top * n_tok) / ep)
+    s.push()
+    rank_below_conds = []
+    for r in range(ep):
+        lo = r * exps_per_rank
+        hi = min(e_tot, (r + 1) * exps_per_rank)
+        if lo < hi:
+            a_r = z3.Sum(actives[lo:hi])
+            t_r = z3.Sum(loads[lo:hi])
+            rank_below_conds.append((a_r, t_r))
+    if rank_below_conds:
+        s.add(
+            z3.Or(
+                z3.And(*[ar < min_rank_active for ar, _ in rank_below_conds]),
+                z3.And(*[tr < min_rank_tok for _, tr in rank_below_conds]),
+            )
+        )
+        rank_pigeonhole_unsat = s.check() == z3.unsat
+    else:
+        rank_pigeonhole_unsat = True
+    s.pop()
+
     return {
         "layer": cfg.name,
         "device": device.name,
         "active_experts_min": k_top,
         "active_experts_max": a_max,
+        "min_bottleneck_rank_active_experts": min_rank_active,
+        "min_bottleneck_rank_tokens": min_rank_tok,
         "T_optimistic_lb_us": rep["T_optimistic_lb_us"],
         "T_balanced_uniform_us": rep["T_balanced_uniform_us"],
         "T_worst_skewed_us": rep["T_worst_skewed_us"],
         "envelope_unsat": envelope_unsat,
+        "rank_pigeonhole_unsat": rank_pigeonhole_unsat,
         "min_witness_sat": min_witness_sat,
         "max_witness_sat": max_witness_sat,
-        "proven": bool(envelope_unsat and min_witness_sat and max_witness_sat),
+        "proven": bool(envelope_unsat and rank_pigeonhole_unsat and min_witness_sat and max_witness_sat),
     }
 
 
@@ -870,8 +1063,14 @@ def prove_llm_trajectory_z3(
     hq = int(cfg.n_q_heads)
     hkv = int(cfg.kv_heads)
     dh = int(cfg.head_dim)
+    dh_kv_sum = dh + int(cfg.value_head_dim)
     d = int(cfg.d_model)
     v_sz = int(cfg.vocab_size)
+    fa_int = max(1, int(cfg.full_attention_interval))
+    n_full = layers // fa_int if fa_int > 1 else layers
+    n_ssm = layers - n_full
+    qsa_budget = max(0, int(cfg.sparse_attn_kv_budget))
+    ssm_dv = int(cfg.ssm_inner_size) // max(1, int(cfg.ssm_heads)) if cfg.ssm_heads > 0 else 0
 
     f_tc_us = qspec.tensor_core_flops(device) / 1e6
     f_alu_us = float(device.peak_flops("fp32")) / 1e6
@@ -889,11 +1088,24 @@ def prove_llm_trajectory_z3(
     b_a = qspec.act_bytes_per_elem()
     b_kv = qspec.kv_bytes_per_elem()
     act_mult = 5 if cfg.mlp_matrix_count == 3 else 4
+    q_ssm_state_one_way = float(b_sz * n_ssm * int(cfg.ssm_heads) * ssm_dv * int(cfg.ssm_state_size) * 4)
+    q_ngram_per_tok = float(int(cfg.ngram_lookup_rows_per_tok) * d * b_a) if cfg.ngram_params > 0 else 0.0
 
-    q_fixed = float((layers * p_read_dec + p_head) * b_w + min(v_sz * d, b_sz * d) * b_a + b_sz * v_sz * b_a)
-    kv_unit = float(2 * layers * b_sz * hkv * dh * b_kv)
+    q_fixed = float(
+        (layers * p_read_dec + p_head) * b_w
+        + min(v_sz * d, b_sz * d) * b_a
+        + q_ngram_per_tok * float(b_sz)
+        + 2.0 * q_ssm_state_one_way
+        + b_sz * v_sz * b_a
+    )
+    kv_unit = float(n_full * b_sz * hkv * dh_kv_sum * b_kv)
     w_lin_fixed = float(2 * b_sz * (layers * p_comp_dec + p_head))
-    w_elem_fixed = float((2 * layers + 1) * 6 * b_sz * d + layers * 6 * b_sz * (hq + hkv) * dh + layers * act_mult * b_sz * d_ff_dec)
+    w_elem_fixed = float(
+        (2 * layers + 1) * 6 * b_sz * d
+        + n_full * 6 * b_sz * (hq + hkv) * dh
+        + layers * act_mult * b_sz * d_ff_dec
+        + n_ssm * 6 * b_sz * int(cfg.ssm_heads) * ssm_dv * int(cfg.ssm_state_size)
+    )
     s_stages = float(2 * layers + 1)
 
     prev_end = t_pre_end
@@ -901,10 +1113,12 @@ def prove_llm_trajectory_z3(
         st = z3.Real(f"s_dec_{t}")
         et = z3.Real(f"e_dec_{t}")
         dt = et - st
-        s_att = l0 + t + 1
-        w_tc_t = w_lin_fixed + float(layers * 4 * b_sz * hq * s_att * dh)
-        w_alu_t = float(layers * 6 * b_sz * hq * s_att) + w_elem_fixed
-        q_t = q_fixed + kv_unit * float(l0 + t + 1)
+        raw_cached = l0 + t
+        eff_cached = min(raw_cached, qsa_budget) + (raw_cached // 32) if qsa_budget > 0 else raw_cached
+        s_att = min(raw_cached + 1, qsa_budget) if qsa_budget > 0 else (raw_cached + 1)
+        w_tc_t = w_lin_fixed + float(n_full * 2 * b_sz * hq * s_att * dh_kv_sum)
+        w_alu_t = float(n_full * 6 * b_sz * hq * s_att) + w_elem_fixed
+        q_t = q_fixed + kv_unit * float(eff_cached + 1)
 
         solver.add(st >= prev_end)
         solver.add(z3.RealVal(f"{f_tc_us:.12g}") * dt >= z3.RealVal(f"{w_tc_t:.12g}"))
@@ -1030,102 +1244,236 @@ end ProoflineCert
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Shared GGML Block-Layout Table & Validated Zero-RAM `.gguf` v2/v3 Reader
+# ---------------------------------------------------------------------------
+
+# ggml_type_id -> (type_name, block_elements, block_bytes)
+_GGML_TYPE_SPEC: dict[int, tuple[str, int, int]] = {
+    0: ("F32", 1, 4),
+    1: ("F16", 1, 2),
+    2: ("Q4_0", 32, 18),
+    3: ("Q4_1", 32, 20),
+    6: ("Q5_0", 32, 22),
+    7: ("Q5_1", 32, 24),
+    8: ("Q8_0", 32, 34),
+    9: ("Q8_1", 32, 36),
+    10: ("Q2_K", 256, 84),
+    11: ("Q3_K", 256, 110),
+    12: ("Q4_K", 256, 144),
+    13: ("Q5_K", 256, 176),
+    14: ("Q6_K", 256, 210),
+    15: ("Q8_K", 256, 292),
+    16: ("IQ2_XXS", 256, 66),
+    17: ("IQ2_XS", 256, 74),
+    18: ("IQ3_XXS", 256, 98),
+    19: ("IQ1_S", 256, 50),
+    20: ("IQ4_NL", 32, 18),
+    21: ("IQ3_S", 256, 110),
+    22: ("IQ2_S", 256, 82),
+    23: ("IQ4_XS", 256, 136),
+    24: ("I8", 1, 1),
+    25: ("I16", 1, 2),
+    26: ("I32", 1, 4),
+    27: ("I64", 1, 8),
+    28: ("F64", 1, 8),
+    29: ("IQ1_M", 256, 56),
+    30: ("BF16", 1, 2),
+    34: ("TQ1_0", 256, 54),
+    35: ("TQ2_0", 256, 66),
+    39: ("MXFP4", 32, 17),
+}
+
+_GGML_NAME_TO_BPE: dict[str, float] = {
+    nm.lower(): float(bb) / float(be) for _, (nm, be, bb) in _GGML_TYPE_SPEC.items()
+}
+_GGML_NAME_TO_BPE.update(
+    {
+        "fp16": 2.0,
+        "half": 2.0,
+        "fp32": 4.0,
+        "float": 4.0,
+        "fp8": 1.0,
+        "q8": 1.0,
+        "int8": 1.0,
+        "int4": 0.5,
+    }
+)
+
+
+def _ggml_tensor_payload_bytes(dims: Sequence[int], ggml_type_id: int) -> int:
+    if not dims:
+        return 0
+    _, blk_el, blk_b = _GGML_TYPE_SPEC.get(int(ggml_type_id), ("F16", 1, 2))
+    d0 = max(1, int(dims[0]))
+    rows = 1
+    for s in dims[1:]:
+        rows *= max(1, int(s))
+    n_blks_row = (d0 + blk_el - 1) // blk_el
+    return int(n_blks_row * blk_b * rows)
+
+
 def _ggml_kv_bytes_per_elem(kv_dtype: str) -> float:
     s = str(kv_dtype).lower().strip()
-    if s == "q4_0":
-        return 18.0 / 32.0  # 2B fp16 scale + 16B nibbles per 32-elem block = 0.5625 B/elem
-    if s == "q4_1":
-        return 20.0 / 32.0
-    if s == "q8_0":
-        return 34.0 / 32.0  # 2B fp16 scale + 32B int8 per 32-elem block = 1.0625 B/elem
-    if s in ("fp8", "q8"):
-        return 1.0
-    if s in ("f16", "fp16", "bf16", "half"):
-        return 2.0
-    if s in ("f32", "fp32", "float"):
-        return 4.0
-    return float(dtype_bytes(s))
+    if s in _GGML_NAME_TO_BPE:
+        return _GGML_NAME_TO_BPE[s]
+    raise ValueError(f"Unknown GGML KV-cache dtype {kv_dtype!r}; supported={sorted(_GGML_NAME_TO_BPE)}")
 
 
-def inspect_gguf_header(gguf_path: str | os.PathLike[str]) -> dict[str, Any]:
-    """Read a `.gguf` v2/v3 metadata & tensor header in pure Python (`0 MB` weight load).
+def _is_routed_expert_tensor(name: str, dims: Sequence[int]) -> bool:
+    low = name.lower()
+    if any(sh in low for sh in ("shexp", "shared_expert", "gate_inp")):
+        return False
+    if any(ex in low for ex in ("_exps.", ".experts.", "routed_experts")):
+        return True
+    return len(dims) >= 3 and low.startswith("blk.") and ".ffn_" in low
 
-    Automatically detects:
-      - Dense vs Hybrid Linear-Attention/SSM + Full-Attention GQA (`full_attention_interval`, `ssm.*`),
-      - Multi-Token Prediction (`nextn_predict_layers`) auxiliary blocks vs active backbone layers,
-      - Exact byte sizes of `token_embd`, active dense backbone + `output.weight`, and MTP/selector tables.
+
+def _is_ngram_or_external_table(name: str) -> bool:
+    low = name.lower()
+    return any(tok in low for tok in ("ngram", "ple_", "per_layer_emb", "ext_embd"))
+
+
+def scan_gguf_file(
+    gguf_path: str | os.PathLike[str],
+) -> tuple[dict[str, Any], dict[str, tuple[tuple[int, ...], int, int]], dict[str, Any]]:
+    """Validated v2/v3 little/big-endian GGUF header scanner returning `(meta, tensor_map, file_stats)`.
+
+    `tensor_map` maps `tensor_name -> (dims, ggml_type_id, exact_payload_bytes)` derived strictly
+    from GGML block geometry (never inflating tensor traffic with 32-byte alignment padding).
     """
     p = pathlib.Path(gguf_path)
     file_sz = p.stat().st_size
+    if file_sz < 24:
+        raise ValueError(f"Truncated GGUF header (<24 bytes): {gguf_path}")
+
     with p.open("rb") as fh:
-        magic, ver, n_tensors, n_kv = struct.unpack("<4sIQQ", fh.read(24))
+        magic = fh.read(4)
         if magic != b"GGUF":
             raise ValueError(f"Not a valid GGUF file (magic={magic!r}): {gguf_path}")
+        raw_ver = fh.read(4)
+        ver_le = struct.unpack("<I", raw_ver)[0]
+        ver_be = struct.unpack(">I", raw_ver)[0]
+        if ver_le in (2, 3):
+            end_ch, ver = "<", ver_le
+        elif ver_be in (2, 3):
+            end_ch, ver = ">", ver_be
+        else:
+            raise ValueError(f"Unsupported GGUF version (le={ver_le}, be={ver_be}): {gguf_path}")
+
+        n_tensors, n_kv = struct.unpack(f"{end_ch}QQ", fh.read(16))
+        if n_tensors > 1_000_000 or n_kv > 1_000_000:
+            raise ValueError(f"Corrupt GGUF header counts (n_tensors={n_tensors}, n_kv={n_kv}): {gguf_path}")
+
+        def _read_exact(nb: int) -> bytes:
+            if nb < 0 or fh.tell() + nb > file_sz:
+                raise ValueError(f"Unexpected EOF reading {nb} bytes in GGUF header: {gguf_path}")
+            buf = fh.read(nb)
+            if len(buf) != nb:
+                raise ValueError(f"Short read in GGUF header: {gguf_path}")
+            return buf
 
         def _r_str() -> str:
-            ln = struct.unpack("<Q", fh.read(8))[0]
-            return fh.read(ln).decode("utf-8", errors="replace")
+            ln = struct.unpack(f"{end_ch}Q", _read_exact(8))[0]
+            if ln > 64 * 1024 * 1024:
+                raise ValueError(f"Implausible GGUF string length {ln}: {gguf_path}")
+            return _read_exact(int(ln)).decode("utf-8", errors="replace")
 
         scalar_fmt = {
-            0: "<B",
-            1: "<b",
-            2: "<H",
-            3: "<h",
-            4: "<I",
-            5: "<i",
-            6: "<f",
-            7: "<?",
-            10: "<Q",
-            11: "<q",
-            12: "<d",
+            0: f"{end_ch}B",
+            1: f"{end_ch}b",
+            2: f"{end_ch}H",
+            3: f"{end_ch}h",
+            4: f"{end_ch}I",
+            5: f"{end_ch}i",
+            6: f"{end_ch}f",
+            7: "?",
+            10: f"{end_ch}Q",
+            11: f"{end_ch}q",
+            12: f"{end_ch}d",
         }
 
-        def _r_val(vt: int, skip_large_arrays: bool = True) -> Any:
+        def _r_val(vt: int, skip_large_arrays: bool = True, depth: int = 0) -> Any:
+            if depth > 8:
+                raise ValueError(f"GGUF array nesting depth exceeded (>8): {gguf_path}")
             if vt in scalar_fmt:
                 fmt = scalar_fmt[vt]
-                return struct.unpack(fmt, fh.read(struct.calcsize(fmt)))[0]
+                return struct.unpack(fmt, _read_exact(struct.calcsize(fmt)))[0]
             if vt == 8:
                 return _r_str()
             if vt == 9:
-                at, alen = struct.unpack("<IQ", fh.read(12))
+                at, alen = struct.unpack(f"{end_ch}IQ", _read_exact(12))
                 if skip_large_arrays and alen > 64:
                     if at in scalar_fmt:
-                        fh.seek(struct.calcsize(scalar_fmt[at]) * alen, 1)
+                        skip_b = struct.calcsize(scalar_fmt[at]) * int(alen)
+                        if fh.tell() + skip_b > file_sz:
+                            raise ValueError(f"GGUF array skip exceeds file size: {gguf_path}")
+                        fh.seek(skip_b, 1)
                     else:
-                        for _ in range(alen):
-                            _r_val(at, skip_large_arrays=True)
+                        for _ in range(int(alen)):
+                            _r_val(at, skip_large_arrays=True, depth=depth + 1)
                     return {"_array_len": int(alen)}
-                return [_r_val(at, skip_large_arrays=skip_large_arrays) for _ in range(alen)]
+                return [_r_val(at, skip_large_arrays=skip_large_arrays, depth=depth + 1) for _ in range(int(alen))]
             raise ValueError(f"Unsupported GGUF metadata value type: {vt}")
 
         meta: dict[str, Any] = {}
-        for _ in range(n_kv):
+        for _ in range(int(n_kv)):
             key = _r_str()
-            vtype = struct.unpack("<I", fh.read(4))[0]
+            vtype = struct.unpack(f"{end_ch}I", _read_exact(4))[0]
             meta[key] = _r_val(vtype)
 
         entries: list[tuple[str, tuple[int, ...], int, int]] = []
-        for _ in range(n_tensors):
+        for _ in range(int(n_tensors)):
             tname = _r_str()
-            nd = struct.unpack("<I", fh.read(4))[0]
-            dims = tuple(int(struct.unpack("<Q", fh.read(8))[0]) for _ in range(nd))
-            ttype, offset = struct.unpack("<IQ", fh.read(12))
+            nd = struct.unpack(f"{end_ch}I", _read_exact(4))[0]
+            if nd > 8:
+                raise ValueError(f"Invalid GGUF tensor rank {nd} for {tname!r}")
+            dims = tuple(int(struct.unpack(f"{end_ch}Q", _read_exact(8))[0]) for _ in range(int(nd)))
+            ttype, offset = struct.unpack(f"{end_ch}IQ", _read_exact(12))
             entries.append((tname, dims, int(ttype), int(offset)))
 
-        align = int(meta.get("general.alignment", 32) or 32)
+        align = max(1, int(meta.get("general.alignment", 32) or 32))
         pos = fh.tell()
         data_base = ((pos + align - 1) // align) * align
 
     entries_sorted = sorted(entries, key=lambda x: x[3])
     tensor_bytes: dict[str, tuple[tuple[int, ...], int, int]] = {}
+    max_data_end = 0
     for i, (nm, dims, tt, off) in enumerate(entries_sorted):
-        end = entries_sorted[i + 1][3] if i + 1 < len(entries_sorted) else max(off, file_sz - data_base)
-        tensor_bytes[nm] = (dims, tt, max(0, end - off))
+        payload_b = _ggml_tensor_payload_bytes(dims, tt)
+        if i + 1 < len(entries_sorted):
+            next_off = entries_sorted[i + 1][3]
+            if next_off < off:
+                raise ValueError(f"Overlapping/decreasing GGUF tensor offsets at {nm!r}")
+        max_data_end = max(max_data_end, off + payload_b)
+        tensor_bytes[nm] = (dims, tt, payload_b)
+
+    fstats = {
+        "version": int(ver),
+        "endian": "little" if end_ch == "<" else "big",
+        "file_bytes": int(file_sz),
+        "n_tensors": int(n_tensors),
+        "data_base": int(data_base),
+        "data_truncated_mock": bool(file_sz < data_base + max_data_end),
+    }
+    return meta, tensor_bytes, fstats
+
+
+def inspect_gguf_header(gguf_path: str | os.PathLike[str]) -> dict[str, Any]:
+    """Read a `.gguf` v2/v3 metadata & tensor header in pure Python (`0 MB` weight load).
+
+    Separates:
+      - `always_active_dense` backbone weights (including tied `token_embd.weight` when `output.weight` is shared),
+      - `routed_expert` packed 3D / MoE expert pools (`n_routed_experts`, `n_active_routed_experts`),
+      - `ngram_ple` external lookup tables (e.g. 51.2B N-gram in `Qwen3.8-Flash-Next`),
+      - `mtp_nextn` speculative auxiliary blocks, and separate `d_head_k` / `d_head_v` + QSA sparse KV budget.
+    """
+    p = pathlib.Path(gguf_path)
+    meta, tensor_bytes, fstats = scan_gguf_file(p)
 
     arch = str(meta.get("general.architecture", "llama"))
     block_count = int(meta.get(f"{arch}.block_count", 32))
     nextn_layers = int(meta.get(f"{arch}.nextn_predict_layers", 0) or 0)
-    # Check if trailing blocks actually contain `.nextn.` tensors
     mtp_block_indices: set[int] = set()
     for nm in tensor_bytes:
         if ".nextn." in nm and nm.startswith("blk."):
@@ -1147,50 +1495,93 @@ def inspect_gguf_header(gguf_path: str | os.PathLike[str]) -> dict[str, Any]:
     d_ff = int(meta.get(f"{arch}.feed_forward_length", 4 * d_model))
     n_q = int(meta.get(f"{arch}.attention.head_count", 32))
     n_kv_h = int(meta.get(f"{arch}.attention.head_count_kv", n_q))
-    d_head = int(meta.get(f"{arch}.attention.key_length", d_model // max(1, n_q)))
+    d_head_k = int(meta.get(f"{arch}.attention.key_length", d_model // max(1, n_q)))
+    d_head_v = int(meta.get(f"{arch}.attention.value_length", d_head_k))
     ctx_len = int(meta.get(f"{arch}.context_length", 32768))
+    sparse_kv_budget = int(
+        meta.get(f"{arch}.attention.sparse_kv_budget", meta.get(f"{arch}.qsa.block_budget_tokens", 0)) or 0
+    )
+
+    n_routed_exps = int(meta.get(f"{arch}.expert_count", 0) or 0)
+    if n_routed_exps == 0:
+        for nm, (dims, _, _) in tensor_bytes.items():
+            if _is_routed_expert_tensor(nm, dims) and len(dims) >= 3:
+                n_routed_exps = max(n_routed_exps, int(dims[2]))
+    n_used_exps = int(
+        meta.get(f"{arch}.expert_used_count", (min(8, n_routed_exps) if n_routed_exps > 0 else 0)) or 0
+    )
 
     tok_arr = meta.get("tokenizer.ggml.tokens")
-    vocab_size = int(tok_arr["_array_len"]) if isinstance(tok_arr, dict) and "_array_len" in tok_arr else (len(tok_arr) if isinstance(tok_arr, list) else 128256)
+    vocab_size = (
+        int(tok_arr["_array_len"])
+        if isinstance(tok_arr, dict) and "_array_len" in tok_arr
+        else (len(tok_arr) if isinstance(tok_arr, list) else 128256)
+    )
     if "output.weight" in tensor_bytes and len(tensor_bytes["output.weight"][0]) == 2:
         vocab_size = max(vocab_size, int(tensor_bytes["output.weight"][0][1]))
+    elif "token_embd.weight" in tensor_bytes and len(tensor_bytes["token_embd.weight"][0]) == 2:
+        vocab_size = max(vocab_size, int(tensor_bytes["token_embd.weight"][0][1]))
 
     ssm_state = int(meta.get(f"{arch}.ssm.state_size", 0) or 0)
     ssm_heads = int(meta.get(f"{arch}.ssm.time_step_rank", 0) or 0)
     ssm_inner = int(meta.get(f"{arch}.ssm.inner_size", 0) or 0)
 
-    emb_bytes = tensor_bytes.get("token_embd.weight", ((), 0, 0))[2]
+    has_explicit_output = "output.weight" in tensor_bytes
+    tied_lm_head = (not has_explicit_output) and ("token_embd.weight" in tensor_bytes)
+    emb_dims, _, emb_bytes = tensor_bytes.get("token_embd.weight", ((), 0, 0))
     mtp_bytes = sum(
         b for nm, (_, _, b) in tensor_bytes.items() if nm.startswith("blk.") and int(nm.split(".")[1]) in mtp_block_indices
     )
-    # Sparse selector vocab tables in block-diffusion draft models (`selector_predecessor`, `selector_successor`)
     sparse_selector_bytes = sum(
         b for nm, (_, _, b) in tensor_bytes.items() if nm.startswith(("selector_predecessor", "selector_successor"))
     )
+    ngram_ple_bytes = sum(b for nm, (_, _, b) in tensor_bytes.items() if _is_ngram_or_external_table(nm))
 
-    active_dense_bytes = 0
-    active_dense_params = 0
+    always_active_bytes = 0
+    always_active_params = 0
+    routed_pool_bytes = 0
+    routed_pool_params = 0
     total_params = 0
+    total_payload_bytes = 0
+
     for nm, (dims, _, b_sz) in tensor_bytes.items():
         numel = 1
         for s in dims:
             numel *= int(s)
         total_params += numel
-        if nm == "token_embd.weight" or nm.startswith(("selector_predecessor", "selector_successor")):
+        total_payload_bytes += b_sz
+        if nm.startswith(("selector_predecessor", "selector_successor")) or _is_ngram_or_external_table(nm):
             continue
         if nm.startswith("blk.") and int(nm.split(".")[1]) in mtp_block_indices:
             continue
-        active_dense_bytes += b_sz
-        if len(dims) >= 2:
-            active_dense_params += numel
+        if nm == "token_embd.weight":
+            if tied_lm_head:
+                always_active_bytes += b_sz
+                if len(dims) >= 2:
+                    always_active_params += numel
+            continue
+        if _is_routed_expert_tensor(nm, dims) and n_routed_exps > 0:
+            routed_pool_bytes += b_sz
+            routed_pool_params += numel
+        else:
+            always_active_bytes += b_sz
+            if len(dims) >= 2:
+                always_active_params += numel
+
+    exp_frac_1tok = (float(n_used_exps) / float(n_routed_exps)) if n_routed_exps > 0 else 0.0
+    active_params_1tok = int(round(always_active_params + routed_pool_params * exp_frac_1tok))
+    active_bytes_1tok = int(round(always_active_bytes + routed_pool_bytes * exp_frac_1tok))
 
     return {
         "path": str(p),
         "name": str(meta.get("general.name", p.stem)),
         "architecture": arch,
-        "gguf_version": int(ver),
-        "file_bytes": int(file_sz),
-        "n_tensors": int(n_tensors),
+        "gguf_version": fstats["version"],
+        "endian": fstats["endian"],
+        "file_bytes": fstats["file_bytes"],
+        "total_tensor_payload_bytes": int(total_payload_bytes),
+        "data_truncated_mock": fstats["data_truncated_mock"],
+        "n_tensors": fstats["n_tensors"],
         "n_backbone_layers": int(n_backbone),
         "n_mtp_layers": len(mtp_block_indices) or nextn_layers,
         "n_full_attn_layers": int(n_full_attn),
@@ -1200,7 +1591,13 @@ def inspect_gguf_header(gguf_path: str | os.PathLike[str]) -> dict[str, Any]:
         "d_ff": d_ff,
         "n_q_heads": n_q,
         "n_kv_heads": n_kv_h,
-        "d_head": d_head,
+        "d_head": d_head_k,
+        "d_head_k": d_head_k,
+        "d_head_v": d_head_v,
+        "sparse_attn_kv_budget": sparse_kv_budget,
+        "n_routed_experts": n_routed_exps,
+        "n_active_routed_experts": n_used_exps,
+        "tied_lm_head": tied_lm_head,
         "vocab_size": vocab_size,
         "context_length": ctx_len,
         "ssm_state_size": ssm_state,
@@ -1208,12 +1605,17 @@ def inspect_gguf_header(gguf_path: str | os.PathLike[str]) -> dict[str, Any]:
         "ssm_inner_size": ssm_inner,
         "is_block_diffusion_draft": arch == "dflash" or not bool(meta.get(f"{arch}.attention.causal", True)),
         "total_params": int(total_params),
-        "active_dense_params": int(active_dense_params),
-        "active_dense_weight_bytes": int(active_dense_bytes),
+        "always_active_params": int(always_active_params),
+        "always_active_weight_bytes": int(always_active_bytes),
+        "routed_expert_pool_params": int(routed_pool_params),
+        "routed_expert_pool_bytes": int(routed_pool_bytes),
+        "active_dense_params": active_params_1tok,
+        "active_dense_weight_bytes": active_bytes_1tok,
         "token_embd_bytes": int(emb_bytes),
+        "ngram_ple_bytes": int(ngram_ple_bytes),
         "mtp_nextn_bytes": int(mtp_bytes),
         "sparse_selector_bytes": int(sparse_selector_bytes),
-        "effective_bytes_per_active_param": float(active_dense_bytes) / max(1.0, float(active_dense_params)),
+        "effective_bytes_per_active_param": float(active_bytes_1tok) / max(1.0, float(active_params_1tok)),
     }
 
 
@@ -1255,31 +1657,55 @@ def analyze_gguf_generation(
     n_layers = int(info["n_backbone_layers"])
     hq = int(info["n_q_heads"])
     hkv = int(info["n_kv_heads"])
-    dh = int(info["d_head"])
-    p_active = int(info["active_dense_params"])
-    q_weights_active = float(info["active_dense_weight_bytes"])
+    dh_k = int(info["d_head_k"])
+    dh_v = int(info["d_head_v"])
+    dh_kv_sum = dh_k + dh_v
+    qsa_budget = int(info.get("sparse_attn_kv_budget", 0) or 0)
 
-    # Constant O(1) recurrent SSM state per SSM layer (`ssm_heads * d_k * state_size` in FP32)
+    n_routed_e = int(info.get("n_routed_experts", 0) or 0)
+    k_routed = int(info.get("n_active_routed_experts", 0) or 0)
+    always_b = float(info["always_active_weight_bytes"])
+    routed_pool_b = float(info["routed_expert_pool_bytes"])
+    p_active = int(info["active_dense_params"])
+
+    def _active_weight_bytes_for_tokens(m_toks: int) -> float:
+        if n_routed_e <= 0 or routed_pool_b <= 0.0:
+            return always_b
+        m_eff = max(1, int(m_toks))
+        if m_eff == 1:
+            frac = float(k_routed) / float(n_routed_e)
+        else:
+            # Expected distinct routed experts touched across `m_eff` tokens under uniform routing
+            frac = 1.0 - ((1.0 - float(k_routed) / float(n_routed_e)) ** m_eff)
+        return always_b + routed_pool_b * frac
+
+    q_weights_step_b = _active_weight_bytes_for_tokens(b_sz)
+    q_weights_prefill = _active_weight_bytes_for_tokens(b_sz * l0)
+
     ssm_d_v = int(info["ssm_inner_size"]) // max(1, int(info["ssm_heads"])) if info["ssm_heads"] > 0 else 0
     ssm_state_elems_per_layer = int(info["ssm_heads"]) * ssm_d_v * int(info["ssm_state_size"])
-    q_ssm_state_one_way = float(b_sz * n_ssm * ssm_state_elems_per_layer * 4)  # FP32 recurrent state
+    q_ssm_state_one_way = float(b_sz * n_ssm * ssm_state_elems_per_layer * 4)
 
     # 1. Prefill (`L_0` prompt tokens)
+    l0_att_eff = min(l0, qsa_budget) if qsa_budget > 0 else l0
     w_pre_lin = float(2 * b_sz * l0 * p_active)
-    w_pre_full_attn = float(n_full * 2 * b_sz * hq * l0 * l0 * dh)
+    w_pre_full_attn = float(n_full * b_sz * hq * l0 * l0_att_eff * dh_kv_sum)
     w_pre_ssm_scan = float(n_ssm * 6 * b_sz * int(info["ssm_heads"]) * l0 * ssm_d_v * int(info["ssm_state_size"]))
     w_prefill_total = w_pre_lin + w_pre_full_attn + w_pre_ssm_scan
 
-    kv_unit_per_tok = float(2 * n_full * b_sz * hkv * dh) * b_kv
+    kv_unit_per_tok = float(n_full * b_sz * hkv * dh_kv_sum) * b_kv
     q_pre_kv_write = kv_unit_per_tok * float(l0)
-    q_prefill = q_weights_active + q_pre_kv_write + q_ssm_state_one_way
+    q_prefill = q_weights_prefill + q_pre_kv_write + q_ssm_state_one_way
     t_prefill_s = max(w_prefill_total / f_tc, q_prefill / bw, float(2 * n_layers + 1) * tau_g)
 
     # 2. No-draft single-token Decode across `t = 0 .. T_gen - 1`
     t_dec_nodraft_s = 0.0
     for t in range(t_gen):
-        q_step = q_weights_active + 2.0 * q_ssm_state_one_way + kv_unit_per_tok * float(l0 + t + 1)
-        w_step = float(2 * b_sz * p_active) + float(n_full * 4 * b_sz * hq * (l0 + t + 1) * dh)
+        seq_now = l0 + t + 1
+        eff_kv_seq = min(seq_now, qsa_budget) + (seq_now // 32) if qsa_budget > 0 else seq_now
+        eff_att_seq = min(seq_now, qsa_budget) if qsa_budget > 0 else seq_now
+        q_step = q_weights_step_b + 2.0 * q_ssm_state_one_way + kv_unit_per_tok * float(eff_kv_seq)
+        w_step = float(2 * b_sz * p_active) + float(n_full * 2 * b_sz * hq * eff_att_seq * dh_kv_sum)
         t_dec_nodraft_s += max(w_step / f_tc, q_step / bw, float(2 * n_layers + 1) * tau_g)
 
     tpot_nodraft_ms = (t_dec_nodraft_s * 1e3) / float(t_gen)
@@ -1289,10 +1715,12 @@ def analyze_gguf_generation(
     k_spec = max(0, int(spec_tokens))
     spec_summary: dict[str, Any] | None = None
     if k_spec > 0:
-        v_batch = 1 + k_spec  # Target model verifies `1 + K_spec` candidate tokens in ONE weight read!
+        v_batch = 1 + k_spec
         mid_seq = l0 + t_gen // 2
-        q_target_verify = q_weights_active + 2.0 * q_ssm_state_one_way + kv_unit_per_tok * float(mid_seq + v_batch)
-        w_target_verify = float(2 * b_sz * v_batch * p_active) + float(n_full * 4 * b_sz * v_batch * hq * (mid_seq + v_batch) * dh)
+        eff_mid_kv = min(mid_seq + v_batch, qsa_budget) + (mid_seq // 32) if qsa_budget > 0 else (mid_seq + v_batch)
+        eff_mid_att = min(mid_seq + v_batch, qsa_budget) if qsa_budget > 0 else (mid_seq + v_batch)
+        q_target_verify = _active_weight_bytes_for_tokens(b_sz * v_batch) + 2.0 * q_ssm_state_one_way + kv_unit_per_tok * float(eff_mid_kv)
+        w_target_verify = float(2 * b_sz * v_batch * p_active) + float(n_full * 2 * b_sz * v_batch * hq * eff_mid_att * dh_kv_sum)
         t_target_verify_s = max(w_target_verify / f_tc, q_target_verify / bw, float(2 * n_layers + 1) * tau_g)
 
         if draft_info is not None:
@@ -1302,7 +1730,6 @@ def analyze_gguf_generation(
             w_draft = float(2 * b_sz * k_spec * int(draft_info["active_dense_params"]))
             t_draft_s = max(w_draft / f_tc, q_draft / bw, float(2 * int(draft_info["n_backbone_layers"]) * n_draft_passes) * tau_g)
         else:
-            # Built-in MTP single-block draft
             q_draft = float(info["mtp_nextn_bytes"]) * float(k_spec)
             w_draft = float(2 * b_sz * k_spec * (p_active // max(1, n_layers)))
             t_draft_s = max(w_draft / f_tc, q_draft / bw, float(2 * k_spec) * tau_g)
@@ -1314,6 +1741,7 @@ def analyze_gguf_generation(
             "spec_tokens": k_spec,
             "draft_name": draft_info["name"] if draft_info else "builtin_mtp",
             "is_block_diffusion_draft": bool(draft_info["is_block_diffusion_draft"]) if draft_info else False,
+            "has_empirical_acceptance": expected_accept_tokens is not None,
             "cycle_floor_ms": t_cycle_s * 1e3,
             "target_verify_floor_ms": t_target_verify_s * 1e3,
             "draft_propose_floor_ms": t_draft_s * 1e3,
@@ -1325,16 +1753,30 @@ def analyze_gguf_generation(
     # 4. VRAM Footprint at allocated `context_capacity` (or `l0 + t_gen`)
     alloc_ctx = int(context_capacity) if context_capacity is not None else (l0 + t_gen)
     gib = float(1024**3)
-    vram_main_gib = float(info["file_bytes"]) / gib
-    vram_draft_gib = (float(draft_info["file_bytes"]) / gib) if draft_info else 0.0
+    # Host-offloadable N-gram lookup tables do not require GPU VRAM
+    gpu_resident_weight_bytes = int(info["total_tensor_payload_bytes"]) - int(info.get("ngram_ple_bytes", 0))
+    vram_main_gib = float(max(0, gpu_resident_weight_bytes)) / gib
+    host_ngram_gib = float(info.get("ngram_ple_bytes", 0)) / gib
+    vram_draft_gib = (
+        float(max(0, int(draft_info["total_tensor_payload_bytes"]) - int(draft_info.get("ngram_ple_bytes", 0)))) / gib
+        if draft_info
+        else 0.0
+    )
     vram_kv_alloc_gib = (kv_unit_per_tok * float(alloc_ctx)) / gib
+    draft_ssm_bytes = 0.0
     if draft_info is not None:
         d_win = min(alloc_ctx, int(draft_info["context_length"]))
-        d_kv_unit = float(2 * int(draft_info["n_full_attn_layers"]) * b_sz * int(draft_info["n_kv_heads"]) * int(draft_info["d_head"])) * b_kv
-        vram_draft_kv_gib = (d_kv_unit * float(min(alloc_ctx, 4096))) / gib
+        d_dh_kv = int(draft_info["d_head_k"]) + int(draft_info["d_head_v"])
+        d_kv_unit = float(int(draft_info["n_full_attn_layers"]) * b_sz * int(draft_info["n_kv_heads"]) * d_dh_kv) * b_kv
+        vram_draft_kv_gib = (d_kv_unit * float(d_win)) / gib
+        if int(draft_info["n_ssm_layers"]) > 0 and int(draft_info["ssm_heads"]) > 0:
+            d_ssm_dv = int(draft_info["ssm_inner_size"]) // max(1, int(draft_info["ssm_heads"]))
+            draft_ssm_bytes = float(
+                b_sz * int(draft_info["n_ssm_layers"]) * int(draft_info["ssm_heads"]) * d_ssm_dv * int(draft_info["ssm_state_size"]) * 4
+            )
     else:
         vram_draft_kv_gib = 0.0
-    vram_ssm_gib = q_ssm_state_one_way / gib
+    vram_ssm_gib = (q_ssm_state_one_way + draft_ssm_bytes) / gib
     vram_total_gib = vram_main_gib + vram_draft_gib + vram_kv_alloc_gib + vram_draft_kv_gib + vram_ssm_gib
     dev_vram_gib = float(device.vram_gb) * (1e9 / gib)
 
@@ -1353,11 +1795,228 @@ def analyze_gguf_generation(
         "no_draft_ceiling_tok_per_s": ceiling_nodraft_tok_s,
         "speculative": spec_summary,
         "vram_main_weights_GiB": vram_main_gib,
+        "host_ngram_offload_GiB": host_ngram_gib,
         "vram_draft_weights_GiB": vram_draft_gib,
         "vram_kv_allocated_GiB": vram_kv_alloc_gib,
+        "vram_draft_kv_GiB": vram_draft_kv_gib,
         "vram_ssm_state_GiB": vram_ssm_gib,
         "vram_total_model_kv_GiB": vram_total_gib,
         "device_vram_GiB": dev_vram_gib,
         "headroom_GiB": dev_vram_gib - vram_total_gib,
         "fits_vram_cleanly": (dev_vram_gib - vram_total_gib) >= 2.5,
+    }
+
+
+def analyze_moe_offload_placement(
+    cfg_or_gguf: LLMConfig | str | os.PathLike[str],
+    gpu: GPU | None = None,
+    *,
+    quant: LLMQuantSpec | str = "w4a16",
+    prompt_len: int = 4096,
+    gen_len: int = 512,
+    batch_size: int = 1,
+    host_ram_gb: float = 128.0,
+    host_bw_gbs: float = 90.0,
+    vram_reserve_gib: float = 2.5,
+    spec_tokens: int = 0,
+) -> dict[str, Any]:
+    """Model tiered GPU-VRAM + Host-DDR5/PCIe placement for ultra-sparse hybrid MoEs
+    (such as `Qwen3.8-Flash-Next` 125B-A6B + 51.2B N-gram or `Qwen3.5-122B-A10B` on a 32 GB GPU + DDR5 RAM).
+    """
+    device = gpu or GPU_PRESETS["rtx5090_measured"]
+    qspec = _coerce_quant_spec(quant)
+    gib = float(1024**3)
+    b_sz = max(1, int(batch_size))
+    m_verify = b_sz * (1 + max(0, int(spec_tokens)))
+
+    if isinstance(cfg_or_gguf, LLMConfig):
+        cfg = cfg_or_gguf
+        b_w = qspec.weight_bytes_per_elem()
+        b_kv = qspec.kv_bytes_per_elem()
+        layers = max(1, int(cfg.n_layers))
+        fa_int = max(1, int(cfg.full_attention_interval))
+        n_full = layers // fa_int if fa_int > 1 else layers
+        n_ssm = layers - n_full
+        d = int(cfg.d_model)
+        hq = int(cfg.n_q_heads)
+        hkv = int(cfg.kv_heads)
+        dh_k = int(cfg.head_dim)
+        dh_v = int(cfg.value_head_dim)
+        m_cnt = int(cfg.mlp_matrix_count)
+        e_tot = max(0, int(cfg.n_routed_experts))
+        k_top = min(e_tot, max(0, int(cfg.top_k))) if e_tot > 0 else 0
+        e_sh = max(0, int(cfg.n_shared_experts))
+        d_exp = int(cfg.d_expert) if cfg.d_expert is not None else int(cfg.d_ff)
+
+        p_full_attn = d * (hq * dh_k) + d * (hkv * dh_k) + d * (hkv * dh_v) + (hq * dh_v) * d
+        if fa_int > 1 and int(cfg.ssm_inner_size) > 0:
+            p_gdn_proj = 4 * d * int(cfg.ssm_inner_size)
+            p_attn_layer = int(round((p_full_attn + (fa_int - 1) * p_gdn_proj) / float(fa_int)))
+        else:
+            p_attn_layer = p_full_attn
+        d_sh = int(cfg.d_ff) if cfg.d_expert is not None else d_exp
+        p_shared_layer = (d * e_tot + e_sh * m_cnt * d * d_sh) if e_tot > 0 else (m_cnt * d * int(cfg.d_ff))
+        p_routed_layer = e_tot * m_cnt * d * d_exp
+        p_emb_head = int(cfg.vocab_size) * d * (1 if cfg.tie_word_embeddings else 2)
+
+        always_active_bytes = float(layers * (p_attn_layer + p_shared_layer) + p_emb_head) * b_w
+        routed_pool_bytes = float(layers * p_routed_layer) * b_w
+        ngram_bytes = float(int(cfg.ngram_params)) * b_w
+        mtp_bytes = float(int(cfg.mtp_params)) * b_w
+        kv_alloc_bytes = float(n_full * b_sz * hkv * (dh_k + dh_v) * (prompt_len + gen_len)) * b_kv
+        ssm_dv = int(cfg.ssm_inner_size) // max(1, int(cfg.ssm_heads)) if cfg.ssm_heads > 0 else 0
+        ssm_bytes = float(b_sz * n_ssm * int(cfg.ssm_heads) * ssm_dv * int(cfg.ssm_state_size) * 4)
+        qsa_budget = int(cfg.sparse_attn_kv_budget)
+        mid_seq = prompt_len + gen_len // 2
+        eff_kv_seq = min(mid_seq, qsa_budget) + (mid_seq // 32) if qsa_budget > 0 else mid_seq
+        kv_step_read_bytes = float(n_full * b_sz * hkv * (dh_k + dh_v) * eff_kv_seq) * b_kv + 2.0 * ssm_bytes
+        model_name = cfg.name
+    else:
+        hdr = inspect_gguf_header(cfg_or_gguf)
+        b_kv = _ggml_kv_bytes_per_elem(qspec.effective_kv_dtype)
+        layers = int(hdr["n_backbone_layers"])
+        n_full = int(hdr["n_full_attn_layers"])
+        n_ssm = int(hdr["n_ssm_layers"])
+        d = int(hdr["d_model"])
+        e_tot = int(hdr["n_routed_experts"])
+        k_top = int(hdr["n_active_routed_experts"])
+        always_active_bytes = float(hdr["always_active_weight_bytes"] + hdr["token_embd_bytes"])
+        routed_pool_bytes = float(hdr["routed_expert_pool_bytes"])
+        ngram_bytes = float(hdr["ngram_ple_bytes"])
+        mtp_bytes = float(hdr["mtp_nextn_bytes"])
+        dh_kv = int(hdr["d_head_k"]) + int(hdr["d_head_v"])
+        kv_alloc_bytes = float(n_full * b_sz * int(hdr["n_kv_heads"]) * dh_kv * (prompt_len + gen_len)) * b_kv
+        ssm_dv = int(hdr["ssm_inner_size"]) // max(1, int(hdr["ssm_heads"])) if hdr["ssm_heads"] > 0 else 0
+        ssm_bytes = float(b_sz * n_ssm * int(hdr["ssm_heads"]) * ssm_dv * int(hdr["ssm_state_size"]) * 4)
+        qsa_budget = int(hdr.get("sparse_attn_kv_budget", 0) or 0)
+        mid_seq = prompt_len + gen_len // 2
+        eff_kv_seq = min(mid_seq, qsa_budget) + (mid_seq // 32) if qsa_budget > 0 else mid_seq
+        kv_step_read_bytes = float(n_full * b_sz * int(hdr["n_kv_heads"]) * dh_kv * eff_kv_seq) * b_kv + 2.0 * ssm_bytes
+        model_name = str(hdr["name"])
+
+    dev_vram_bytes = float(device.vram_gb) * 1e9
+    usable_vram_bytes = max(0.0, dev_vram_bytes - float(vram_reserve_gib) * gib)
+    pinned_gpu_bytes = always_active_bytes + kv_alloc_bytes + ssm_bytes + (mtp_bytes if spec_tokens > 0 else 0.0)
+    rem_vram_for_exps = max(0.0, usable_vram_bytes - pinned_gpu_bytes)
+
+    f_gpu_exps = min(1.0, rem_vram_for_exps / routed_pool_bytes) if routed_pool_bytes > 0 else 1.0
+    f_host_exps = max(0.0, 1.0 - f_gpu_exps)
+    gpu_exp_layers = int(math.floor(f_gpu_exps * layers))
+    host_exp_layers = layers - gpu_exp_layers
+
+    host_required_bytes = routed_pool_bytes * f_host_exps + ngram_bytes
+    fits_host_and_vram = (pinned_gpu_bytes <= usable_vram_bytes) and (host_required_bytes <= float(host_ram_gb) * 1e9)
+
+    if e_tot > 0 and k_top > 0:
+        act_frac_1 = float(k_top) / float(e_tot)
+        act_frac_m = 1.0 - ((1.0 - act_frac_1) ** m_verify) if m_verify > 1 else act_frac_1
+    else:
+        act_frac_1 = 1.0
+        act_frac_m = 1.0
+
+    bw_vram = float(device.BW)
+    bw_host = max(1e9, float(host_bw_gbs) * 1e9)
+    bw_pcie = max(1e9, float(getattr(device, "pcie_bw_gbs", 56.0) or 56.0) * 1e9)
+
+    q_gpu_step = always_active_bytes + kv_step_read_bytes + (routed_pool_bytes * f_gpu_exps * act_frac_m)
+    q_host_active_step = routed_pool_bytes * f_host_exps * act_frac_m
+    q_pcie_act_sync = float(host_exp_layers * 2 * m_verify * d * 2) + (float(4 * m_verify * d * 2) if ngram_bytes > 0 else 0.0)
+    q_host_naive_dense_step = routed_pool_bytes * f_host_exps
+
+    t_gpu_part_s = q_gpu_step / bw_vram
+    t_cpu_hybrid_s = t_gpu_part_s + (q_host_active_step / bw_host) + (q_pcie_act_sync / bw_pcie)
+    t_pcie_stream_s = t_gpu_part_s + (q_host_active_step / bw_pcie)
+    t_naive_swap_s = t_gpu_part_s + (q_host_naive_dense_step / bw_pcie)
+
+    return {
+        "model": model_name,
+        "device": device.name,
+        "quant_label": qspec.label,
+        "n_layers": layers,
+        "n_routed_experts": e_tot,
+        "top_k": k_top,
+        "verify_tokens_M": m_verify,
+        "active_expert_fraction_M": round(act_frac_m, 5),
+        "pinned_backbone_and_kv_GiB": round(pinned_gpu_bytes / gib, 3),
+        "routed_expert_pool_GiB": round(routed_pool_bytes / gib, 3),
+        "ngram_host_table_GiB": round(ngram_bytes / gib, 3),
+        "gpu_resident_expert_fraction": round(f_gpu_exps, 4),
+        "gpu_expert_layers": gpu_exp_layers,
+        "host_offloaded_expert_layers": host_exp_layers,
+        "host_ram_required_GiB": round(host_required_bytes / gib, 3),
+        "fits_tiered_vram_plus_host": fits_host_and_vram,
+        "TPOT_cpu_expert_hybrid_ms": round(t_cpu_hybrid_s * 1e3, 3),
+        "ceiling_cpu_expert_hybrid_tok_per_s": round(float(m_verify) / max(t_cpu_hybrid_s, 1e-12), 2),
+        "ceiling_pcie_active_stream_tok_per_s": round(float(m_verify) / max(t_pcie_stream_s, 1e-12), 2),
+        "ceiling_naive_layer_swap_tok_per_s": round(float(m_verify) / max(t_naive_swap_s, 1e-12), 2),
+        "speedup_hybrid_vs_naive_swap_x": round(t_naive_swap_s / max(t_cpu_hybrid_s, 1e-12), 2),
+    }
+
+
+def prove_hybrid_moe_offload_bound_z3(
+    cfg: LLMConfig,
+    gpu: GPU | None = None,
+    *,
+    quant: LLMQuantSpec | str = "w4a16",
+    prompt_len: int = 4096,
+    gen_len: int = 512,
+    host_bw_gbs: float = 90.0,
+    vram_reserve_gib: float = 2.5,
+) -> dict[str, Any]:
+    """Formally prove via Z3 SMT the minimum host-memory active-expert spill & step makespan lower bound
+    under explicit VRAM capacity `C_vram` and tiered bandwidths `(BW_vram, BW_host)` for sparse hybrid MoEs.
+    """
+    import z3
+
+    device = gpu or GPU_PRESETS["rtx5090_measured"]
+    rep = analyze_moe_offload_placement(
+        cfg,
+        device,
+        quant=quant,
+        prompt_len=prompt_len,
+        gen_len=gen_len,
+        host_bw_gbs=host_bw_gbs,
+        vram_reserve_gib=vram_reserve_gib,
+    )
+    gib = float(1024**3)
+    usable_vram_b = max(0.0, float(device.vram_gb) * 1e9 - float(vram_reserve_gib) * gib)
+    pinned_b = float(rep["pinned_backbone_and_kv_GiB"]) * gib
+    pool_b = float(rep["routed_expert_pool_GiB"]) * gib
+    act_frac_min = (float(cfg.top_k) / float(cfg.n_routed_experts)) if cfg.is_moe else 1.0
+    bw_vram_us = float(device.BW) / 1e6
+    bw_host_us = max(1e3, float(host_bw_gbs) * 1e3)  # bytes / us
+
+    f_gpu_max = min(1.0, max(0.0, usable_vram_b - pinned_b) / pool_b) if pool_b > 0 else 1.0
+    min_host_spill_b = pool_b * max(0.0, 1.0 - f_gpu_max) * act_frac_min
+    t_host_floor_us = min_host_spill_b / bw_host_us
+
+    s = z3.Solver()
+    f_gpu = z3.Real("f_gpu_experts")
+    q_host = z3.Real("q_host_active_bytes")
+    t_step = z3.Real("T_step_us")
+
+    s.add(f_gpu >= 0, f_gpu <= 1)
+    if pinned_b <= usable_vram_b and pool_b > 0:
+        s.add(z3.RealVal(f"{pinned_b:.8f}") + z3.RealVal(f"{pool_b:.8f}") * f_gpu <= z3.RealVal(f"{usable_vram_b:.8f}"))
+    elif pool_b > 0:
+        s.add(f_gpu == 0)
+    s.add(q_host >= z3.RealVal(f"{pool_b * act_frac_min:.8f}") * (1 - f_gpu))
+    s.add(z3.RealVal(f"{bw_host_us:.8f}") * t_step >= q_host)
+    s.add(z3.RealVal(f"{bw_vram_us:.8f}") * t_step >= z3.RealVal(f"{pinned_b:.8f}") * 0)
+
+    s.push()
+    if t_host_floor_us > 0:
+        s.add(t_step < z3.RealVal(f"{t_host_floor_us * (1.0 - 1e-6):.8f}"))
+        unsat_ok = s.check() == z3.unsat
+    else:
+        unsat_ok = True
+    s.pop()
+
+    return {
+        "model": cfg.name,
+        "device": device.name,
+        "max_gpu_expert_fraction": f_gpu_max,
+        "min_host_active_spill_MB": min_host_spill_b / 1e6,
+        "T_host_spill_floor_us": t_host_floor_us,
+        "proven": bool(unsat_ok),
     }

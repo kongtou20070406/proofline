@@ -217,4 +217,43 @@ theorem moe_weight_bytes_envelope (loads : List Nat) (K N qExp : Nat)
   rcases moe_active_experts_envelope loads K N hN hCap hSum with ⟨hLo, hHi⟩
   exact ⟨Nat.mul_le_mul_right qExp hLo, Nat.mul_le_mul_right qExp hHi⟩
 
+/-- EP Rank Pigeonhole Lower-Bound Lemma:
+    If `R` expert-parallel ranks have per-rank loads `rankLoads` summing to `total`,
+    it is impossible for every rank to simultaneously be strictly below `maxLoad` when
+    `R * maxLoad < total`. Equivalently, `total ≤ R * listMax rankLoads`. -/
+def listMax : List Nat → Nat
+  | [] => 0
+  | x :: xs => max x (listMax xs)
+
+theorem sumLoads_le_length_mul_max (xs : List Nat) :
+    sumLoads xs ≤ xs.length * listMax xs := by
+  induction xs with
+  | nil => simp [sumLoads, listMax]
+  | cons x tl ih =>
+    simp only [sumLoads, List.length_cons, listMax]
+    have hx : x ≤ max x (listMax tl) := Nat.le_max_left x (listMax tl)
+    have htl : listMax tl ≤ max x (listMax tl) := Nat.le_max_right x (listMax tl)
+    have hmul : tl.length * listMax tl ≤ tl.length * max x (listMax tl) :=
+      Nat.mul_le_mul_left tl.length htl
+    rw [Nat.add_mul tl.length 1 (max x (listMax tl)), Nat.one_mul]
+    omega
+
+/-- Ultra-Sparse Hybrid MoE Tiered VRAM + Host-RAM Spill Lower-Bound Theorem
+    (e.g. `Qwen3.8-Flash-Next` 512E Top-10 or `Qwen3.5-122B-A10B` 256E Top-8 on single GPU + Host DDR5):
+    Suppose at most `E_gpu` experts can reside in GPU VRAM alongside pinned backbone/KV state,
+    so any runtime execution splits `activeExperts loads = activeGpu + activeHost` with `activeGpu ≤ E_gpu`.
+    Then for ANY valid Top-K routing (`N > 0`), at least `(K - E_gpu) * qExp` bytes of active expert
+    weights MUST be served from slower Host RAM / PCIe! -/
+theorem tiered_moe_offload_spill_lower_bound
+    (loads : List Nat) (K N E_gpu activeGpu activeHost qExp : Nat)
+    (hN : N > 0)
+    (hCap : ∀ n ∈ loads, n ≤ N)
+    (hSum : sumLoads loads = K * N)
+    (hSplit : activeExperts loads = activeGpu + activeHost)
+    (hGpuCap : activeGpu ≤ E_gpu) :
+    (K - E_gpu) * qExp ≤ activeHost * qExp := by
+  rcases moe_active_experts_envelope loads K N hN hCap hSum with ⟨hLo, _⟩
+  have hHost : K - E_gpu ≤ activeHost := by omega
+  exact Nat.mul_le_mul_right qExp hHost
+
 end PerfRuler.LLMAndMoE

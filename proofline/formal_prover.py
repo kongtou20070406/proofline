@@ -40,6 +40,29 @@ def _r(val: float, scale: float = 1.0) -> z3.RatNumRef:
     return z3.Q(int(round(max(val, 0.0) * scale)), 1) if scale != 1.0 else z3.RealVal(f"{float(val):.12g}")
 
 
+def _assert_certifiable_dag(dag: ComputeDAG) -> None:
+    """Reject incomplete traces or unverified signature-heuristic custom ops before formal certification."""
+    err = dag.notes.get("trace_error")
+    if err:
+        raise ValueError(f"Cannot formally certify incomplete ComputeDAG with trace_error: {err}")
+    auto_ops = dag.notes.get("auto_inferred_ops")
+    if isinstance(auto_ops, dict):
+        unverified = [
+            k for k, v in auto_ops.items() if isinstance(v, str) and v.endswith("signature_synthesis")
+        ]
+        if unverified:
+            raise ValueError(
+                f"Cannot formally certify DAG containing signature-guessed opaque op(s) {unverified}; "
+                "supply an explicit CustomOpSpec or sibling *_ref implementation."
+            )
+    for n in dag.nodes:
+        if n.attrs.get("unverified_signature_heuristic"):
+            raise ValueError(
+                f"Cannot formally certify DAG containing unverified heuristic op {n.name!r}; "
+                "supply an explicit CustomOpSpec or sibling *_ref implementation."
+            )
+
+
 def prove_lower_bound_z3(
     dag: ComputeDAG,
     device: GPU,
@@ -47,6 +70,7 @@ def prove_lower_bound_z3(
     eps_rel: float = 1e-7,
 ) -> dict[str, Any]:
     """Formally certify via Z3 SMT that under the explicit idealized roofline/scheduling model, no valid DAG schedule has makespan below T*."""
+    _assert_certifiable_dag(dag)
     ev = evaluate_dag_bounds(dag, device, phase=phase)
     t_abs_us = float(ev["T_abs_floor_us"])
     f_eff = float(device.peak_flops(dag.dtype))
@@ -253,44 +277,43 @@ def emit_lean4_certificate(
     phase: str = "train_store",
     verify: bool = False,
 ) -> dict[str, Any]:
-    """Emit a self-contained Lean 4 (`import Std`) certificate with exact cleared-denominator integer bounds."""
+    """Emit a self-contained Lean 4 (`import Std`) certificate with conservative directional integer bounds."""
+    _assert_certifiable_dag(dag)
     ev = evaluate_dag_bounds(dag, device, phase=phase)
-    # Use nanosecond integer arithmetic + MFLOP / MB precision so all bounds hold with zero float loss.
-    f_gflops = max(1, int(round(float(device.peak_flops(dag.dtype)) / 1e9)))  # FLOPs / ns
-    bw_gbps = max(1, int(round(float(device.BW) / 1e9)))                      # bytes / ns
-    tau_ns = max(1, int(round(float(device.tau_graph) * 1e9)))                # ns / step
+    # Conservative directional rounding: ceil hardware rates (FLOP/us, Byte/us), floor launch latency (ps) and work/bytes.
+    f_per_us = max(1, int(math.ceil(float(device.peak_flops(dag.dtype)) / 1e6)))   # FLOPs / us
+    bw_per_us = max(1, int(math.ceil(float(device.BW) / 1e6)))                     # Bytes / us
+    tau_ps = max(0, int(math.floor(float(device.tau_graph) * 1e12)))               # ps / step
 
-    w_mflops = int(math.floor(float(ev["W_tot_GFLOP"]) * 1000.0))             # integer MFLOPs (conservative floor)
-    w_flops = w_mflops * 1_000_000
-    q_kb = int(math.floor(max(float(ev["Q_min_io_MB"]), float(ev["Q_hk_MB"])) * 1000.0))
-    q_bytes = q_kb * 1000
-    s_crit = int(math.floor(float(ev["S_crit_tot"])))
-    t_star_ns = max(
-        (w_flops + f_gflops - 1) // f_gflops if w_flops > 0 else 0,
-        (q_bytes + bw_gbps - 1) // bw_gbps if q_bytes > 0 else 0,
-        s_crit * tau_ns,
-    )
-    # Wait: compute exact integer lower bound floor_ns:
-    t_comp_floor = w_flops // f_gflops
-    t_mem_floor = q_bytes // bw_gbps
-    t_ser_floor = s_crit * tau_ns
+    w_flops = max(0, int(math.floor(float(ev["W_tot_GFLOP"]) * 1e9)))
+    q_bytes = max(0, int(math.floor(max(float(ev["Q_min_io_MB"]), float(ev["Q_hk_MB"])) * 1e6)))
+    s_crit = max(0, int(math.floor(float(ev["S_crit_tot"]))))
+
+    t_comp_floor = (1000 * w_flops) // f_per_us
+    t_mem_floor = (1000 * q_bytes) // bw_per_us
+    t_ser_floor = (s_crit * tau_ps) // 1000
     t_floor_ns = max(t_comp_floor, t_mem_floor, t_ser_floor)
+    t_star_ns = max(
+        (1000 * w_flops + f_per_us - 1) // f_per_us if w_flops > 0 else 0,
+        (1000 * q_bytes + bw_per_us - 1) // bw_per_us if q_bytes > 0 else 0,
+        (s_crit * tau_ps + 999) // 1000 if (s_crit > 0 and tau_ps > 0) else 0,
+    )
 
     ns = _safe_ident(f"{dag.name}_{device.name}_{phase}")
     lean_code = f"""import Std
 
 /-!
-Auto-generated formal hardware latency lower-bound certificate by `Proofline`.
+Auto-generated formal hardware latency lower-bound certificate by `Proofline` (explicit idealized roofline model).
 Model  : {dag.name}
-Device : {device.name} (dtype={dag.dtype}, F={f_gflops} GFLOP/s, BW={bw_gbps} GB/s, tau={tau_ns} ns)
+Device : {device.name} (dtype={dag.dtype}, F={f_per_us} FLOP/us, BW={bw_per_us} B/us, tau={tau_ps} ps)
 Phase  : {phase}
 -/
 
 namespace {ns}
 
-def peakFlopsPerNs : Nat := {f_gflops}
-def bwBytesPerNs   : Nat := {bw_gbps}
-def tauNs          : Nat := {tau_ns}
+def peakFlopsPerUs : Nat := {f_per_us}
+def bwBytesPerUs   : Nat := {bw_per_us}
+def tauPs          : Nat := {tau_ps}
 
 def workFlops      : Nat := {w_flops}
 def trafficBytes   : Nat := {q_bytes}
@@ -299,29 +322,30 @@ def certifiedNs    : Nat := {t_floor_ns}
 
 structure ValidSchedule where
   makespanNs : Nat
-  compute_ok : workFlops <= peakFlopsPerNs * makespanNs
-  memory_ok  : trafficBytes <= bwBytesPerNs * makespanNs
-  serial_ok  : critSteps * tauNs <= makespanNs
+  compute_ok : 1000 * workFlops <= peakFlopsPerUs * makespanNs
+  memory_ok  : 1000 * trafficBytes <= bwBytesPerUs * makespanNs
+  serial_ok  : critSteps * tauPs <= 1000 * makespanNs
 
 theorem schedule_meets_compute_floor (s : ValidSchedule) :
     {t_comp_floor} <= s.makespanNs := by
-  have h1 : peakFlopsPerNs * {t_comp_floor} <= workFlops := by decide
-  have h2 : peakFlopsPerNs * {t_comp_floor} <= peakFlopsPerNs * s.makespanNs :=
+  have h1 : peakFlopsPerUs * {t_comp_floor} <= 1000 * workFlops := by decide
+  have h2 : peakFlopsPerUs * {t_comp_floor} <= peakFlopsPerUs * s.makespanNs :=
     Nat.le_trans h1 s.compute_ok
-  exact Nat.le_of_mul_le_mul_left h2 (by decide : 0 < peakFlopsPerNs)
+  exact Nat.le_of_mul_le_mul_left h2 (by decide : 0 < peakFlopsPerUs)
 
 theorem schedule_meets_memory_floor (s : ValidSchedule) :
     {t_mem_floor} <= s.makespanNs := by
-  have h1 : bwBytesPerNs * {t_mem_floor} <= trafficBytes := by decide
-  have h2 : bwBytesPerNs * {t_mem_floor} <= bwBytesPerNs * s.makespanNs :=
+  have h1 : bwBytesPerUs * {t_mem_floor} <= 1000 * trafficBytes := by decide
+  have h2 : bwBytesPerUs * {t_mem_floor} <= bwBytesPerUs * s.makespanNs :=
     Nat.le_trans h1 s.memory_ok
-  exact Nat.le_of_mul_le_mul_left h2 (by decide : 0 < bwBytesPerNs)
+  exact Nat.le_of_mul_le_mul_left h2 (by decide : 0 < bwBytesPerUs)
 
 theorem schedule_meets_serial_floor (s : ValidSchedule) :
     {t_ser_floor} <= s.makespanNs := by
-  have h1 : {t_ser_floor} = critSteps * tauNs := by rfl
-  rw [h1]
-  exact s.serial_ok
+  have h1 : 1000 * {t_ser_floor} <= critSteps * tauPs := by decide
+  have h2 : 1000 * {t_ser_floor} <= 1000 * s.makespanNs :=
+    Nat.le_trans h1 s.serial_ok
+  exact Nat.le_of_mul_le_mul_left h2 (by decide : 0 < 1000)
 
 theorem certified_speed_limit (s : ValidSchedule) :
     certifiedNs <= s.makespanNs := by
@@ -472,6 +496,7 @@ def prove_rewrite_family_z3(
     eps_rel: float = 1e-6,
 ) -> dict[str, Any]:
     """Optimize over R_exact via Z3 Optimize, then prove no valid rewrite+schedule beats T_rewrite_floor via Z3 UNSAT."""
+    _assert_certifiable_dag(dag)
     dag = fuse_stage_dag(dag)
     norm_phase = "forward" if phase in ("fwd", "forward") else "train_store"
     ev = evaluate_dag_bounds(dag, device, phase=norm_phase)
@@ -630,25 +655,24 @@ def emit_rewrite_lean4_certificate(
     verify: bool = False,
 ) -> dict[str, Any]:
     """Emit a standalone Lean 4 (`import Std`) certificate for the R_exact rewrite floor."""
+    _assert_certifiable_dag(dag)
     cert = prove_rewrite_family_z3(dag, device, phase=phase)
-    f_gflops = max(1, int(round(float(device.peak_flops(dag.dtype)) / 1e9)))
-    bw_gbps = max(1, int(round(float(device.BW) / 1e9)))
-    tau_ns = max(1, int(round(float(device.tau_graph) * 1e9)))
+    f_per_us = max(1, int(math.ceil(float(device.peak_flops(dag.dtype)) / 1e6)))
+    bw_per_us = max(1, int(math.ceil(float(device.BW) / 1e6)))
+    tau_ps = max(0, int(math.floor(float(device.tau_graph) * 1e12)))
 
-    w_mflops = int(math.floor(float(cert["W_rewrite_GFLOP"]) * 1000.0))
-    w_flops = w_mflops * 1_000_000
-    q_kb = int(math.floor(float(cert["Q_rewrite_MB"]) * 1000.0))
-    q_bytes = q_kb * 1000
-    s_crit = int(math.floor(float(cert["S_rewrite_steps"])))
+    w_flops = max(0, int(math.floor(float(cert["W_rewrite_GFLOP"]) * 1e9)))
+    q_bytes = max(0, int(math.floor(float(cert["Q_rewrite_MB"]) * 1e6)))
+    s_crit = max(0, int(math.floor(float(cert["S_rewrite_steps"]))))
 
-    t_comp_floor = w_flops // f_gflops
-    t_mem_floor = q_bytes // bw_gbps
-    t_ser_floor = s_crit * tau_ns
+    t_comp_floor = (1000 * w_flops) // f_per_us
+    t_mem_floor = (1000 * q_bytes) // bw_per_us
+    t_ser_floor = (s_crit * tau_ps) // 1000
     t_floor_ns = max(t_comp_floor, t_mem_floor, t_ser_floor)
     t_star_ns = max(
-        (w_flops + f_gflops - 1) // f_gflops if w_flops > 0 else 0,
-        (q_bytes + bw_gbps - 1) // bw_gbps if q_bytes > 0 else 0,
-        s_crit * tau_ns,
+        (1000 * w_flops + f_per_us - 1) // f_per_us if w_flops > 0 else 0,
+        (1000 * q_bytes + bw_per_us - 1) // bw_per_us if q_bytes > 0 else 0,
+        (s_crit * tau_ps + 999) // 1000 if (s_crit > 0 and tau_ps > 0) else 0,
     )
 
     ns = _safe_ident(f"Rewrite_{dag.name}_{device.name}_{phase}")
@@ -657,16 +681,16 @@ def emit_rewrite_lean4_certificate(
 /-!
 Auto-generated formal R_exact rewrite lower-bound certificate (under explicit idealized roofline model) by `Proofline`.
 Model  : {dag.name}
-Device : {device.name} (dtype={dag.dtype}, F={f_gflops} GFLOP/s, BW={bw_gbps} GB/s, tau={tau_ns} ns)
+Device : {device.name} (dtype={dag.dtype}, F={f_per_us} FLOP/us, BW={bw_per_us} B/us, tau={tau_ps} ps)
 Phase  : {phase}
 Groups : {cert["n_rewrite_groups"]}
 -/
 
 namespace {ns}
 
-def peakFlopsPerNs : Nat := {f_gflops}
-def bwBytesPerNs   : Nat := {bw_gbps}
-def tauNs          : Nat := {tau_ns}
+def peakFlopsPerUs : Nat := {f_per_us}
+def bwBytesPerUs   : Nat := {bw_per_us}
+def tauPs          : Nat := {tau_ps}
 
 def rewriteWorkFlops    : Nat := {w_flops}
 def rewriteTrafficBytes : Nat := {q_bytes}
@@ -675,29 +699,30 @@ def certifiedRewriteNs  : Nat := {t_floor_ns}
 
 structure ValidRewriteSchedule where
   makespanNs : Nat
-  compute_ok : rewriteWorkFlops <= peakFlopsPerNs * makespanNs
-  memory_ok  : rewriteTrafficBytes <= bwBytesPerNs * makespanNs
-  serial_ok  : rewriteCritSteps * tauNs <= makespanNs
+  compute_ok : 1000 * rewriteWorkFlops <= peakFlopsPerUs * makespanNs
+  memory_ok  : 1000 * rewriteTrafficBytes <= bwBytesPerUs * makespanNs
+  serial_ok  : rewriteCritSteps * tauPs <= 1000 * makespanNs
 
 theorem rewrite_meets_compute_floor (s : ValidRewriteSchedule) :
     {t_comp_floor} <= s.makespanNs := by
-  have h1 : peakFlopsPerNs * {t_comp_floor} <= rewriteWorkFlops := by decide
-  have h2 : peakFlopsPerNs * {t_comp_floor} <= peakFlopsPerNs * s.makespanNs :=
+  have h1 : peakFlopsPerUs * {t_comp_floor} <= 1000 * rewriteWorkFlops := by decide
+  have h2 : peakFlopsPerUs * {t_comp_floor} <= peakFlopsPerUs * s.makespanNs :=
     Nat.le_trans h1 s.compute_ok
-  exact Nat.le_of_mul_le_mul_left h2 (by decide : 0 < peakFlopsPerNs)
+  exact Nat.le_of_mul_le_mul_left h2 (by decide : 0 < peakFlopsPerUs)
 
 theorem rewrite_meets_memory_floor (s : ValidRewriteSchedule) :
     {t_mem_floor} <= s.makespanNs := by
-  have h1 : bwBytesPerNs * {t_mem_floor} <= rewriteTrafficBytes := by decide
-  have h2 : bwBytesPerNs * {t_mem_floor} <= bwBytesPerNs * s.makespanNs :=
+  have h1 : bwBytesPerUs * {t_mem_floor} <= 1000 * rewriteTrafficBytes := by decide
+  have h2 : bwBytesPerUs * {t_mem_floor} <= bwBytesPerUs * s.makespanNs :=
     Nat.le_trans h1 s.memory_ok
-  exact Nat.le_of_mul_le_mul_left h2 (by decide : 0 < bwBytesPerNs)
+  exact Nat.le_of_mul_le_mul_left h2 (by decide : 0 < bwBytesPerUs)
 
 theorem rewrite_meets_serial_floor (s : ValidRewriteSchedule) :
     {t_ser_floor} <= s.makespanNs := by
-  have h1 : {t_ser_floor} = rewriteCritSteps * tauNs := by rfl
-  rw [h1]
-  exact s.serial_ok
+  have h1 : 1000 * {t_ser_floor} <= rewriteCritSteps * tauPs := by decide
+  have h2 : 1000 * {t_ser_floor} <= 1000 * s.makespanNs :=
+    Nat.le_trans h1 s.serial_ok
+  exact Nat.le_of_mul_le_mul_left h2 (by decide : 0 < 1000)
 
 theorem certified_rewrite_speed_limit (s : ValidRewriteSchedule) :
     certifiedRewriteNs <= s.makespanNs := by
@@ -849,6 +874,7 @@ def prove_canonical_bound_z3(
     eps_rel: float = 1e-7,
 ) -> dict[str, Any]:
     """Formally certify the implementation-invariant lower bound on canonical `G*` under the explicit idealized roofline model via Z3."""
+    _assert_certifiable_dag(dag)
     canon = canonicalize_dag(dag, device=device)
     ev = evaluate_canonical_bounds(canon, device, phase=phase)
     t_abs_us = float(ev["T_canonical_abs_us"])
@@ -919,49 +945,43 @@ def emit_canonical_lean4_certificate(
     verify: bool = False,
 ) -> dict[str, Any]:
     """Emit a standalone Lean 4 (`import Std`) certificate for the implementation-invariant `G*` floor."""
+    _assert_certifiable_dag(dag)
     canon = canonicalize_dag(dag, device=device)
     ev = evaluate_canonical_bounds(canon, device, phase=phase)
 
-    f_gflops = max(1, int(round(float(device.peak_flops(canon.dtype)) / 1e9)))
-    bw_gbps = max(1, int(round(float(device.BW) / 1e9)))
-    tau_ns = max(1, int(round(float(device.tau_graph) * 1e9)))
+    f_per_us = max(1, int(math.ceil(float(device.peak_flops(canon.dtype)) / 1e6)))
+    bw_per_us = max(1, int(math.ceil(float(device.BW) / 1e6)))
+    tau_ps = max(0, int(math.floor(float(device.tau_graph) * 1e12)))
 
-    w_flops = max(0, int(round(float(ev["W_canonical_GFLOP"]) * 1e9)))
-    q_bytes = max(0, int(round(float(ev["Q_canonical_min_MB"]) * 1e6)))
-    s_persist = max(0, int(round(float(ev["S_persistent_steps"]))))
+    w_flops = max(0, int(math.floor(float(ev["W_canonical_GFLOP"]) * 1e9)))
+    q_bytes = max(0, int(math.floor(float(ev["Q_canonical_min_MB"]) * 1e6)))
+    s_persist = max(0, int(math.floor(float(ev["S_persistent_steps"]))))
 
-    t_comp_ceil = (w_flops + f_gflops - 1) // f_gflops if w_flops > 0 else 0
-    t_mem_ceil = (q_bytes + bw_gbps - 1) // bw_gbps if q_bytes > 0 else 0
-    t_ser_ceil = s_persist * tau_ns
-    t_certified_ns = max(t_comp_ceil, t_mem_ceil, t_ser_ceil)
+    t_comp_floor = (1000 * w_flops) // f_per_us
+    t_mem_floor = (1000 * q_bytes) // bw_per_us
+    t_ser_floor = (s_persist * tau_ps) // 1000
+    t_certified_ns = max(t_comp_floor, t_mem_floor, t_ser_floor)
 
     ns = _safe_ident(f"Canonical_{device.name}_{canon.dtype}_{phase}")
     lean_code = f"""import Std
 
 /-!
 Auto-generated implementation-invariant canonical lower-bound certificate under explicit idealized roofline model (`Proofline`).
-Device          : {device.name} (dtype={canon.dtype}, F={f_gflops} GFLOP/s, BW={bw_gbps} GB/s, tau={tau_ns} ns)
+Device          : {device.name} (dtype={canon.dtype}, F={f_per_us} FLOP/us, BW={bw_per_us} B/us, tau={tau_ps} ps)
 Phase           : {ev["phase"]}
 Canonical Stages: {ev["n_canonical_stages"]}
 -/
 
 namespace {ns}
 
-def peakFlopsPerNs  : Nat := {f_gflops}
-def bwBytesPerNs    : Nat := {bw_gbps}
-def tauNs           : Nat := {tau_ns}
+def peakFlopsPerUs  : Nat := {f_per_us}
+def bwBytesPerUs    : Nat := {bw_per_us}
+def tauPs           : Nat := {tau_ps}
 
 def canonicalWorkFlops   : Nat := {w_flops}
 def compulsoryBytes      : Nat := {q_bytes}
 def persistentLaunches   : Nat := {s_persist}
 def certifiedCanonicalNs : Nat := {t_certified_ns}
-
-def ceilDiv (num den : Nat) : Nat := (num + den - 1) / den
-
-private theorem ceilDiv_le_iff {{num den t : Nat}} (hpos : 0 < den) :
-    ceilDiv num den ≤ t ↔ num ≤ den * t := by
-  rw [ceilDiv, Nat.div_le_iff_le_mul_add_pred hpos]
-  omega
 
 def sumTicksNat : Nat → (Nat → Nat) → Nat
   | 0, _ => 0
@@ -978,34 +998,33 @@ private theorem sumTicksNat_le_cap (T cap : Nat) (f : Nat → Nat)
 
 structure ValidPersistentTrace where
   T : Nat
-  workAtTick  : Nat → Nat
-  bytesAtTick : Nat → Nat
-  tick_work_ok  : ∀ t < T, workAtTick t ≤ peakFlopsPerNs
-  tick_bw_ok    : ∀ t < T, bytesAtTick t ≤ bwBytesPerNs
-  work_complete : canonicalWorkFlops ≤ sumTicksNat T workAtTick
-  io_complete   : compulsoryBytes ≤ sumTicksNat T bytesAtTick
-  launch_ok     : persistentLaunches * tauNs ≤ T
+  milliWorkAtTick  : Nat → Nat
+  milliBytesAtTick : Nat → Nat
+  tick_work_ok  : ∀ t < T, milliWorkAtTick t ≤ peakFlopsPerUs
+  tick_bw_ok    : ∀ t < T, milliBytesAtTick t ≤ bwBytesPerUs
+  work_complete : 1000 * canonicalWorkFlops ≤ sumTicksNat T milliWorkAtTick
+  io_complete   : 1000 * compulsoryBytes ≤ sumTicksNat T milliBytesAtTick
+  launch_ok     : persistentLaunches * tauPs ≤ 1000 * T
 
 theorem certified_canonical_speed_limit (tr : ValidPersistentTrace) :
     certifiedCanonicalNs ≤ tr.T := by
-  have hw : canonicalWorkFlops ≤ peakFlopsPerNs * tr.T :=
-    Nat.le_trans tr.work_complete (sumTicksNat_le_cap tr.T peakFlopsPerNs tr.workAtTick tr.tick_work_ok)
-  have hq : compulsoryBytes ≤ bwBytesPerNs * tr.T :=
-    Nat.le_trans tr.io_complete (sumTicksNat_le_cap tr.T bwBytesPerNs tr.bytesAtTick tr.tick_bw_ok)
-  have hc : {t_comp_ceil} ≤ tr.T := by
-    have h1 : ceilDiv canonicalWorkFlops peakFlopsPerNs ≤ tr.T :=
-      (ceilDiv_le_iff (by decide : 0 < peakFlopsPerNs)).2 hw
-    have h2 : {t_comp_ceil} = ceilDiv canonicalWorkFlops peakFlopsPerNs := by decide
-    rw [h2]; exact h1
-  have hm : {t_mem_ceil} ≤ tr.T := by
-    have h1 : ceilDiv compulsoryBytes bwBytesPerNs ≤ tr.T :=
-      (ceilDiv_le_iff (by decide : 0 < bwBytesPerNs)).2 hq
-    have h2 : {t_mem_ceil} = ceilDiv compulsoryBytes bwBytesPerNs := by decide
-    rw [h2]; exact h1
-  have hs : {t_ser_ceil} ≤ tr.T := by
-    have h1 : {t_ser_ceil} = persistentLaunches * tauNs := by decide
-    rw [h1]; exact tr.launch_ok
-  have hmax : certifiedCanonicalNs ≤ {t_comp_ceil} ∨ certifiedCanonicalNs ≤ {t_mem_ceil} ∨ certifiedCanonicalNs ≤ {t_ser_ceil} := by
+  have hw : 1000 * canonicalWorkFlops ≤ peakFlopsPerUs * tr.T :=
+    Nat.le_trans tr.work_complete (sumTicksNat_le_cap tr.T peakFlopsPerUs tr.milliWorkAtTick tr.tick_work_ok)
+  have hq : 1000 * compulsoryBytes ≤ bwBytesPerUs * tr.T :=
+    Nat.le_trans tr.io_complete (sumTicksNat_le_cap tr.T bwBytesPerUs tr.milliBytesAtTick tr.tick_bw_ok)
+  have hc : {t_comp_floor} ≤ tr.T := by
+    have h1 : peakFlopsPerUs * {t_comp_floor} ≤ 1000 * canonicalWorkFlops := by decide
+    have h2 : peakFlopsPerUs * {t_comp_floor} ≤ peakFlopsPerUs * tr.T := Nat.le_trans h1 hw
+    exact Nat.le_of_mul_le_mul_left h2 (by decide : 0 < peakFlopsPerUs)
+  have hm : {t_mem_floor} ≤ tr.T := by
+    have h1 : bwBytesPerUs * {t_mem_floor} ≤ 1000 * compulsoryBytes := by decide
+    have h2 : bwBytesPerUs * {t_mem_floor} ≤ bwBytesPerUs * tr.T := Nat.le_trans h1 hq
+    exact Nat.le_of_mul_le_mul_left h2 (by decide : 0 < bwBytesPerUs)
+  have hs : {t_ser_floor} ≤ tr.T := by
+    have h1 : 1000 * {t_ser_floor} ≤ persistentLaunches * tauPs := by decide
+    have h2 : 1000 * {t_ser_floor} ≤ 1000 * tr.T := Nat.le_trans h1 tr.launch_ok
+    exact Nat.le_of_mul_le_mul_left h2 (by decide : 0 < 1000)
+  have hmax : certifiedCanonicalNs ≤ {t_comp_floor} ∨ certifiedCanonicalNs ≤ {t_mem_floor} ∨ certifiedCanonicalNs ≤ {t_ser_floor} := by
     decide
   rcases hmax with h | h | h
   · exact Nat.le_trans h hc

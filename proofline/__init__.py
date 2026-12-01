@@ -44,13 +44,18 @@ from .llm_moe import (
     MoELayerConfig,
     analyze_gguf_generation,
     analyze_llm_generation,
+    analyze_moe_offload_placement,
     analyze_moe_routing_bounds,
     emit_llm_trajectory_lean4_certificate,
     inspect_gguf_header,
     llm_config_from_module,
     llm_quantization_sweep,
+    prove_hybrid_moe_offload_bound_z3,
     prove_llm_trajectory_z3,
     prove_moe_routing_bounds_z3,
+    qwen3_5_122b_a10b_config,
+    qwen3_8_flash_next_config,
+    scan_gguf_file,
     trace_dynamic_module_bounds,
 )
 from .meter import analyze, compare_models, print_compare
@@ -69,7 +74,7 @@ from .recurrent_and_gap import (
     sweep_2d_phase_surface,
 )
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 __all__ = [
     "__version__",
@@ -105,7 +110,12 @@ __all__ = [
     "LLMQuantSpec",
     "MoELayerConfig",
     "inspect_gguf_header",
+    "scan_gguf_file",
     "analyze_gguf_generation",
+    "analyze_moe_offload_placement",
+    "prove_hybrid_moe_offload_bound_z3",
+    "qwen3_8_flash_next_config",
+    "qwen3_5_122b_a10b_config",
     "llm_config_from_module",
     "analyze_llm_generation",
     "llm_quantization_sweep",

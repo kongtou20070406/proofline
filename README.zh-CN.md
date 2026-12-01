@@ -190,7 +190,7 @@ register_custom_op(
 
 单次静态形状前向无法刻画自回归生成的动态 KV 缓存增长与专家路由倾斜。Proofline v0.9（`proofline/llm_moe.py` 与 [`proofs/MoEAndDecodeBounds.lean`](proofs/MoEAndDecodeBounds.lean)）对两类场景给出了精确建模与形式化证明：
 - **两阶段 `Prefill + 多步 KV-Cache Decode` 与权重量化拐点平移（`analyze_llm_generation`、`llm_quantization_sweep`、`prove_llm_trajectory_z3`、`emit_llm_trajectory_lean4_certificate`）**：联合建模算力受限的 Prefill `(B, L_0, D)` 与 $T_{\text{gen}}$ 步显存带宽受限的逐词元 Decode（每步重读模型权重并读取线性增长的 GQA/MQA/MHA KV 缓存 $2 L B H_{kv} (L_0 + t) D_h b_{\text{kv}}$），原生支持 `W4A16` / `W8A16` 权重量化（权重按 `0.5` / `1.0` 字节读 HBM、寄存器反量化后按 `bf16` 上 Tensor Core，将解码算术强度拐点平移 `4x` / `2x`）。
-- **数据依赖控制流与 Top-$K$ MoE 均衡/倾斜双界（`analyze_moe_routing_bounds`、`trace_dynamic_module_bounds`、`prove_moe_routing_bounds_z3`）**：在全体合法路由分配 $\sum_{e=1}^E n_e = K N, \, 0 \le n_e \le N$ 上证明激活专家数严格包络 $K \le A(\mathbf{n}) \le \min(E, K N)$，同步输出集中下界（`A = K`）、均匀命中下界、参数化倾斜曲线以及最坏专家表扇出与多卡 EP 木桶拥塞时延界。
+- **数据依赖控制流、超稀疏混合 MoE（`Qwen3.8-Flash-Next` / `Qwen3.5-122B-A10B`）与显存 + 主机内存分层卸载（`analyze_moe_routing_bounds`、`analyze_moe_offload_placement`、`prove_moe_routing_bounds_z3`、`prove_hybrid_moe_offload_bound_z3`）**：在全体合法路由分配 $\sum_{e=1}^E n_e = K N, \, 0 \le n_e \le N$ 上证明激活专家包络 $K \le A(\mathbf{n}) \le \min(E, K N)$ 与多卡 EP 鸽巢下界，原生支持 3:1 Gated-DeltaNet + QSA 稀疏注意力预算（`qwen3_8_flash_next_config`、`qwen3_5_122b_a10b_config`）与外挂 51.2B N-gram 查表，并形式化证明单卡显存容量约束下 GPU 驻留主干 + 主机 DDR5 稀疏激活专家分层执行下界。
 
 ## 计算图瓶颈定位与改图收益排序器（`--advise` / `--advise-gguf`）
 

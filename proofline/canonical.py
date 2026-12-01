@@ -91,13 +91,30 @@ _IMPURE_RANDOM_OPS = {
     "rand",
     "randn",
     "randint",
+    "rand_like",
+    "randn_like",
+    "randint_like",
+    "randperm",
     "bernoulli",
     "multinomial",
     "normal",
+    "poisson",
     "uniform_",
     "normal_",
+    "exponential_",
+    "cauchy_",
+    "log_normal_",
+    "geometric_",
     "dropout",
     "native_dropout",
+    "feature_dropout",
+    "alpha_dropout",
+    "rrelu",
+    "rrelu_",
+    "empty",
+    "empty_like",
+    "empty_strided",
+    "new_empty",
 }
 
 
@@ -394,6 +411,8 @@ class _CanonicalTraceMeter(TorchDispatchMode):
             "act_in_bytes": act_save,
             "param_bytes": param_b,
             "out_bytes": out_bytes,
+            "in_vns": tuple(inf.vn for inf in in_infos),
+            "in_base_vns": tuple(inf.base_vn for inf in in_infos),
         }
         if cost.extra_attrs:
             node_attrs.update(cost.extra_attrs)
@@ -725,6 +744,7 @@ class _CanonicalTraceMeter(TorchDispatchMode):
         depends_only_on_raw_input = True
         any_act_input = False
 
+        sparse_vn_bytes: tuple[int, int] | None = None
         if kind == "embedding" and len(in_infos) >= 2 and len(in_tensors) >= 2:
             w_inf, idx_inf = in_infos[0], in_infos[1]
             w_t, idx_t = in_tensors[0], in_tensors[1]
@@ -740,6 +760,7 @@ class _CanonicalTraceMeter(TorchDispatchMode):
                 has_param = True
                 prev_sp = self.sparse_param_bytes_used.get(w_inf.base_vn, 0)
                 self.sparse_param_bytes_used[w_inf.base_vn] = min(w_inf.nbytes, prev_sp + gathered_b)
+                sparse_vn_bytes = (w_inf.base_vn, gathered_b)
             any_act_input = idx_inf.const_kind is None
             depends_only_on_raw_input = idx_inf.is_model_input
         else:
@@ -776,6 +797,8 @@ class _CanonicalTraceMeter(TorchDispatchMode):
             "in_base_vns": tuple(inf.base_vn for inf in in_infos),
             "in_shapes": tuple(tuple(int(s) for s in t.shape) for t in in_tensors),
         }
+        if sparse_vn_bytes is not None:
+            node_attrs["sparse_param_vn_bytes"] = sparse_vn_bytes
         act_roots = [inf.base_vn for inf in in_infos if not inf.is_param and inf.const_kind is None]
         if act_roots:
             node_attrs["input_root_id"] = act_roots[0]
@@ -1536,7 +1559,9 @@ def trace_canonical_dag(
                 except Exception as exc:
                     err = repr(exc)[:240]
 
-    # Collect live output roots & deduplicated output bytes
+    # Collect live output roots & deduplicated materialized output bytes.
+    # Identity / pure metadata views of model inputs or parameters (`producer_nid is None` and `const_kind is None`)
+    # require zero HBM write transfers.
     out_seen_vns: set[int] = set()
     out_bytes = 0.0
     live_leaf_nids: set[int] = set()
@@ -1544,17 +1569,35 @@ def trace_canonical_dag(
         inf = meter._get_info(ot)
         if inf.producer_nid is not None:
             live_leaf_nids.add(inf.producer_nid)
-        if inf.base_vn not in out_seen_vns and inf.const_kind is None:
-            out_seen_vns.add(inf.base_vn)
-            out_bytes += float(inf.nbytes)
+            if inf.base_vn not in out_seen_vns and inf.const_kind is None:
+                out_seen_vns.add(inf.base_vn)
+                out_bytes += float(inf.nbytes)
+        elif inf.const_kind is not None:
+            # Synthesized constant output (e.g. `x - x -> 0`) materializes output tensor without reading inputs.
+            out_bytes += float(torch_meter._tensor_nbytes(ot))
 
-    in_bytes = float(sum(meter.ext_inputs_bytes.values()))
     live_nodes, dce_pruned = _prune_dead_nodes(meter.nodes, live_leaf_nids)
 
-    # Recompute strictly live parameter bytes (dense params + sparse embedding rows when not dense-tied)
+    # Recompute compulsory input & parameter bytes strictly across surviving live_nodes after DCE!
+    surviving_dense_param_vns: set[int] = set()
+    surviving_sparse_param_bytes: dict[int, int] = {}
+    surviving_input_vns: set[int] = set()
+    for ln in live_nodes:
+        sp_pair = ln.attrs.get("sparse_param_vn_bytes")
+        sp_vn = sp_pair[0] if sp_pair is not None else None
+        if sp_pair is not None:
+            p_cap = meter.param_bytes_by_vn.get(sp_vn, sp_pair[1])
+            surviving_sparse_param_bytes[sp_vn] = min(p_cap, surviving_sparse_param_bytes.get(sp_vn, 0) + int(sp_pair[1]))
+        for bvn in ln.attrs.get("in_base_vns", ()):
+            if bvn in meter.ext_inputs_bytes:
+                surviving_input_vns.add(bvn)
+            elif bvn in meter.param_bytes_by_vn and bvn != sp_vn:
+                surviving_dense_param_vns.add(bvn)
+
+    in_bytes = float(sum(meter.ext_inputs_bytes[vn] for vn in surviving_input_vns))
     live_param_bytes = float(
-        sum(meter.param_bytes_by_vn[vn] for vn in meter.used_param_vns if vn in meter.param_bytes_by_vn)
-        + sum(nb for vn, nb in meter.sparse_param_bytes_used.items() if vn not in meter.used_param_vns)
+        sum(meter.param_bytes_by_vn[vn] for vn in surviving_dense_param_vns)
+        + sum(nb for vn, nb in surviving_sparse_param_bytes.items() if vn not in surviving_dense_param_vns)
     )
 
     # Pass 0a: Collapse manual `(Q @ K^T) * scale -> softmax -> @ V` into canonical fused `sdpa`
@@ -1740,20 +1783,51 @@ def canonical_report(
         model, input_shape, g, quiet=True, dtype=dtype, custom_ops=custom_ops, custom_modules=custom_modules
     )
     g_star, stats = trace_canonical_dag(
-        model, input_shape, dtype=dtype, gpu=g, custom_ops=custom_ops, custom_modules=custom_modules
+        model,
+        input_shape,
+        dtype=dtype,
+        gpu=g,
+        input_requires_grad=(phase not in ("fwd", "forward")),
+        custom_ops=custom_ops,
+        custom_modules=custom_modules,
     )
     canon_ev = evaluate_canonical_bounds(g_star, g, phase=phase)
+    trace_err = g_star.notes.get("trace_error")
+    is_fwd = phase in ("fwd", "forward")
+    if is_fwd:
+        w_raw_cmp = float(raw["W_GFLOP"])
+        t_raw_stage_cmp = float(raw["T_stage_fwd_us"])
+        t_raw_eager_cmp = float(raw["T_eager_us"])
+    else:
+        raw_dag = dag_from_torch_module(
+            model,
+            input_shape,
+            dtype=dtype,
+            gpu=g,
+            input_requires_grad=True,
+            custom_ops=custom_ops,
+            custom_modules=custom_modules,
+        )
+        raw_dag_ev = evaluate_dag_bounds(raw_dag, g, phase="train_store" if phase == "train" else phase)
+        w_raw_cmp = float(raw_dag_ev["W_tot_GFLOP"])
+        t_raw_stage_cmp = float(raw_dag_ev["T_stage_us"])
+        t_raw_eager_cmp = float(raw_dag_ev["T_eager_us"])
+
     return {
         **canon_ev,
-        "W_raw_GFLOP": raw["W_GFLOP"],
-        "W_eliminated_GFLOP": max(0.0, raw["W_GFLOP"] - canon_ev["W_canonical_GFLOP"]),
+        "ok": bool(raw.get("ok", True)) and (trace_err is None),
+        "trace_error": trace_err or raw.get("error"),
+        "W_raw_GFLOP": w_raw_cmp,
+        "W_raw_fwd_GFLOP": raw["W_GFLOP"],
+        "W_eliminated_GFLOP": max(0.0, w_raw_cmp - canon_ev["W_canonical_GFLOP"]),
         "Q_raw_fused_MB": raw["Q_fused_MB"],
         "T_raw_stage_fwd_us": raw["T_stage_fwd_us"],
-        "T_raw_eager_us": raw["T_eager_us"],
+        "T_raw_stage_phase_us": t_raw_stage_cmp,
+        "T_raw_eager_us": t_raw_eager_cmp,
         "raw_stages": raw["n_stages"],
         "raw_kernels": raw["n_kernels"],
-        "stage_speedup_to_optimal_x": raw["T_stage_fwd_us"] / max(canon_ev["T_canonical_stage_us"], 1e-12),
-        "eager_speedup_to_abs_x": raw["T_eager_us"] / max(canon_ev["T_canonical_abs_us"], 1e-12),
+        "stage_speedup_to_optimal_x": t_raw_stage_cmp / max(canon_ev["T_canonical_stage_us"], 1e-12),
+        "eager_speedup_to_abs_x": t_raw_eager_cmp / max(canon_ev["T_canonical_abs_us"], 1e-12),
         "canonical_stats": stats,
     }
 
@@ -1824,7 +1898,14 @@ def optimize_fx_module(
     gm.graph.eliminate_dead_code()
     modules = dict(gm.named_modules())
 
-    # Pass 1: Zero / One algebraic identities
+    def _same_meta(n_out: fx.Node, n_rep: fx.Node) -> bool:
+        tm_o = n_out.meta.get("tensor_meta")
+        tm_r = n_rep.meta.get("tensor_meta")
+        if tm_o is None or tm_r is None:
+            return False
+        return tuple(tm_o.shape) == tuple(tm_r.shape) and tm_o.dtype == tm_r.dtype
+
+    # Pass 1: Zero / One algebraic identities (preserving broadcast shapes, dtype promotion, and alpha!=1)
     for node in list(gm.graph.nodes):
         if node.op == "call_function":
             if node.target in (torch.zeros, torch.zeros_like):
@@ -1833,41 +1914,56 @@ def optimize_fx_module(
                 one_nodes.add(node)
             elif node.target in (operator.add, torch.add) and len(node.args) >= 2:
                 a, b = node.args[0], node.args[1]
-                if a in zero_nodes and isinstance(b, fx.Node):
+                alpha = node.kwargs.get("alpha", 1)
+                alpha_is_one = isinstance(alpha, (int, float)) and float(alpha) == 1.0
+                if a in zero_nodes and alpha_is_one and isinstance(b, fx.Node) and _same_meta(node, b):
                     node.replace_all_uses_with(b)
                     zero_elim += 1
-                elif b in zero_nodes and isinstance(a, fx.Node):
+                elif b in zero_nodes and isinstance(a, fx.Node) and _same_meta(node, a):
                     node.replace_all_uses_with(a)
                     zero_elim += 1
-                elif isinstance(b, (int, float)) and float(b) == 0.0 and isinstance(a, fx.Node):
+                elif isinstance(b, (int, float)) and float(b) == 0.0 and isinstance(a, fx.Node) and _same_meta(node, a):
                     node.replace_all_uses_with(a)
                     zero_elim += 1
             elif node.target in (operator.sub, torch.sub) and len(node.args) >= 2:
                 a, b = node.args[0], node.args[1]
-                if a is b and isinstance(a, fx.Node):
+                alpha = node.kwargs.get("alpha", 1)
+                alpha_is_one = isinstance(alpha, (int, float)) and float(alpha) == 1.0
+                if a is b and alpha_is_one and isinstance(a, fx.Node):
                     with gm.graph.inserting_before(node):
                         z = gm.graph.call_function(torch.zeros_like, (a,))
+                    z.meta["tensor_meta"] = node.meta.get("tensor_meta")
                     zero_nodes.add(z)
                     node.replace_all_uses_with(z)
                     zero_elim += 1
-                elif b in zero_nodes and isinstance(a, fx.Node):
+                elif b in zero_nodes and isinstance(a, fx.Node) and _same_meta(node, a):
                     node.replace_all_uses_with(a)
                     zero_elim += 1
             elif node.target in (operator.mul, torch.mul) and len(node.args) >= 2:
                 a, b = node.args[0], node.args[1]
-                if a in zero_nodes:
+                if a in zero_nodes and isinstance(a, fx.Node) and _same_meta(node, a):
                     node.replace_all_uses_with(a)
                     zero_elim += 1
-                elif b in zero_nodes:
+                elif b in zero_nodes and isinstance(b, fx.Node) and _same_meta(node, b):
                     node.replace_all_uses_with(b)
                     zero_elim += 1
-                elif a in one_nodes and isinstance(b, fx.Node):
+                elif (a in zero_nodes or b in zero_nodes) and node.meta.get("tensor_meta") is not None:
+                    tm_m = node.meta["tensor_meta"]
+                    ref_in = a if isinstance(a, fx.Node) else b
+                    if isinstance(ref_in, fx.Node):
+                        with gm.graph.inserting_before(node):
+                            zm = gm.graph.call_method("new_zeros", (ref_in, tuple(tm_m.shape)), {"dtype": tm_m.dtype})
+                        zm.meta["tensor_meta"] = tm_m
+                        zero_nodes.add(zm)
+                        node.replace_all_uses_with(zm)
+                        zero_elim += 1
+                elif a in one_nodes and isinstance(b, fx.Node) and _same_meta(node, b):
                     node.replace_all_uses_with(b)
                     zero_elim += 1
-                elif b in one_nodes and isinstance(a, fx.Node):
+                elif b in one_nodes and isinstance(a, fx.Node) and _same_meta(node, a):
                     node.replace_all_uses_with(a)
                     zero_elim += 1
-                elif isinstance(b, (int, float)) and float(b) == 1.0 and isinstance(a, fx.Node):
+                elif isinstance(b, (int, float)) and float(b) == 1.0 and isinstance(a, fx.Node) and _same_meta(node, a):
                     node.replace_all_uses_with(a)
                     zero_elim += 1
         elif node.op == "call_module":
@@ -1876,21 +1972,21 @@ def optimize_fx_module(
                 tm = node.meta.get("tensor_meta")
                 if tm is not None:
                     with gm.graph.inserting_before(node):
-                        z = gm.graph.call_function(torch.zeros, (tuple(tm.shape),), {"dtype": tm.dtype, "device": node.args[0]})
-                    # Use new_zeros on input node to preserve device/dtype cleanly
-                    gm.graph.erase_node(z)
-                    with gm.graph.inserting_before(node):
-                        z2 = gm.graph.call_method("new_zeros", (node.args[0], tuple(tm.shape)))
+                        z2 = gm.graph.call_method("new_zeros", (node.args[0], tuple(tm.shape)), {"dtype": tm.dtype})
+                    z2.meta["tensor_meta"] = tm
                     zero_nodes.add(z2)
                     node.replace_all_uses_with(z2)
                     zero_elim += 1
 
     gm.graph.eliminate_dead_code()
 
-    # Pass 2: Hash-consing CSE over pure FX nodes
+    # Pass 2: Hash-consing CSE over strictly pure deterministic FX nodes
     cse_env: dict[Any, fx.Node] = {}
     for node in list(gm.graph.nodes):
-        if node.op in ("call_function", "call_method") and str(getattr(node.target, "__name__", node.target)) not in _IMPURE_RANDOM_OPS:
+        if node.op in ("call_function", "call_method"):
+            tname = str(getattr(node.target, "__name__", node.target))
+            if tname in _IMPURE_RANDOM_OPS or tname.endswith("_") or "rand" in tname or "dropout" in tname:
+                continue
             key = (
                 node.op,
                 node.target,

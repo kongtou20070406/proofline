@@ -31,7 +31,12 @@ import torch.nn as nn
 from .autodiff_bounds import ComputeDAG, dag_from_torch_module, evaluate_dag_bounds
 from .canonical import trace_canonical_dag
 from .devices import GPU, GPU_PRESETS, dtype_bytes
-from .llm_moe import analyze_gguf_generation, inspect_gguf_header
+from .llm_moe import (
+    analyze_gguf_generation,
+    analyze_moe_offload_placement,
+    inspect_gguf_header,
+    scan_gguf_file,
+)
 from .meter import analyze
 from .microarch import fuse_stage_dag
 
@@ -155,6 +160,7 @@ def advise_torch_graph(
         )
 
     # 2. Horizontal Sibling Linear / 1x1-Conv Projection Fusion
+    horizontally_fused_node_ids: set[int] = set()
     by_root: dict[Any, list[Any]] = {}
     for node in raw_dag.nodes:
         r_id = node.attrs.get("input_root_id")
@@ -187,6 +193,8 @@ def advise_torch_graph(
             wave_saved_s = 0.0
 
         saved_sib_s = dup_read_b / bw + float(len(sibs) - 1) * tau_g + wave_saved_s
+        sib_ids = [s.id for s in sibs]
+        horizontally_fused_node_ids.update(sib_ids)
         names = "+".join(f"{s.name}(id={s.id})" for s in sibs[:4]) + ("..." if len(sibs) > 4 else "")
         raw_items.append(
             (
@@ -196,7 +204,7 @@ def advise_torch_graph(
                 True,
                 f"Concatenate {len(sibs)} sibling projections sharing input activation into one combined weight matrix "
                 f"to save {dup_read_b / 1e6:.2f} MB duplicate reads, {len(sibs) - 1} barriers, and {wave_saved_s * 1e6:.2f} us SM wave tail waste.",
-                {"n_siblings": len(sibs), "node_ids": [s.id for s in sibs], "saved_read_MB": dup_read_b / 1e6},
+                {"n_siblings": len(sibs), "node_ids": sib_ids, "saved_read_MB": dup_read_b / 1e6},
             )
         )
 
@@ -246,10 +254,12 @@ def advise_torch_graph(
             )
         )
 
-    # 5. Standalone Skinny-Matrix SM Wave Starvation (`CTAs < 0.5 * N_SM`)
+    # 5. Standalone Skinny-Matrix SM Wave Starvation (`CTAs < 0.5 * N_SM`, excluding nodes already claimed in #2)
     skinny_nodes: list[dict[str, Any]] = []
     skinny_wave_s = 0.0
     for node in raw_dag.nodes:
+        if node.id in horizontally_fused_node_ids:
+            continue
         if node.kind == "gemm" and all(k in node.attrs for k in ("m", "n", "k")):
             m_v, n_v, k_v = int(node.attrs["m"]), int(node.attrs["n"]), int(node.attrs["k"])
             b_v = int(node.attrs.get("batch", 1))
@@ -266,7 +276,7 @@ def advise_torch_graph(
                 True,
                 f"Enable Split-K reduction or persistent horizontal GEMM grouping on {len(skinny_nodes)} narrow projections "
                 f"that currently launch fewer CTAs than {device.sm_count} SMs.",
-                {"skinny_nodes": skinny_nodes[:8]},
+                {"skinny_nodes": skinny_nodes[:8], "node_ids": [sn["id"] for sn in skinny_nodes]},
             )
         )
 
@@ -294,22 +304,23 @@ def advise_torch_graph(
     # 7. cuSOLVER Sequential Panel Decompositions (`linalg.qr` / `svd` / `cholesky`) & Host Sync Barriers
     linalg_nodes = [n for n in raw_dag.nodes if n.kind == "linalg_decomp"]
     if linalg_nodes:
-        linalg_ser_us = sum((n.tau_fwd - 1.0) * tau_g * 1e6 for n in linalg_nodes) + (
-            len(m_rep.get("host_sync_ops", {})) * tau_e * 1e6
-        )
+        total_sync_calls = sum(int(v) for v in m_rep.get("host_sync_ops", {}).values())
+        panel_steps_tot = sum(max(0, int(n.attrs.get("panel_serial_steps", 1)) - 1) for n in linalg_nodes)
+        linalg_ser_us = panel_steps_tot * 0.25 * tau_g * 1e6 + total_sync_calls * tau_e * 1e6
         small_rank = [n for n in linalg_nodes if int(n.attrs.get("matrix_rank_min", 999)) <= 64]
         raw_items.append(
             (
                 "linalg_panel_serialization_and_sync",
                 f"{len(linalg_nodes)} decomposition op(s) ({', '.join(sorted({n.name for n in linalg_nodes}))})",
-                max(1.0, linalg_ser_us),
+                max(0.5, linalg_ser_us),
                 len(small_rank) == 0,
-                f"cuSOLVER panel factorizations incur O(rank) sequential steps and implicit host error-check syncs "
+                f"cuSOLVER panel factorizations incur O(rank) intra-kernel panel dependencies and {total_sync_calls} implicit host error-check sync(s) "
                 f"(blocking `CUDAGraph` capture). For small subspace rank <= 64, compare fixed-step Tensor-Core "
                 f"Newton-Schulz / Cayley / Gram-Schmidt orthogonalization.",
                 {
                     "count": len(linalg_nodes),
                     "small_rank_count": len(small_rank),
+                    "total_host_sync_calls": total_sync_calls,
                     "host_sync_ops": m_rep.get("host_sync_ops", {}),
                 },
             )
@@ -366,59 +377,11 @@ def advise_torch_graph(
     }
 
 
-def _scan_gguf_tensors_full(gguf_path: str | os.PathLike[str]) -> tuple[dict[str, Any], dict[str, tuple[tuple[int, ...], int, int]]]:
-    """Return `(header_info, {tensor_name: (dims, ggml_type_id, nbytes)})`."""
-    p = pathlib.Path(gguf_path)
-    file_sz = p.stat().st_size
-    with p.open("rb") as fh:
-        magic, _, n_tensors, n_kv = struct.unpack("<4sIQQ", fh.read(24))
-        if magic != b"GGUF":
-            raise ValueError(f"Invalid GGUF file: {gguf_path}")
-
-        def _r_str() -> str:
-            ln = struct.unpack("<Q", fh.read(8))[0]
-            return fh.read(ln).decode("utf-8", errors="replace")
-
-        scalar_fmt = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
-
-        def _skip_val(vt: int) -> Any:
-            if vt in scalar_fmt:
-                fmt = scalar_fmt[vt]
-                return struct.unpack(fmt, fh.read(struct.calcsize(fmt)))[0]
-            if vt == 8:
-                return _r_str()
-            if vt == 9:
-                at, alen = struct.unpack("<IQ", fh.read(12))
-                if at in scalar_fmt:
-                    fh.seek(struct.calcsize(scalar_fmt[at]) * alen, 1)
-                else:
-                    for _ in range(alen):
-                        _skip_val(at)
-                return None
-            raise ValueError(vt)
-
-        meta: dict[str, Any] = {}
-        for _ in range(n_kv):
-            k = _r_str()
-            vt = struct.unpack("<I", fh.read(4))[0]
-            meta[k] = _skip_val(vt)
-
-        entries: list[tuple[str, tuple[int, ...], int, int]] = []
-        for _ in range(n_tensors):
-            nm = _r_str()
-            nd = struct.unpack("<I", fh.read(4))[0]
-            dims = tuple(int(struct.unpack("<Q", fh.read(8))[0]) for _ in range(nd))
-            tt, off = struct.unpack("<IQ", fh.read(12))
-            entries.append((nm, dims, int(tt), int(off)))
-
-        align = int(meta.get("general.alignment", 32) or 32)
-        data_base = ((fh.tell() + align - 1) // align) * align
-
-    entries_sorted = sorted(entries, key=lambda x: x[3])
-    tmap: dict[str, tuple[tuple[int, ...], int, int]] = {}
-    for i, (nm, dims, tt, off) in enumerate(entries_sorted):
-        end = entries_sorted[i + 1][3] if i + 1 < len(entries_sorted) else max(off, file_sz - data_base)
-        tmap[nm] = (dims, tt, max(0, end - off))
+def _scan_gguf_tensors_full(
+    gguf_path: str | os.PathLike[str],
+) -> tuple[dict[str, Any], dict[str, tuple[tuple[int, ...], int, int]]]:
+    """Return `(header_info, {tensor_name: (dims, ggml_type_id, exact_payload_bytes)})` via shared checked parser."""
+    _, tmap, _ = scan_gguf_file(gguf_path)
     return inspect_gguf_header(gguf_path), tmap
 
 
@@ -606,11 +569,11 @@ def advise_gguf_graph(
             )
         )
 
-    # Prescription D: Speculative Draft Length `K_spec` & Confidence Gate `p_min` Sweep (Zero-Recompile Runtime Knob!)
+    # Prescription D: Speculative Draft Length `K_spec` & Confidence Gate `p_min` Sweep
     if spec_tokens > 0 and base_rep["speculative"] is not None:
         cur_k = int(spec_tokens)
         cur_mean_len = float(base_rep["speculative"]["expected_accept_tokens"])
-        # Infer geometric per-step acceptance rate `alpha` from `sum_{i=0..K} alpha^i = cur_mean_len`
+        has_empirical = mean_accept_len is not None
         lo_a, hi_a = 0.01, 0.99
         for _ in range(32):
             mid_a = 0.5 * (lo_a + hi_a)
@@ -621,35 +584,79 @@ def advise_gguf_graph(
                 hi_a = mid_a
         alpha_est = 0.5 * (lo_a + hi_a)
 
-        # Sweep K in 1..7 (`1 + K <= 8` staying strictly inside `MMVQ_MAX_BATCH_SIZE = 8`!)
+        cand_ks = sorted(set(range(1, 9)) | {cur_k})
         sweep_rows: list[dict[str, Any]] = []
         is_bd = bool(base_rep["speculative"]["is_block_diffusion_draft"])
         t_tgt_1 = float(base_rep["TPOT_no_draft_floor_ms"])
         t_drf_base = float(base_rep["speculative"]["draft_propose_floor_ms"])
-        for cand_k in range(2, 8):
+        n_routed_e = int(hdr.get("n_routed_experts", 0) or 0)
+        k_routed = int(hdr.get("n_active_routed_experts", 0) or 0)
+        routed_share = (
+            float(hdr.get("routed_expert_pool_bytes", 0))
+            / max(1.0, float(hdr.get("always_active_weight_bytes", 1) + hdr.get("routed_expert_pool_bytes", 0)))
+        )
+
+        for cand_k in cand_ks:
             m_cand = 1 + cand_k
             exp_len = (1.0 - (alpha_est ** (cand_k + 1))) / (1.0 - alpha_est)
-            # Include empirical small-batch M scaling penalty (`+8.5%` per extra verify token in current runtime)
-            emp_m_scale = 1.0 + 0.085 * float(cand_k)
+            if n_routed_e > 0 and k_routed > 0:
+                act_mult_moe = (1.0 - ((1.0 - float(k_routed) / float(n_routed_e)) ** m_cand)) / (
+                    float(k_routed) / float(n_routed_e)
+                )
+                emp_m_scale = (1.0 - routed_share) * (1.0 + 0.05 * float(cand_k)) + routed_share * act_mult_moe
+            else:
+                emp_m_scale = 1.0 + 0.085 * float(cand_k)
             cyc_ms = t_tgt_1 * emp_m_scale + (t_drf_base if is_bd else t_drf_base * cand_k / max(1, cur_k))
-            eff_tok_s = 1000.0 * exp_len / cyc_ms
-            sweep_rows.append({"spec_tokens": cand_k, "verify_batch_M": m_cand, "expected_mean_len": round(exp_len, 3), "score_tok_s": round(eff_tok_s, 2)})
+            eff_tok_s = 1000.0 * exp_len / max(cyc_ms, 1e-9)
+            sweep_rows.append(
+                {
+                    "spec_tokens": cand_k,
+                    "verify_batch_M": m_cand,
+                    "expected_mean_len": round(exp_len, 3),
+                    "score_tok_s": round(eff_tok_s, 2),
+                }
+            )
 
         best_row = max(sweep_rows, key=lambda r: r["score_tok_s"])
-        cur_row = next((r for r in sweep_rows if r["spec_tokens"] == cur_k), sweep_rows[0])
+        cur_row = next(r for r in sweep_rows if r["spec_tokens"] == cur_k)
         gain_ratio = best_row["score_tok_s"] / max(cur_row["score_tok_s"], 1e-6) - 1.0
-        base_cyc_us = (measured_cycle_ms if measured_cycle_ms else float(base_rep["speculative"]["cycle_floor_ms"])) * 1e3
-        saved_knob_us = max(150.0, base_cyc_us * max(0.03, gain_ratio))
+        if best_row["spec_tokens"] != cur_k and gain_ratio > 0.01:
+            base_cyc_us = (measured_cycle_ms if measured_cycle_ms else float(base_rep["speculative"]["cycle_floor_ms"])) * 1e3
+            saved_knob_us = base_cyc_us * gain_ratio
+            raw_items.append(
+                (
+                    "speculative_draft_schedule_tuning",
+                    f"Draft window K={cur_k} -> K={best_row['spec_tokens']} (step alpha={alpha_est:.2f}, empirical={has_empirical})",
+                    saved_knob_us,
+                    True,
+                    f"Tune `--spec-draft-n-max {best_row['spec_tokens']}` (verify batch M={best_row['verify_batch_M']}) "
+                    f"with confidence gate `--spec-draft-p-min 0.15..0.30` for an estimated {gain_ratio * 100:.1f}% higher token/s.",
+                    {
+                        "has_empirical_acceptance": has_empirical,
+                        "inferred_step_alpha": round(alpha_est, 3),
+                        "best_k_in_sweep": best_row["spec_tokens"],
+                        "gain_pct": round(gain_ratio * 100.0, 2),
+                        "k_sweep": sweep_rows,
+                    },
+                )
+            )
+
+    # Prescription E: Tiered GPU-VRAM + Host-DDR5 Placement for Ultra-Sparse MoE / External N-gram Tables
+    if (not bool(base_rep["fits_vram_cleanly"]) and int(hdr.get("n_routed_experts", 0)) > 0) or int(hdr.get("ngram_ple_bytes", 0)) > 0:
+        off_rep = analyze_moe_offload_placement(gguf_path, device, prompt_len=prompt_len, gen_len=gen_len, spec_tokens=spec_tokens)
+        naive_tps = max(1e-6, float(off_rep["ceiling_naive_layer_swap_tok_per_s"]))
+        hyb_tps = max(naive_tps, float(off_rep["ceiling_cpu_expert_hybrid_tok_per_s"]))
+        saved_off_us = max(10.0, (1000.0 / naive_tps - 1000.0 / hyb_tps) * 1e3) if hyb_tps > naive_tps else 25.0
         raw_items.append(
             (
-                "speculative_draft_schedule_tuning",
-                f"Draft window K={cur_k} (inferred step accept alpha={alpha_est:.2f}, mean_len={cur_mean_len:.2f})",
-                saved_knob_us,
+                "tiered_moe_and_ngram_offload",
+                f"{hdr.get('n_routed_experts', 0)} routed experts + {hdr.get('ngram_ple_bytes', 0) / 1e9:.1f} GB N-gram table",
+                saved_off_us,
                 True,
-                f"Tune `--spec-draft-n-max {best_row['spec_tokens']}` (keeping verify batch M={best_row['verify_batch_M']} <= 8 MMVQ limit) "
-                f"with confidence gate `--spec-draft-p-min 0.15..0.30` so low-entropy code/math spans accept up to {best_row['spec_tokens']}+1 tokens "
-                f"while high-entropy spans early-truncate instead of paying M={best_row['verify_batch_M']} verify cost.",
-                {"inferred_step_alpha": round(alpha_est, 3), "best_k_in_mmvq": best_row["spec_tokens"], "k_sweep": sweep_rows},
+                f"Pin always-active backbone + KV/SSM state ({off_rep['pinned_backbone_and_kv_GiB']:.1f} GiB) and {off_rep['gpu_expert_layers']}/{off_rep['n_layers']} "
+                f"expert layers in GPU VRAM, offloading remaining routed experts (`-ot \"exps=CPU\"`) and N-gram tables to Host DDR5 RAM "
+                f"({off_rep['ceiling_cpu_expert_hybrid_tok_per_s']:.1f} tok/s vs {naive_tps:.2f} tok/s naive PCIe layer swap).",
+                off_rep,
             )
         )
 
