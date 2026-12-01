@@ -68,7 +68,7 @@ lean_cert = emit_lean4_certificate(dag, gpu, "TransformerCert.lean", phase="trai
 
 | 指标 | 定义公式 | 对应的工程优化极限 |
 | --- | --- | --- |
-| `T_abs_floor` | $\max(W_{\text{tot}}/F_{\text{eff}},\, Q_{\min}/B,\, S_{\text{crit}}\tau_{\text{graph}})$ | **跨层持久核极限**：假设全网驻留片上 SRAM、最小化 HBM 读写（含 Hong–Kung 片上缓存下界）后的物理地板。不改算法/精度不可突破。 |
+| `T_abs_floor` | $\max(W_{\text{tot}}/F_{\text{eff}},\, Q_{\min}/B,\, S_{\text{crit}}\tau_{\text{graph}})$ | **跨层持久核下界**：在显式 `(F_eff, B, tau)` 屋顶/调度公理与固定 `(W, Q)` 下，假设全网片上 SRAM 融合（含 Hong–Kung 缓存下界）的一致性时延下界（代数等价改写见 `--canonical` 与 `--rewrite-opt`）。 |
 | `T_stage_fwd` / `T_stage_train` | $\sum_{\ell} \max(W_\ell/F_{\text{eff}},\, Q_\ell/B,\, \tau_{\text{graph}})$ | **阶段融合优化极限**：对应高质量 Triton / `torch.compile` + CUDA Graph 融合逐元素与残差链路后的真实工程上限。 |
 | `T_eager` | 阶段时延 $+ N_{\text{kernels}} \cdot \tau_{\text{eager}}$ | **未融合 Eager 参考线**：和前两档对比即可直接看出继续卷算子融合最多还能快几倍。 |
 
@@ -114,9 +114,9 @@ pip install "proofline[formal] @ git+https://github.com/kongtou20070406/prooflin
 python -m proofline.measure_machine --json
 ```
 
-## v4 微架构五堵物理墙与跨芯片横评（`--compare-gpus --microarch`）
+## v4 微架构五项约束与跨芯片横评（`--compare-gpus --microarch`）
 
-Proofline v4 在 Roofline + Z3 + Lean 4 中加入了**五堵硬件物理墙**：
+Proofline v4 在显式 Roofline + Z3 + Lean 4 调度模型中加入了**五项微架构约束**：
 1. **SM 波次量化 / TPU 脉动阵列填充**：当 CTA 数不足或不是 $N_{\text{SM}}$ 整数倍时计入空转惩罚（TPU 上按 $128\times 128$ / $256\times 256$ MXU 对齐率计算）。
 2. **三单元执行上限**：把 FLOPs 拆进 **Tensor Core**、**FP32 ALU** 与 **SFU（`exp`/`rsqrt`/`softmax`/`gelu`）** 三条独立屋顶。
 3. **三级存储与片上分块**：纳入 `SMEM + TMEM` 分块容量、L2 / Infinity Cache / SLC 驻留与 HBM 带宽。
@@ -205,6 +205,8 @@ Proofline 将纯 CPU 图追踪与**显式理想化 Roofline / 调度模型**下�
 1. **计算图追踪保真度**：`FakeTensorMode` / FX 追踪是否完整捕获了真实运行时的全部算子、张量形状与依赖关系（未被追踪的动态控制流或外部副作用不在覆盖范围内）。
 2. **必做计算与访存量（$W, Q$）的不可回避性**：所统计的 FLOPs 与访存流量在固定算法、精度或声明的严格等价改写族 $\mathcal{R}_{\text{exact}}$ 下是否确实无法绕开。
 3. **理想化硬件与调度模型边界**：抽象硬件参数（$F_{\text{eff}}, B, \text{L2}, N_{\text{SM}}, \tau$）及缓存/融合/同步公理是否贴合目标芯片与编译器实际行为。
+
+> **关于 FlashAttention、编译器改写与稀疏/近似算法的边界说明：** Proofline 始终给出**显式理想化 Roofline / 调度模型下的数学一致性下界**，从不宣称脱离模型假设去“证明真实硅片跑不到更快”。手写注意力切到 `FlashAttention` 以及精确代数改写（结合律 `(AB)C -> A(BC)`、同源投影合并、推理 `Conv+BN` 折叠、`Conv3x3` Winograd/FFT、激活重计算）均已纳入 `--canonical`（$G^*$）与 `--rewrite-opt`（$\mathcal{R}_{\text{exact}}$）边界内统一求下界；而稀疏/线性注意力、降精度（`FP8`/`W4A16`）或投机解码改变了原函数映射 $f(x)$、数值精度或单步生成协议，应在各自对应的显式模型（`--precision-sweep`、`analyze_llm_generation`、`analyze_gguf_generation`）下重新评估。
 
 在此显式模型内：
 - **Z3 SMT（`prove_lower_bound_z3`、`prove_microarch_bound_z3`、`prove_rewrite_family_z3`）**：显式编码逐算子/逐单元资源守恒（$w_i \ge W_i$、$\sum w_i \le F_{\text{eff}} T$）、DAG 因果依赖与鸽笼显存溢出约束，以 `UNSAT` 与最小冲突核检验不存在更低合法时延，并给出可达 `SAT` 见证。

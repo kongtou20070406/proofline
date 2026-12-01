@@ -36,7 +36,7 @@ def main() -> None:
     p.add_argument("--profile", default=None, help="calibrated profile json")
     p.add_argument("--list-gpus", action="store_true")
     p.add_argument("--formal-z3", action="store_true", help="run Z3 SMT lower-bound certificate check")
-    p.add_argument("--emit-lean", default=None, help="emit and check Lean 4 speed-limit certificate file")
+    p.add_argument("--emit-lean", default=None, help="emit and check Lean 4 idealized-model lower-bound certificate file")
     p.add_argument("--symbolic", default=None, help="print SymPy symbolic bounds for op (gemm|sdpa|recurrent_wm)")
     p.add_argument("--precision-sweep", action="store_true", help="sweep FP32/TF32/BF16/FP8/INT8/INT4 and 2:4 sparsity bounds")
     p.add_argument("--rewrite-opt", action="store_true", help="run exact algebraic rewrite family (R_exact) Z3 optimization & prescriptions")
@@ -57,7 +57,7 @@ def main() -> None:
     p.add_argument(
         "--emit-canonical-lean",
         default=None,
-        help="emit and verify implementation-invariant Lean 4 speed-limit certificate for canonical G*",
+        help="emit and verify implementation-invariant Lean 4 lower-bound certificate for canonical G* under the explicit roofline model",
     )
     p.add_argument(
         "--advise",

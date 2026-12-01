@@ -15,10 +15,10 @@ Proofline's canonical optimal computation graph (`G*`):
    Proves `((A * B) * C)[i, l] = (A * (B * C))[i, l]` for arbitrary dimensions `K, P` via
    finite Fubini summation swap, and proves horizontal weight concatenation `X * [W1 | W2]`
    equals `[X * W1, X * W2]` slice-by-slice.
-4. **Implementation-Invariant Persistent Speed-of-Light Theorem (`canonical_invariance_and_lower_bound`)**:
+4. **Implementation-Invariant Persistent Roofline Model Theorem (`canonical_invariance_and_lower_bound`)**:
    Proves that any unoptimized program `p_raw` and extremely optimized program `p_opt` normalizing
-   to the same canonical graph `g_star` yield the *exact same* certified hardware lower bound,
-   and no valid hardware execution trace of `g_star` can beat that bound.
+   to the same canonical graph `g_star` yield the *exact same* certified lower bound under the
+   explicit `PersistentDevice` roofline/scheduling model (`ValidPersistentRun`).
 -/
 
 namespace PerfRuler.Canonical
@@ -280,7 +280,7 @@ theorem shared_input_concat_sound (K N1 : Nat) (X W1 W2 : Nat → Nat → Int) (
     simp [hge, hsub]
 
 -- ============================================================================
--- 3. Implementation-Invariant Persistent Hardware Speed-of-Light Theorem
+-- 3. Implementation-Invariant Persistent Roofline Model Theorem
 -- ============================================================================
 
 structure PersistentDevice where
@@ -341,9 +341,9 @@ theorem persistent_run_meets_canonical_floor {g : CanonicalGraphSpec} {d : Persi
     ⟨(ceilDiv_le_iff d.peak_pos).2 hw, (ceilDiv_le_iff d.bw_pos).2 hq⟩,
     run.launch_ok⟩
 
-/-- Main Invariance Theorem: Any unoptimized program `p_raw` and extremely optimized program `p_opt`
-    that canonicalize to the same `CanonicalGraphSpec` have identical certified hardware lower bounds,
-    and no valid execution of either canonical computation can beat that shared floor. -/
+/-- Main Invariance Theorem: Under the explicit `PersistentDevice` and `ValidPersistentRun`
+    scheduling model, any `p_raw` and `p_opt` that canonicalize to the same `CanonicalGraphSpec`
+    yield identical certified model lower bounds, satisfied by every valid model run. -/
 theorem canonical_invariance_and_lower_bound {Prog : Type}
     (canon : Prog → CanonicalGraphSpec)
     (p_raw p_opt : Prog) (d : PersistentDevice)

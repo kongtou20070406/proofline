@@ -1,7 +1,7 @@
 """
 advisor -- Ranked Computation-Graph Bottleneck & Rewrite Waterfall Advisor.
 
-Bridges the gap between "knowing the speed-of-light floor" and "knowing exactly how to
+Bridges the gap between "knowing the idealized roofline lower bound" and "knowing exactly how to
 change the computation graph to approach it", for both PyTorch `nn.Module` graphs and
 quantized `.gguf` LLM / Hybrid SSM+GQA / Speculative-Decoding graphs.
 

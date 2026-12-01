@@ -1,5 +1,5 @@
 """
-formal_prover -- Universal Z3 SMT + SymPy + Lean 4 speed-limit prover.
+formal_prover -- Z3 SMT + SymPy + Lean 4 lower-bound prover under an explicit idealized roofline/scheduling model.
 
 Given ANY ComputeDAG (or PyTorch nn.Module / op) and ANY DeviceSpec (GPU, CPU,
 TPU, custom ASIC):
@@ -46,7 +46,7 @@ def prove_lower_bound_z3(
     phase: str = "train_store",
     eps_rel: float = 1e-7,
 ) -> dict[str, Any]:
-    """Formally certify via Z3 SMT that no feasible DAG schedule can run faster than T*."""
+    """Formally certify via Z3 SMT that under the explicit idealized roofline/scheduling model, no valid DAG schedule has makespan below T*."""
     ev = evaluate_dag_bounds(dag, device, phase=phase)
     t_abs_us = float(ev["T_abs_floor_us"])
     f_eff = float(device.peak_flops(dag.dtype))
@@ -529,7 +529,7 @@ def prove_rewrite_family_z3(
         ctx_add(Q_tot >= q_expr, "rewrite_traffic_balance")
         ctx_add(S_tot >= s_expr, "rewrite_serial_balance")
 
-        # Hardware speed-limit inequalities in microseconds
+        # Idealized hardware roofline inequalities in microseconds
         ctx_add(T_tot >= W_tot * _r(1e6 / f_eff), "rewrite_compute_ceiling")
         ctx_add(T_tot >= Q_tot * _r(1e6 / bw), "rewrite_memory_ceiling")
         ctx_add(T_tot >= S_tot * _r(tau_g * 1e6), "rewrite_serial_ceiling")
@@ -655,7 +655,7 @@ def emit_rewrite_lean4_certificate(
     lean_code = f"""import Std
 
 /-!
-Auto-generated formal R_exact rewrite speed-limit certificate by `Proofline v3`.
+Auto-generated formal R_exact rewrite lower-bound certificate (under explicit idealized roofline model) by `Proofline`.
 Model  : {dag.name}
 Device : {device.name} (dtype={dag.dtype}, F={f_gflops} GFLOP/s, BW={bw_gbps} GB/s, tau={tau_ns} ns)
 Phase  : {phase}
@@ -848,7 +848,7 @@ def prove_canonical_bound_z3(
     phase: str = "forward",
     eps_rel: float = 1e-7,
 ) -> dict[str, Any]:
-    """Formally certify the implementation-invariant speed-of-light lower bound on canonical `G*` via Z3."""
+    """Formally certify the implementation-invariant lower bound on canonical `G*` under the explicit idealized roofline model via Z3."""
     canon = canonicalize_dag(dag, device=device)
     ev = evaluate_canonical_bounds(canon, device, phase=phase)
     t_abs_us = float(ev["T_canonical_abs_us"])
@@ -939,7 +939,7 @@ def emit_canonical_lean4_certificate(
     lean_code = f"""import Std
 
 /-!
-Auto-generated implementation-invariant canonical speed-of-light certificate (`Proofline v0.7`).
+Auto-generated implementation-invariant canonical lower-bound certificate under explicit idealized roofline model (`Proofline`).
 Device          : {device.name} (dtype={canon.dtype}, F={f_gflops} GFLOP/s, BW={bw_gbps} GB/s, tau={tau_ns} ns)
 Phase           : {ev["phase"]}
 Canonical Stages: {ev["n_canonical_stages"]}

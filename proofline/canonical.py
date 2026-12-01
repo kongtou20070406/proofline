@@ -15,7 +15,7 @@ minimum-bound ComputeDAG `G*`:
   3. Dead-Code Elimination (prunes ops unreachable from model outputs).
   4. Associative MatMul Tree Flattening + Optimal Matrix-Chain DP (`(AB)C <-> A(BC)`).
   5. Horizontal Shared-Input Linear / 1x1-Conv Sibling Fusion (`[X@W1, X@W2] -> X@[W1|W2]`).
-  6. Pointwise/Residual Stage Fusion + Persistent-Kernel Invariant Speed-of-Light Floor.
+  6. Pointwise/Residual Stage Fusion + Persistent-Kernel Invariant Model Lower Bound.
 
 Also provides `optimize_fx_module(model, example_input)` to emit an executable,
 numerically equivalent `torch.fx.GraphModule` realizing these graph optimizations.

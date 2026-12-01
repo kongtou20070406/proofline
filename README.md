@@ -8,7 +8,7 @@ English · [简体中文](README.zh-CN.md)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
 [![CI](https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml/badge.svg)](https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml)
 
-Before spending days writing Triton/CUDA kernels or running GPU sweeps, **Proofline** traces any `torch.nn.Module` strictly on CPU (`FakeTensorMode` on `meta` tensors — zero VRAM, zero mutation of caller weights) and computes three speed-of-light latency floors backed by Z3 SMT UNSAT certificates and optional Lean 4 proofs.
+Before spending days writing Triton/CUDA kernels or running GPU sweeps, **Proofline** traces any `torch.nn.Module` strictly on CPU (`FakeTensorMode` on `meta` tensors — zero VRAM, zero mutation of caller weights) and computes three idealized-model latency lower bounds backed by Z3 SMT UNSAT certificates and optional Lean 4 proofs.
 
 ## Quickstart
 
@@ -56,7 +56,7 @@ model = transformer_block()
 report = analyze(model, (1, 256, 512), gpu, dtype="bf16")
 print(report["T_stage_fwd_us"], report["T_stage_train_us"], report["binding"])
 
-# 2. Z3 UNSAT+SAT speed-limit certificate & standalone Lean 4 proof
+# 2. Z3 UNSAT+SAT idealized-model lower-bound certificate & standalone Lean 4 proof
 dag = dag_from_torch_module(model, (1, 256, 512), dtype="bf16", gpu=gpu)
 z3_cert = prove_lower_bound_z3(dag, gpu, phase="train_store")
 lean_cert = emit_lean4_certificate(dag, gpu, "TransformerCert.lean", phase="train_store", verify=False)
@@ -68,7 +68,7 @@ Proofline reports three hardware lower bounds assuming unchanged mathematics and
 
 | Bound | Formula / Model | Optimization Target It Represents |
 | --- | --- | --- |
-| `T_abs_floor` | $\max(W_{\text{tot}}/F_{\text{eff}},\, Q_{\min}/B,\, S_{\text{crit}}\tau_{\text{graph}})$ | Cross-layer persistent kernel / SRAM-resident ideal limit (Hong–Kung I/O + critical path). No kernel can beat this without changing the math or precision. |
+| `T_abs_floor` | $\max(W_{\text{tot}}/F_{\text{eff}},\, Q_{\min}/B,\, S_{\text{crit}}\tau_{\text{graph}})$ | Cross-layer persistent kernel / SRAM-resident lower bound (Hong–Kung I/O + critical path) under the explicit `(F_eff, B, tau)` roofline/scheduling axioms and fixed `(W, Q)` (for algebraic rewrites, see `--canonical` and `--rewrite-opt`). |
 | `T_stage_fwd` / `T_stage_train` | $\sum_{\ell} \max(W_\ell/F_{\text{eff}},\, Q_\ell/B,\, \tau_{\text{graph}})$ | Well-tuned Triton / `torch.compile` + CUDA Graph execution fusing pointwise/residual chains while respecting tensor dependencies. |
 | `T_eager` | Stage time $+ N_{\text{kernels}} \cdot \tau_{\text{eager}}$ | Unfused eager PyTorch dispatch reference line; the gap to `T_stage` shows how much kernel fusion headroom remains. |
 
@@ -184,7 +184,7 @@ register_custom_op(
 
 ## Implementation-Invariant Canonical Optimal Graph (`--canonical`)
 
-Unoptimized PyTorch code often inflates raw FLOPs, kernel launches, and intermediate HBM traffic via zero-initialized accumulators (`0 + x`, `Linear(0, W)`), redundant loop-invariant subexpressions, split sibling projections (`[W_q(x), W_k(x), W_v(x)]`), unfused manual attention (`softmax(Q @ K^T * scale) @ V`), unfolded inference `Conv/Linear + BatchNorm`, or suboptimal `(X @ W1) @ W2` parenthesization. Proofline v0.8 normalizes any model—including multi-input / `dict`-kwarg Diffusion/DiT/World Models, sparse `nn.Embedding` token lookups, and `ConvTranspose` decoders—into its **canonical optimal `ComputeDAG` $G^*$** (`trace_canonical_dag`, `canonical_report`, `--canonical`) and emits an **implementation-invariant Z3 + Lean 4 certificate** (`prove_canonical_bound_z3`, `emit_canonical_lean4_certificate`, [`proofs/CanonicalEquiv.lean`](proofs/CanonicalEquiv.lean)) so both the naive implementation and the extremely fused/reassociated implementation certify the **exact same speed-of-light lower bound** — plus `optimize_fx_module(model, example_input)` to materialize an executable `torch.fx.GraphModule`.
+Unoptimized PyTorch code often inflates raw FLOPs, kernel launches, and intermediate HBM traffic via zero-initialized accumulators (`0 + x`, `Linear(0, W)`), redundant loop-invariant subexpressions, split sibling projections (`[W_q(x), W_k(x), W_v(x)]`), unfused manual attention (`softmax(Q @ K^T * scale) @ V`), unfolded inference `Conv/Linear + BatchNorm`, or suboptimal `(X @ W1) @ W2` parenthesization. Proofline v0.8 normalizes any model—including multi-input / `dict`-kwarg Diffusion/DiT/World Models, sparse `nn.Embedding` token lookups, and `ConvTranspose` decoders—into its **canonical optimal `ComputeDAG` $G^*$** (`trace_canonical_dag`, `canonical_report`, `--canonical`) and emits an **implementation-invariant Z3 + Lean 4 certificate** (`prove_canonical_bound_z3`, `emit_canonical_lean4_certificate`, [`proofs/CanonicalEquiv.lean`](proofs/CanonicalEquiv.lean)) so both the naive implementation and the extremely fused/reassociated implementation certify the **exact same canonical model lower bound** — plus `optimize_fx_module(model, example_input)` to materialize an executable `torch.fx.GraphModule`.
 
 ## Autoregressive LLM Decode Trajectory & Parametric MoE Skew Bounds
 
@@ -205,6 +205,8 @@ Proofline couples empirical CPU tracing with machine-checked certificates inside
 1. **DAG trace fidelity**: `FakeTensorMode` / FX tracing faithfully captures all runtime ops, tensor shapes, and data dependencies (untraced Python side effects or dynamic data-dependent control flow fall outside the trace).
 2. **Compulsory work & I/O ($W, Q$)**: the accounted FLOPs and memory traffic are genuinely unavoidable under the fixed algorithm, precision, or declared exact rewrite family $\mathcal{R}_{\text{exact}}$.
 3. **Idealized hardware model**: abstract machine constants ($F_{\text{eff}}, B, \text{L2}, N_{\text{SM}}, \tau$) and scheduling/cache/fusion axioms match the target hardware and compiler regime.
+
+> **Scope note on FlashAttention, compiler rewrites, and sparse/approximate methods:** Proofline never claims an unconditional physical bound over real silicon outside its declared model. Online-softmax `FlashAttention` fusion and algebraic rewrites (`(AB)C -> A(BC)`, sibling GEMM fusion, `Conv+BN` folding, `Conv3x3` Winograd/FFT, rematerialization) are handled explicitly inside `--canonical` ($G^*$) and `--rewrite-opt` ($\mathcal{R}_{\text{exact}}$); algorithmic approximations (sparse/linear attention), lower precision (`FP8`/`W4A16`), or speculative multi-token decoding alter $f(x)$, precision, or step semantics and are evaluated under their own explicit models (`--precision-sweep`, `analyze_llm_generation`, `analyze_gguf_generation`).
 
 Within that explicit model:
 - **Z3 SMT (`prove_lower_bound_z3`, `prove_microarch_bound_z3`, `prove_rewrite_family_z3`)**: Encodes per-node / per-unit resource conservation ($w_i \ge W_i$, $\sum w_i \le F_{\text{eff}} T$), DAG precedence, and pigeonhole VRAM spill constraints, checking `UNSAT` (with minimal `unsat_core`) below the floor alongside a `SAT` feasibility witness.

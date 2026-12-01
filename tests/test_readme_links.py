@@ -44,7 +44,23 @@ def test_docs_links_and_translation_parity() -> None:
         assert "LICENSE" in txt
         assert "proofline" in txt
 
-    # Ensure zero leaked personal paths anywhere in repo python/markdown files
-    for fp in list(ROOT.rglob("*.py")) + list(ROOT.rglob("*.md")):
+    # Ensure zero leaked personal paths or unconditional physical overclaims across repo docs/code/proofs
+    banned_overclaims = (
+        "no kernel can beat",
+        "speed-of-light",
+        "speed-limit",
+        "不可突破",
+        "物理地板",
+        "物理极限",
+        "物理墙",
+        "证明真实 gpu",
+    )
+    this_file = Path(__file__).resolve()
+    for fp in list(ROOT.rglob("*.py")) + list(ROOT.rglob("*.md")) + list(ROOT.rglob("*.lean")):
         content = fp.read_text(encoding="utf-8")
         assert "C:\\Users\\" not in content and "D:\\Myfile" not in content, f"Leaked path in {fp}"
+        if fp.resolve() == this_file:
+            continue
+        low = content.lower()
+        for bad in banned_overclaims:
+            assert bad not in low, f"Overclaiming phrase {bad!r} found in {fp}"
