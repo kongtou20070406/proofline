@@ -192,6 +192,13 @@ register_custom_op(
 - **两阶段 `Prefill + 多步 KV-Cache Decode` 与权重量化拐点平移（`analyze_llm_generation`、`llm_quantization_sweep`、`prove_llm_trajectory_z3`、`emit_llm_trajectory_lean4_certificate`）**：联合建模算力受限的 Prefill `(B, L_0, D)` 与 $T_{\text{gen}}$ 步显存带宽受限的逐词元 Decode（每步重读模型权重并读取线性增长的 GQA/MQA/MHA KV 缓存 $2 L B H_{kv} (L_0 + t) D_h b_{\text{kv}}$），原生支持 `W4A16` / `W8A16` 权重量化（权重按 `0.5` / `1.0` 字节读 HBM、寄存器反量化后按 `bf16` 上 Tensor Core，将解码算术强度拐点平移 `4x` / `2x`）。
 - **数据依赖控制流与 Top-$K$ MoE 均衡/倾斜双界（`analyze_moe_routing_bounds`、`trace_dynamic_module_bounds`、`prove_moe_routing_bounds_z3`）**：在全体合法路由分配 $\sum_{e=1}^E n_e = K N, \, 0 \le n_e \le N$ 上证明激活专家数严格包络 $K \le A(\mathbf{n}) \le \min(E, K N)$，同步输出集中下界（`A = K`）、均匀命中下界、参数化倾斜曲线以及最坏专家表扇出与多卡 EP 木桶拥塞时延界。
 
+## 计算图瓶颈定位与改图收益排序器（`--advise` / `--advise-gguf`）
+
+光知道理论地板是多少，往往还看不出“下一步该改计算图的哪几个节点才能提速”。Proofline v1.0（`proofline/advisor.py`、`advise_torch_graph`、`advise_gguf_graph`、`--advise`、`--advise-gguf`）直接扫描任意 PyTorch `nn.Module` 或本地 `.gguf` 权重张量图，按预计可省下的微秒数从高到低输出**计算图改写瀑布处方单**：
+- **同源投影横向合并与混合量化阻断诊断**：自动揪出共享同一输入激活的兄弟矩阵乘（`Q+K+V`、`ffn_gate+ffn_up`、混合线性注意力的 `attn_gate+ssm_alpha+ssm_beta`），计入合并前后的 SM 波次尾数收益，并明确标出阻断合并的混合量化格式（例如 `Q5_K` 与 `IQ4_XS` 混排）。
+- **窄矩阵 SM 波次空转与投机批验 `M=1+K` 分派退化**：定位输出行数不足 `0.5 * N_SM` 的极窄投影（如 `N=48` 在 170 SM 卡上的空转），量化非线性查表量化（`IQ4_XS` 等）在小批量投机验证时的 `MMVQ/MMQ` 分派损耗，并在 `MMVQ_MAX_BATCH_SIZE=8` 边界内自动扫描最优 `spec_tokens` 与置信度门限。
+- **尾声融合、手写注意力折叠、SSM 持久核与代数冗余清理**：逐项核算消除中间张量 HBM 落盘、合并细碎状态递推算子与清除死分支/零元冗余的真实收益。
+
 ## 机器核验下界证书与三层显式假设（Z3 + SymPy + Lean 4）
 
 Proofline 将纯 CPU 图追踪与**显式理想化 Roofline / 调度模型**下的机器核验绑定在一起。Z3 与 Lean 4 证明的是“在该组显式调度与硬件公理内部不存在更快的合法调度”，而不是对真实芯片微码、驱动或编译器实现做端到端语义验证。每份证书都显式依赖三层假设：

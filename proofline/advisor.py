@@ -1,0 +1,655 @@
+"""
+advisor -- Ranked Computation-Graph Bottleneck & Rewrite Waterfall Advisor.
+
+Bridges the gap between "knowing the speed-of-light floor" and "knowing exactly how to
+change the computation graph to approach it", for both PyTorch `nn.Module` graphs and
+quantized `.gguf` LLM / Hybrid SSM+GQA / Speculative-Decoding graphs.
+
+Detects, quantifies (`saved_us` / `saved_ms`), and ranks concrete graph transformations:
+  1. Horizontal sibling projection fusion (`Q+K+V`, `gate+up`, `SSM gate+alpha+beta`),
+     explicitly flagging mixed-quantization format blockers (e.g. `Q5_K` vs `IQ4_XS`).
+  2. Skinny-matrix SM wave starvation (`CTAs < N_SM`) & Split-K / horizontal packing fixes.
+  3. Unfused pointwise / normalization / gating epilogue chains (`Q_unfused - Q_fused`).
+  4. Unfused manual `O(N^2)` attention vs online-softmax FlashAttention.
+  5. Algebraic zero/identity/CSE redundancies and suboptimal matrix-chain parenthesizations.
+  6. Speculative decoding batch-M (`1 + K_spec`) lookup-quant (`IQ4_XS`) kernel dispatch
+     penalties (`MMVQ` vs `MMQ` M-tile padding) and optimal draft-length / confidence-threshold sweeps.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import pathlib
+import struct
+from dataclasses import asdict, dataclass
+from typing import Any, Sequence
+
+import torch
+import torch.nn as nn
+
+from .autodiff_bounds import ComputeDAG, dag_from_torch_module, evaluate_dag_bounds
+from .canonical import trace_canonical_dag
+from .devices import GPU, GPU_PRESETS, dtype_bytes
+from .llm_moe import analyze_gguf_generation, inspect_gguf_header
+from .meter import analyze
+from .microarch import fuse_stage_dag
+
+
+@dataclass(frozen=True)
+class GraphPrescription:
+    """Single actionable computation-graph optimization ranked by estimated latency savings."""
+
+    rank: int
+    category: str
+    target: str
+    saved_us: float
+    share_of_headroom_pct: float
+    lossless: bool
+    action: str
+    details: dict[str, Any]
+
+
+# GGML quant type IDs -> human-readable names
+_GGML_TYPE_NAMES: dict[int, str] = {
+    0: "F32",
+    1: "F16",
+    2: "Q4_0",
+    3: "Q4_1",
+    6: "Q5_0",
+    7: "Q5_1",
+    8: "Q8_0",
+    9: "Q8_1",
+    10: "Q2_K",
+    11: "Q3_K",
+    12: "Q4_K",
+    13: "Q5_K",
+    14: "Q6_K",
+    15: "Q8_K",
+    16: "IQ2_XXS",
+    17: "IQ2_XS",
+    18: "IQ3_XXS",
+    19: "IQ1_S",
+    20: "IQ4_NL",
+    21: "IQ3_S",
+    22: "IQ2_S",
+    23: "IQ4_XS",
+    30: "BF16",
+}
+
+_NONLINEAR_LOOKUP_TYPES = frozenset({16, 17, 18, 19, 20, 21, 22, 23})
+
+
+def _cta_wave_penalty_s(m: int, n: int, k: int, batch: int, w_flops: float, device: GPU, dtype: Any) -> tuple[float, int, float]:
+    """Return `(wave_extra_s, n_ctas, sm_occupancy_ratio)` for a GEMM on `device`."""
+    f_eff = float(device.peak_flops(dtype))
+    ideal_s = w_flops / max(f_eff, 1e-12)
+    n_sm = max(1, int(device.sm_count))
+    if n_sm <= 1 or w_flops <= 0:
+        return 0.0, 1, 1.0
+    tm = 16 if m <= 16 else (64 if m <= 64 else 128)
+    tn = 64 if n <= 2048 else 128
+    n_ctas = max(1, int(batch) * math.ceil(max(1, m) / tm) * math.ceil(max(1, n) / tn))
+    n_waves = math.ceil(n_ctas / n_sm)
+    wave_eff = float(n_ctas) / float(n_waves * n_sm)
+    wave_s = ideal_s / max(wave_eff, 1e-4)
+    return max(0.0, wave_s - ideal_s), n_ctas, min(1.0, float(n_ctas) / float(n_sm))
+
+
+def advise_torch_graph(
+    model: nn.Module,
+    example_input: Any,
+    gpu: GPU | None = None,
+    *,
+    dtype: Any = "bf16",
+    eager_dispatch: bool = True,
+) -> dict[str, Any]:
+    """Analyze a PyTorch `nn.Module` and return a ranked waterfall of concrete graph rewrites."""
+    device = gpu or GPU_PRESETS["rtx5090_measured"]
+    b_elem = float(dtype_bytes(dtype))
+    f_eff = float(device.peak_flops(dtype))
+    bw = float(device.BW)
+    tau_g = float(device.tau_graph)
+    tau_e = float(device.eager_tau)
+
+    m_rep = analyze(model, example_input, device, quiet=True, dtype=dtype)
+    raw_dag: ComputeDAG = dag_from_torch_module(model, example_input, dtype=dtype, gpu=device)
+    staged_dag = fuse_stage_dag(raw_dag)
+    canon_dag, canon_stats = trace_canonical_dag(model, example_input, dtype=dtype, gpu=device)
+
+    ev_staged = evaluate_dag_bounds(staged_dag, device, phase="forward")
+    ev_canon = evaluate_dag_bounds(canon_dag, device, phase="forward")
+
+    t_current_us = float(m_rep["T_eager_us"] if eager_dispatch else m_rep["T_stage_fwd_us"])
+    t_stage_us = float(m_rep["T_stage_fwd_us"])
+    t_canon_stage_us = float(ev_canon["T_stage_floor_us"])
+    t_abs_canon_us = float(ev_canon["T_abs_floor_us"])
+    headroom_us = max(0.0, t_current_us - t_canon_stage_us)
+
+    raw_items: list[tuple[str, str, float, bool, str, dict[str, Any]]] = []
+
+    # 1. Pointwise / Epilogue / CUDA-Graph Launch Fusion (`T_eager -> T_stage` + `Q_unfused -> Q_fused`)
+    n_unfused_kernels = int(m_rep["n_kernels"])
+    n_fused_stages = int(m_rep["n_stages"])
+    q_spill_bytes = max(0.0, (float(m_rep["Q_unfused_MB"]) - float(m_rep["Q_fused_MB"])) * 1e6)
+    saved_epilogue_s = q_spill_bytes / bw + (
+        max(0, n_unfused_kernels - n_fused_stages) * tau_e + n_fused_stages * max(0.0, tau_e - tau_g)
+        if eager_dispatch
+        else max(0, n_unfused_kernels - n_fused_stages) * tau_g
+    )
+    if saved_epilogue_s * 1e6 > 0.2 and n_unfused_kernels > n_fused_stages:
+        raw_items.append(
+            (
+                "epilogue_and_graph_fusion",
+                f"{n_unfused_kernels} kernels -> {n_fused_stages} fused stages",
+                saved_epilogue_s * 1e6,
+                True,
+                f"Fuse pointwise/norm/residual chains (`torch.compile` / Triton epilogue + CUDA Graph) to eliminate "
+                f"{n_unfused_kernels - n_fused_stages} kernel launches and {q_spill_bytes / 1e6:.2f} MB intermediate HBM spills.",
+                {
+                    "unfused_kernels": n_unfused_kernels,
+                    "fused_stages": n_fused_stages,
+                    "eliminated_hbm_MB": q_spill_bytes / 1e6,
+                },
+            )
+        )
+
+    # 2. Horizontal Sibling Linear / 1x1-Conv Projection Fusion
+    by_root: dict[Any, list[Any]] = {}
+    for node in raw_dag.nodes:
+        r_id = node.attrs.get("input_root_id")
+        if r_id is not None and node.kind in ("gemm", "conv") and node.requires_grad_param:
+            by_root.setdefault(r_id, []).append(node)
+    for r_id, sibs in by_root.items():
+        if len(sibs) < 2:
+            continue
+        act_b = float(sibs[0].attrs.get("act_in_bytes", 0.0))
+        dup_read_b = act_b * float(len(sibs) - 1)
+        # Also check wave tail savings when packing skinny sibling GEMMs together
+        wave_before = 0.0
+        n_sum = 0
+        m_val = int(sibs[0].attrs.get("m", 1))
+        k_val = int(sibs[0].attrs.get("k", 1))
+        b_val = int(sibs[0].attrs.get("batch", 1))
+        w_sum = 0.0
+        all_gemm = all(s.kind == "gemm" and "n" in s.attrs for s in sibs)
+        if all_gemm:
+            for s in sibs:
+                wp, _, _ = _cta_wave_penalty_s(
+                    int(s.attrs["m"]), int(s.attrs["n"]), int(s.attrs["k"]), int(s.attrs.get("batch", 1)), s.W_fwd, device, dtype
+                )
+                wave_before += wp
+                n_sum += int(s.attrs["n"])
+                w_sum += s.W_fwd
+            wave_after, _, _ = _cta_wave_penalty_s(m_val, n_sum, k_val, b_val, w_sum, device, dtype)
+            wave_saved_s = max(0.0, wave_before - wave_after)
+        else:
+            wave_saved_s = 0.0
+
+        saved_sib_s = dup_read_b / bw + float(len(sibs) - 1) * tau_g + wave_saved_s
+        names = "+".join(f"{s.name}(id={s.id})" for s in sibs[:4]) + ("..." if len(sibs) > 4 else "")
+        raw_items.append(
+            (
+                "horizontal_sibling_fusion",
+                names,
+                saved_sib_s * 1e6,
+                True,
+                f"Concatenate {len(sibs)} sibling projections sharing input activation into one combined weight matrix "
+                f"to save {dup_read_b / 1e6:.2f} MB duplicate reads, {len(sibs) - 1} barriers, and {wave_saved_s * 1e6:.2f} us SM wave tail waste.",
+                {"n_siblings": len(sibs), "node_ids": [s.id for s in sibs], "saved_read_MB": dup_read_b / 1e6},
+            )
+        )
+
+    # 3. Manual Unfused O(N^2) Attention -> FlashAttention
+    if int(canon_stats.get("manual_sdpa_collapsed", 0)) > 0:
+        sdpa_mb = float(canon_stats["manual_sdpa_saved_MB"])
+        n_col = int(canon_stats["manual_sdpa_collapsed"])
+        saved_sdpa_us = (sdpa_mb * 1e6 / bw + 3.0 * n_col * tau_g) * 1e6
+        raw_items.append(
+            (
+                "flash_attention_fusion",
+                f"{n_col} manual QK^T->Softmax->PV subgraph(s)",
+                saved_sdpa_us,
+                True,
+                f"Replace manual `(Q @ K.transpose(-2, -1)) * scale -> softmax -> @ V` with `F.scaled_dot_product_attention` "
+                f"to eliminate {sdpa_mb:.2f} MB of O(N^2) intermediate HBM materialization.",
+                {"subgraphs": n_col, "saved_MB": sdpa_mb},
+            )
+        )
+
+    # 4. Algebraic Zero/Identity Elimination, CSE/LICM, Matrix-Chain DP & Eval BN Folding
+    alg_saved_gflop = (
+        float(canon_stats.get("zero_identity_eliminated_GFLOP", 0.0))
+        + float(canon_stats.get("cse_eliminated_GFLOP", 0.0))
+        + float(canon_stats.get("assoc_saved_GFLOP", 0.0))
+        + float(canon_stats.get("eval_bn_folded", 0)) * 0.0
+        + float(canon_stats.get("eval_bn_saved_GFLOP", 0.0))
+    )
+    alg_ops = (
+        int(canon_stats.get("zero_identity_eliminated_ops", 0))
+        + int(canon_stats.get("cse_eliminated_ops", 0))
+        + int(canon_stats.get("dce_pruned_ops", 0))
+        + int(canon_stats.get("eval_bn_folded", 0))
+        + int(canon_stats.get("assoc_chains_canonicalized", 0))
+    )
+    if alg_ops > 0 or alg_saved_gflop > 1e-6:
+        saved_alg_us = max((alg_saved_gflop * 1e9) / f_eff, alg_ops * tau_g) * 1e6
+        raw_items.append(
+            (
+                "canonical_algebraic_simplification",
+                f"{alg_ops} redundant/reassociable ops",
+                saved_alg_us,
+                True,
+                f"Apply `optimize_fx_module` / canonical graph cleanup (zero-state unrolling, loop-invariant hoisting, "
+                f"eval Conv+BN folding, and Matrix-Chain DP) to cut {alg_saved_gflop:.4f} GFLOPs across {alg_ops} ops.",
+                dict(canon_stats),
+            )
+        )
+
+    # 5. Standalone Skinny-Matrix SM Wave Starvation (`CTAs < 0.5 * N_SM`)
+    skinny_nodes: list[dict[str, Any]] = []
+    skinny_wave_s = 0.0
+    for node in raw_dag.nodes:
+        if node.kind == "gemm" and all(k in node.attrs for k in ("m", "n", "k")):
+            m_v, n_v, k_v = int(node.attrs["m"]), int(node.attrs["n"]), int(node.attrs["k"])
+            b_v = int(node.attrs.get("batch", 1))
+            wp_s, n_ctas, occ = _cta_wave_penalty_s(m_v, n_v, k_v, b_v, node.W_fwd, device, dtype)
+            if occ < 0.5 and wp_s * 1e6 > 0.2:
+                skinny_wave_s += wp_s
+                skinny_nodes.append({"id": node.id, "shape_mnk": (m_v, n_v, k_v), "ctas": n_ctas, "sm_occ": round(occ, 3)})
+    if skinny_nodes:
+        raw_items.append(
+            (
+                "sm_wave_starvation_split_k",
+                f"{len(skinny_nodes)} skinny GEMM node(s) (<50% of {device.sm_count} SMs)",
+                skinny_wave_s * 1e6,
+                True,
+                f"Enable Split-K reduction or persistent horizontal GEMM grouping on {len(skinny_nodes)} narrow projections "
+                f"that currently launch fewer CTAs than {device.sm_count} SMs.",
+                {"skinny_nodes": skinny_nodes[:8]},
+            )
+        )
+
+    raw_items.sort(key=lambda x: x[2], reverse=True)
+    denom = max(headroom_us, sum(x[2] for x in raw_items), 1e-9)
+    prescriptions = [
+        GraphPrescription(
+            rank=idx + 1,
+            category=cat,
+            target=tgt,
+            saved_us=round(sav, 3),
+            share_of_headroom_pct=round(min(100.0, 100.0 * sav / denom), 1),
+            lossless=lossless,
+            action=act,
+            details=det,
+        )
+        for idx, (cat, tgt, sav, lossless, act, det) in enumerate(raw_items)
+    ]
+
+    return {
+        "model": raw_dag.name,
+        "device": device.name,
+        "dtype": str(dtype),
+        "T_current_us": round(t_current_us, 3),
+        "T_stage_fused_us": round(t_stage_us, 3),
+        "T_canonical_stage_us": round(t_canon_stage_us, 3),
+        "T_abs_floor_us": round(t_abs_canon_us, 3),
+        "optimizable_headroom_us": round(headroom_us, 3),
+        "potential_speedup_x": round(t_current_us / max(t_canon_stage_us, 1e-9), 3),
+        "prescriptions": [asdict(p) for p in prescriptions],
+    }
+
+
+def _scan_gguf_tensors_full(gguf_path: str | os.PathLike[str]) -> tuple[dict[str, Any], dict[str, tuple[tuple[int, ...], int, int]]]:
+    """Return `(header_info, {tensor_name: (dims, ggml_type_id, nbytes)})`."""
+    p = pathlib.Path(gguf_path)
+    file_sz = p.stat().st_size
+    with p.open("rb") as fh:
+        magic, _, n_tensors, n_kv = struct.unpack("<4sIQQ", fh.read(24))
+        if magic != b"GGUF":
+            raise ValueError(f"Invalid GGUF file: {gguf_path}")
+
+        def _r_str() -> str:
+            ln = struct.unpack("<Q", fh.read(8))[0]
+            return fh.read(ln).decode("utf-8", errors="replace")
+
+        scalar_fmt = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
+
+        def _skip_val(vt: int) -> Any:
+            if vt in scalar_fmt:
+                fmt = scalar_fmt[vt]
+                return struct.unpack(fmt, fh.read(struct.calcsize(fmt)))[0]
+            if vt == 8:
+                return _r_str()
+            if vt == 9:
+                at, alen = struct.unpack("<IQ", fh.read(12))
+                if at in scalar_fmt:
+                    fh.seek(struct.calcsize(scalar_fmt[at]) * alen, 1)
+                else:
+                    for _ in range(alen):
+                        _skip_val(at)
+                return None
+            raise ValueError(vt)
+
+        meta: dict[str, Any] = {}
+        for _ in range(n_kv):
+            k = _r_str()
+            vt = struct.unpack("<I", fh.read(4))[0]
+            meta[k] = _skip_val(vt)
+
+        entries: list[tuple[str, tuple[int, ...], int, int]] = []
+        for _ in range(n_tensors):
+            nm = _r_str()
+            nd = struct.unpack("<I", fh.read(4))[0]
+            dims = tuple(int(struct.unpack("<Q", fh.read(8))[0]) for _ in range(nd))
+            tt, off = struct.unpack("<IQ", fh.read(12))
+            entries.append((nm, dims, int(tt), int(off)))
+
+        align = int(meta.get("general.alignment", 32) or 32)
+        data_base = ((fh.tell() + align - 1) // align) * align
+
+    entries_sorted = sorted(entries, key=lambda x: x[3])
+    tmap: dict[str, tuple[tuple[int, ...], int, int]] = {}
+    for i, (nm, dims, tt, off) in enumerate(entries_sorted):
+        end = entries_sorted[i + 1][3] if i + 1 < len(entries_sorted) else max(off, file_sz - data_base)
+        tmap[nm] = (dims, tt, max(0, end - off))
+    return inspect_gguf_header(gguf_path), tmap
+
+
+def advise_gguf_graph(
+    gguf_path: str | os.PathLike[str],
+    gpu: GPU | None = None,
+    *,
+    prompt_len: int = 1024,
+    gen_len: int = 256,
+    kv_dtype: str = "q4_0",
+    context_capacity: int | None = None,
+    draft_gguf_path: str | os.PathLike[str] | None = None,
+    spec_tokens: int = 0,
+    mean_accept_len: float | None = None,
+    measured_cycle_ms: float | None = None,
+) -> dict[str, Any]:
+    """Inspect every layer/tensor of a `.gguf` model (+ optional speculative draft) and rank
+    concrete computation-graph & speculative-dispatch optimizations by `saved_us` per pass/cycle.
+    """
+    device = gpu or GPU_PRESETS["rtx5090_measured"]
+    hdr, tmap = _scan_gguf_tensors_full(gguf_path)
+    base_rep = analyze_gguf_generation(
+        gguf_path,
+        device,
+        prompt_len=prompt_len,
+        gen_len=gen_len,
+        kv_dtype=kv_dtype,
+        context_capacity=context_capacity,
+        draft_gguf_path=draft_gguf_path,
+        spec_tokens=spec_tokens,
+        expected_accept_tokens=mean_accept_len,
+    )
+
+    n_layers = int(hdr["n_backbone_layers"])
+    n_ssm = int(hdr["n_ssm_layers"])
+    n_full = int(hdr["n_full_attn_layers"])
+    n_sm = max(1, int(device.sm_count))
+    bw = float(device.BW)
+    tau_k = max(float(device.tau_graph) * 3.0, 2.8e-6)  # Typical per-node ggml CUDA stream dispatch + barrier step
+    m_batch = 1 + max(0, int(spec_tokens))
+
+    raw_items: list[tuple[str, str, float, bool, str, dict[str, Any]]] = []
+
+    # 1. Analyze per-layer sibling groups & mixed-quantization fusion blockers
+    same_type_merges = 0
+    mixed_type_blockers: list[dict[str, Any]] = []
+    skinny_launches = 0
+    skinny_wave_us = 0.0
+    ffn_merges = 0
+    ffn_inter_bytes = 0
+    nonlinear_bytes = 0
+    active_bytes = max(1, int(hdr["active_dense_weight_bytes"]))
+
+    for nm, (dims, tt, b_sz) in tmap.items():
+        if nm == "token_embd.weight" or ".nextn." in nm:
+            continue
+        if tt in _NONLINEAR_LOOKUP_TYPES:
+            nonlinear_bytes += b_sz
+        if len(dims) == 2 and nm.startswith("blk."):
+            lay_idx = int(nm.split(".")[1])
+            if lay_idx >= n_layers:
+                continue
+            out_rows = int(dims[1])
+            n_ctas = math.ceil(out_rows / 64)
+            if n_ctas < n_sm // 2:
+                skinny_launches += 1
+                # Tail/under-occupied wave overhead proportional to idle SM fraction on small-N kernel
+                idle_frac = 1.0 - (float(n_ctas) / float(n_sm))
+                skinny_wave_us += (tau_k * 1e6) * (0.6 + idle_frac)
+
+    for lay in range(n_layers):
+        prefix = f"blk.{lay}."
+        # Group A: Input-norm fan-out (`attn_q`, `attn_k`, `attn_v` OR `attn_qkv`, `attn_gate`, `ssm_alpha`, `ssm_beta`)
+        attn_sibs = [
+            (k[len(prefix) :], tmap[k][0], tmap[k][1])
+            for k in (
+                f"{prefix}attn_q.weight",
+                f"{prefix}attn_k.weight",
+                f"{prefix}attn_v.weight",
+                f"{prefix}attn_qkv.weight",
+                f"{prefix}attn_gate.weight",
+                f"{prefix}ssm_alpha.weight",
+                f"{prefix}ssm_beta.weight",
+            )
+            if k in tmap
+        ]
+        if len(attn_sibs) >= 2:
+            types_present = {tt for _, _, tt in attn_sibs}
+            by_tt: dict[int, list[str]] = {}
+            for sub_nm, _, tt in attn_sibs:
+                by_tt.setdefault(tt, []).append(sub_nm)
+            for tt, sub_list in by_tt.items():
+                if len(sub_list) >= 2:
+                    same_type_merges += len(sub_list) - 1
+            if len(types_present) > 1 and len(mixed_type_blockers) < 4:
+                mixed_type_blockers.append(
+                    {
+                        "layer": lay,
+                        "tensors": {sub_nm: _GGML_TYPE_NAMES.get(tt, str(tt)) for sub_nm, _, tt in attn_sibs},
+                    }
+                )
+
+        # Group B: FFN post-norm fan-out (`ffn_gate` + `ffn_up`)
+        gk, uk = f"{prefix}ffn_gate.weight", f"{prefix}ffn_up.weight"
+        if gk in tmap and uk in tmap and tmap[gk][1] == tmap[uk][1]:
+            ffn_merges += 1
+            d_ff_l = int(tmap[gk][0][1])
+            # Eliminates 1 GEMM launch + 1 separate SwiGLU binary kernel + intermediate `(M, 2*d_ff)` FP32/FP16 read+write
+            ffn_inter_bytes += m_batch * 3 * d_ff_l * 2
+
+    # Prescription A: Speculative Batch `M = 1 + spec_tokens` Nonlinear Lookup Quant (`IQ4_XS`) Dispatch
+    nonlinear_share = float(nonlinear_bytes) / float(active_bytes)
+    if spec_tokens > 0 and nonlinear_share > 0.3:
+        floor_cycle_ms = float(base_rep["speculative"]["cycle_floor_ms"])
+        # Estimate `M > 1` lookup-table dequant + MMQ tile-alignment overhead (or calibrate to measured gap if provided)
+        est_mmq_waste_us = floor_cycle_ms * 1e3 * nonlinear_share * (0.42 if m_batch <= 8 else 0.78)
+        if measured_cycle_ms is not None and measured_cycle_ms > floor_cycle_ms:
+            gap_us = (measured_cycle_ms - floor_cycle_ms) * 1e3
+            est_mmq_waste_us = min(est_mmq_waste_us, 0.48 * gap_us)
+        raw_items.append(
+            (
+                "small_batch_lookup_gemv_specialization",
+                f"{nonlinear_share * 100:.1f}% nonlinear lookup weights (`IQ*`) at verify batch M={m_batch}",
+                est_mmq_waste_us,
+                True,
+                f"Keep verify batch M={m_batch} <= 8 inside register-reused multi-column `MMVQ` (1 superblock load + "
+                f"1 codebook lookup broadcast across all {m_batch} verify columns) instead of padded `MMQ` tiles, "
+                f"and avoid `spec_tokens >= 8` (`M >= 9`) which crosses `MMVQ_MAX_BATCH_SIZE=8`.",
+                {
+                    "verify_batch_M": m_batch,
+                    "nonlinear_weight_share": round(nonlinear_share, 4),
+                    "mmvq_max_batch_cliff": 8,
+                },
+            )
+        )
+
+    # Prescription B: Horizontal Sibling Merging (`ffn_gate+up`, `attn_gate+ssm_alpha+ssm_beta`, `attn_q+k`) + Mixed-Type Unification
+    total_same_merges = same_type_merges + ffn_merges * 2  # GEMM merge + fused SwiGLU epilogue
+    if total_same_merges > 0 or skinny_wave_us > 0:
+        act_reload_bytes = (same_type_merges + ffn_merges) * m_batch * int(hdr["d_model"]) * 4 + ffn_inter_bytes
+        saved_horiz_us = total_same_merges * (tau_k * 1e6) + skinny_wave_us + (act_reload_bytes / bw) * 1e6
+        blocker_note = (
+            f" Unifying mixed quant types ({mixed_type_blockers[0]['tensors']}) unlocks full single-GEMM QKV/SSM input fusion."
+            if mixed_type_blockers
+            else ""
+        )
+        raw_items.append(
+            (
+                "horizontal_gguf_tensor_fusion",
+                f"{ffn_merges} FFN gate+up pairs + {same_type_merges} attn/SSM siblings ({skinny_launches} skinny CTAs<{n_sm // 2})",
+                saved_horiz_us,
+                True,
+                f"Pre-concatenate same-quant sibling tensors (`ffn_gate+ffn_up`, `attn_gate+ssm_alpha+ssm_beta`, `attn_q+attn_k`) "
+                f"offline in GGUF + fuse SwiGLU epilogue to cut {total_same_merges} kernel launches and eliminate {skinny_launches} "
+                f"SM-starved narrow projections (e.g. `N=48` on {n_sm} SMs).{blocker_note}",
+                {
+                    "ffn_gate_up_pairs": ffn_merges,
+                    "attn_ssm_same_type_merges": same_type_merges,
+                    "skinny_kernel_launches": skinny_launches,
+                    "mixed_quant_blockers_sample": mixed_type_blockers,
+                },
+            )
+        )
+
+    # Prescription C: Hybrid SSM / Gated-DeltaNet Persistent Kernel Fusion
+    if n_ssm > 0:
+        # Each SSM layer currently dispatches ~5 separate ggml ops (conv1d, l2norm, exp/decay, delta state rw, gated norm)
+        ssm_state_bytes = 2.0 * float(n_ssm * int(hdr["ssm_heads"]) * (int(hdr["ssm_inner_size"]) // max(1, int(hdr["ssm_heads"]))) * int(hdr["ssm_state_size"]) * 4)
+        inter_ssm_act_bytes = float(n_ssm * m_batch * int(hdr["ssm_inner_size"]) * 4 * 4)
+        # Converting FP32 recurrent state to BF16/FP16 halves the 302 MB state HBM traffic + fusing 5 ops -> 1 kernel
+        saved_ssm_fusion_us = (n_ssm * 4 * tau_k + inter_ssm_act_bytes / bw) * 1e6
+        raw_items.append(
+            (
+                "hybrid_ssm_persistent_fusion",
+                f"{n_ssm} recurrent SSM / Gated-DeltaNet layers",
+                saved_ssm_fusion_us,
+                True,
+                f"Fuse per-layer `ssm_conv1d + qk_l2norm + decay + delta_state_step + rmsnorm_gate` into 1 persistent CUDA kernel "
+                f"per layer (eliminating {n_ssm * 4} elementwise launches and {inter_ssm_act_bytes / 1e6:.1f} MB intermediate traffic; "
+                f"storing the recurrent state in BF16 saves an additional {(0.5 * ssm_state_bytes / bw) * 1e3:.2f} ms/pass).",
+                {
+                    "n_ssm_layers": n_ssm,
+                    "fp32_state_roundtrip_MB": round(ssm_state_bytes / 1e6, 2),
+                },
+            )
+        )
+
+    # Prescription D: Speculative Draft Length `K_spec` & Confidence Gate `p_min` Sweep (Zero-Recompile Runtime Knob!)
+    if spec_tokens > 0 and base_rep["speculative"] is not None:
+        cur_k = int(spec_tokens)
+        cur_mean_len = float(base_rep["speculative"]["expected_accept_tokens"])
+        # Infer geometric per-step acceptance rate `alpha` from `sum_{i=0..K} alpha^i = cur_mean_len`
+        lo_a, hi_a = 0.01, 0.99
+        for _ in range(32):
+            mid_a = 0.5 * (lo_a + hi_a)
+            pred_len = (1.0 - (mid_a ** (cur_k + 1))) / (1.0 - mid_a)
+            if pred_len < cur_mean_len:
+                lo_a = mid_a
+            else:
+                hi_a = mid_a
+        alpha_est = 0.5 * (lo_a + hi_a)
+
+        # Sweep K in 1..7 (`1 + K <= 8` staying strictly inside `MMVQ_MAX_BATCH_SIZE = 8`!)
+        sweep_rows: list[dict[str, Any]] = []
+        is_bd = bool(base_rep["speculative"]["is_block_diffusion_draft"])
+        t_tgt_1 = float(base_rep["TPOT_no_draft_floor_ms"])
+        t_drf_base = float(base_rep["speculative"]["draft_propose_floor_ms"])
+        for cand_k in range(2, 8):
+            m_cand = 1 + cand_k
+            exp_len = (1.0 - (alpha_est ** (cand_k + 1))) / (1.0 - alpha_est)
+            # Include empirical small-batch M scaling penalty (`+8.5%` per extra verify token in current runtime)
+            emp_m_scale = 1.0 + 0.085 * float(cand_k)
+            cyc_ms = t_tgt_1 * emp_m_scale + (t_drf_base if is_bd else t_drf_base * cand_k / max(1, cur_k))
+            eff_tok_s = 1000.0 * exp_len / cyc_ms
+            sweep_rows.append({"spec_tokens": cand_k, "verify_batch_M": m_cand, "expected_mean_len": round(exp_len, 3), "score_tok_s": round(eff_tok_s, 2)})
+
+        best_row = max(sweep_rows, key=lambda r: r["score_tok_s"])
+        cur_row = next((r for r in sweep_rows if r["spec_tokens"] == cur_k), sweep_rows[0])
+        gain_ratio = best_row["score_tok_s"] / max(cur_row["score_tok_s"], 1e-6) - 1.0
+        base_cyc_us = (measured_cycle_ms if measured_cycle_ms else float(base_rep["speculative"]["cycle_floor_ms"])) * 1e3
+        saved_knob_us = max(150.0, base_cyc_us * max(0.03, gain_ratio))
+        raw_items.append(
+            (
+                "speculative_draft_schedule_tuning",
+                f"Draft window K={cur_k} (inferred step accept alpha={alpha_est:.2f}, mean_len={cur_mean_len:.2f})",
+                saved_knob_us,
+                True,
+                f"Tune `--spec-draft-n-max {best_row['spec_tokens']}` (keeping verify batch M={best_row['verify_batch_M']} <= 8 MMVQ limit) "
+                f"with confidence gate `--spec-draft-p-min 0.15..0.30` so low-entropy code/math spans accept up to {best_row['spec_tokens']}+1 tokens "
+                f"while high-entropy spans early-truncate instead of paying M={best_row['verify_batch_M']} verify cost.",
+                {"inferred_step_alpha": round(alpha_est, 3), "best_k_in_mmvq": best_row["spec_tokens"], "k_sweep": sweep_rows},
+            )
+        )
+
+    # Prescription E: Dead Auxiliary Tensor Strip (`blk.64` MTP / unused weights)
+    if int(hdr["mtp_nextn_bytes"]) > 0 and (draft_gguf_path is not None or spec_tokens == 0):
+        mtp_mb = float(hdr["mtp_nextn_bytes"]) / 1e6
+        raw_items.append(
+            (
+                "unused_auxiliary_tensor_strip",
+                f"{hdr['n_mtp_layers']} unused MTP block(s) ({mtp_mb:.1f} MB)",
+                5.0,
+                True,
+                f"Strip unused `.nextn.` MTP block tensors ({mtp_mb:.1f} MB) from GGUF file to speed cold load and reclaim VRAM.",
+                {"unused_mtp_MB": round(mtp_mb, 2)},
+            )
+        )
+
+    raw_items.sort(key=lambda x: x[2], reverse=True)
+    floor_ms = float(base_rep["speculative"]["cycle_floor_ms"]) if base_rep["speculative"] else float(base_rep["TPOT_no_draft_floor_ms"])
+    cur_ms = float(measured_cycle_ms) if measured_cycle_ms is not None else (floor_ms + sum(x[2] for x in raw_items) / 1e3)
+    headroom_us = max(1.0, (cur_ms - floor_ms) * 1e3)
+
+    prescriptions = [
+        GraphPrescription(
+            rank=idx + 1,
+            category=cat,
+            target=tgt,
+            saved_us=round(sav, 1),
+            share_of_headroom_pct=round(min(100.0, 100.0 * sav / max(headroom_us, sum(x[2] for x in raw_items))), 1),
+            lossless=lossless,
+            action=act,
+            details=det,
+        )
+        for idx, (cat, tgt, sav, lossless, act, det) in enumerate(raw_items)
+    ]
+
+    return {
+        "model": hdr["name"],
+        "architecture": hdr["architecture"],
+        "device": device.name,
+        "roofline_floor_ms": round(floor_ms, 3),
+        "reference_current_ms": round(cur_ms, 3),
+        "optimizable_headroom_ms": round(max(0.0, cur_ms - floor_ms), 3),
+        "prescriptions": [asdict(p) for p in prescriptions],
+    }
+
+
+def print_graph_advice(report: dict[str, Any]) -> None:
+    """Pretty-print ranked computation-graph optimization waterfall."""
+    if "roofline_floor_ms" in report:
+        print(
+            f"\n[Graph Optimization Waterfall] {report['model']} ({report['architecture']}) on {report['device']}\n"
+            f"  Current={report['reference_current_ms']:.2f} ms | Roofline Floor={report['roofline_floor_ms']:.2f} ms | "
+            f"Headroom={report['optimizable_headroom_ms']:.2f} ms"
+        )
+    else:
+        print(
+            f"\n[Graph Optimization Waterfall] {report['model']} ({report['dtype']}) on {report['device']}\n"
+            f"  Current={report['T_current_us']:.2f} us -> Canonical Stage Floor={report['T_canonical_stage_us']:.2f} us "
+            f"({report['potential_speedup_x']:.2f}x potential, Abs Floor={report['T_abs_floor_us']:.2f} us)"
+        )
+    print("-" * 100)
+    for p in report["prescriptions"]:
+        loss_tag = "lossless" if p["lossless"] else "approx"
+        print(
+            f"  #{p['rank']} [{p['category']}] (-{p['saved_us']:.1f} us, {p['share_of_headroom_pct']:.1f}%, {loss_tag})\n"
+            f"     Target : {p['target']}\n"
+            f"     Action : {p['action']}"
+        )

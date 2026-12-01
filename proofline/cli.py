@@ -59,6 +59,18 @@ def main() -> None:
         default=None,
         help="emit and verify implementation-invariant Lean 4 speed-limit certificate for canonical G*",
     )
+    p.add_argument(
+        "--advise",
+        action="store_true",
+        help="emit ranked Computation-Graph Optimization Waterfall (saved us & concrete graph actions)",
+    )
+    p.add_argument(
+        "--advise-gguf",
+        default=None,
+        help="inspect a .gguf model file directly (0 MB weight load) and print ranked graph & speculative optimizations",
+    )
+    p.add_argument("--draft-gguf", default=None, help="optional speculative draft .gguf file for --advise-gguf")
+    p.add_argument("--spec-tokens", type=int, default=0, help="speculative draft token count K_spec for --advise-gguf")
     a = p.parse_args()
 
     from .calibrate import load_profile
@@ -75,8 +87,22 @@ def main() -> None:
         for k, v in GPU_PRESETS.items():
             print("%-18s -> %s" % (k, v))
         return
+    if a.advise_gguf:
+        from .advisor import advise_gguf_graph, print_graph_advice
+
+        gpu_g = GPU_PRESETS.get(a.gpu)
+        if gpu_g is None:
+            raise SystemExit("unknown gpu %r; see --list-gpus" % a.gpu)
+        rep_g = advise_gguf_graph(
+            a.advise_gguf,
+            gpu_g,
+            draft_gguf_path=a.draft_gguf,
+            spec_tokens=a.spec_tokens,
+        )
+        print_graph_advice(rep_g)
+        return
     if not a.model or not a.input:
-        raise SystemExit("--model and --input are required (or use --list-gpus / --symbolic)")
+        raise SystemExit("--model and --input are required (or use --list-gpus / --symbolic / --advise-gguf)")
 
     gpu = GPU_PRESETS.get(a.gpu)
     if gpu is None:
@@ -231,6 +257,14 @@ def main() -> None:
                     "  [Canonical Lean4] certified=%dns work=%d io=%d exit=%s"
                     % (clres["certified_ns"], clres["work_flops"], clres["compulsory_bytes"], clres["exit_code"])
                 )
+
+
+    if a.advise:
+        from .advisor import advise_torch_graph, print_graph_advice
+
+        for mname, mod in models.items():
+            adv_rep = advise_torch_graph(mod, shape, gpu=gpu, dtype=a.dtype)
+            print_graph_advice(adv_rep)
 
 
 if __name__ == "__main__":

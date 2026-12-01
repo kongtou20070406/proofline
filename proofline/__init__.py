@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from .advisor import (
+    GraphPrescription,
+    advise_gguf_graph,
+    advise_torch_graph,
+    print_graph_advice,
+)
 from .autodiff_bounds import (
     ComputeDAG,
     OpNode,
@@ -57,7 +63,7 @@ from .microarch import (
 )
 from .precision import PrecisionSpec, precision_sweep, print_precision_sweep
 
-__version__ = "0.9.0"
+__version__ = "1.0.0"
 
 __all__ = [
     "__version__",
@@ -65,6 +71,10 @@ __all__ = [
     "DeviceSpec",
     "GPU_PRESETS",
     "Cost",
+    "GraphPrescription",
+    "advise_torch_graph",
+    "advise_gguf_graph",
+    "print_graph_advice",
     "trace_canonical_dag",
     "canonicalize_dag",
     "evaluate_canonical_bounds",
