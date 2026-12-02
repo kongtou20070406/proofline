@@ -210,6 +210,24 @@ register_custom_op(
 - **完整训练步六段式饱和规划（`analyze_training_saturation`、`--train-saturate`）**：将一步训练拆解为 `前向 + 反向 + 激活保存/重计算 + 梯度裁剪 + 优化器更新（AdamW 未融合 vs fused=True）+ 锁页 H2D 喂数`，精确给出避开共享内存换页的最大微批大小 `B_max_vram_store` / `B_max_vram_remat`、吃满算力的饱和批大小 `B_saturation`、激活重计算净吞吐判据、梯度累加步数与最低 DataLoader 吞吐要求。
 - **多路程序与锁死超参多种子并发下界（`analyze_concurrent_workloads`、`sweep_optimal_job_packing`、`residual_gpu_envelope`、`prove_concurrent_makespan_z3`、`emit_concurrent_lean4_certificate`）**：对共享同一张芯片 Tensor Core、FP32 ALU、SFU、HBM 带宽、L2 容量、显存容量与 PCIe 通道的 $P$ 个同构/异构任务联合求守恒下界，定量区分异构互补重叠（$T_{\text{conc}} < \sum T_p$）、同构撞墙、L2 互踢悬崖与总显存越界导致的并发慢于串行排队，并在科学实验锁死 `batch_size` 时给出最优同卡并跑路数 $P^*$（对比多进程与单进程 `vmap` 合包）。
 
+## v1.4 多卡集合通信与并行策略
+
+Proofline v1.4 按卡估算 AllReduce、ReduceScatter、AllGather、AllToAll 和点对点传输的链路字节数与时延。标准 Ring/Tree 按通信步计入同步开销。支持对称内存与硬件组播的拓扑可以按设备侧路径建模。NCCL 2.27 引入对称内存注册和专用通信内核，NCCL 2.28 提供设备侧 LSA 和 Multimem 接口。跨节点时另计上联带宽和时延。[Every Microsecond Matters (arXiv:2607.16100)](https://arxiv.org/abs/2607.16100) · [NCCL 2.28 设备接口](https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2287/user-guide/docs/usage/deviceapi.html)
+
+`analyze_distributed_module` 用 meta 张量追踪模型，给出 DP/ZeRO/FSDP、TP+SP、CP 和 PP 下的单卡显存、暴露与重叠通信以及 1F1B 步时下界。`analyze_distributed_llm` 面向稠密与 MoE 大模型推理，可估算预填充、逐词元解码、KV 缓存分片和 EP 路由倾斜。EP 与其他并行轴共享 rank。显存和吞吐估算依赖所给的设备、拓扑和调度假设。
+
+```bash
+python -m proofline.cli --model examples/quickstart_models.py:transformer_block \
+  --input 8,256,512 --dtype bf16 --phase train --gpu b200 \
+  --dist tp=2,dp=2,zero=1,sp=1,protocol=symmetric_sol --formal-z3
+
+python -m proofline.cli --model examples/quickstart_models.py:transformer_block \
+  --input 64,256,512 --dtype bf16 --phase train \
+  --recommend-parallel 4 --interconnect pcie5_p2p
+```
+
+`--dist` 将输入首维用作每个 DP 副本的微批大小。`--recommend-parallel` 将首维固定为全局批大小，输出显存可容纳的最优方案、支持时切换通信协议的预计收益，以及时延、吞吐、显存的 Pareto 前沿。Z3 核验调度模型下的步时下界。Lean 证明覆盖组播流量、同步开销、计算通信重叠、SM 分配以及流水线耗时。[proofs/DistributedCollectivesBounds.lean](proofs/DistributedCollectivesBounds.lean)
+
 ## 机器核验下界证书与三层显式假设（Z3 + SymPy + Lean 4）
 
 Proofline 将纯 CPU 图追踪与**显式理想化 Roofline / 调度模型**下的机器核验绑定在一起。Z3 与 Lean 4 证明的是“在该组显式调度与硬件公理内部不存在更快的合法调度”，而不是对真实芯片微码、驱动或编译器实现做端到端语义验证。每份证书都显式依赖三层假设：
@@ -226,6 +244,7 @@ Proofline 将纯 CPU 图追踪与**显式理想化 Roofline / 调度模型**下�
   - [`proofs/OperationalBounds.lean`](proofs/OperationalBounds.lean)：从离散时间步的局部硬件容量轨迹出发，通过 Fubini 双重求和交换直接推导出算力、访存、三单元（`TC`/`ALU`/`SFU`）与关键路径下界（不再把全局不等式假设为结构字段）。
   - [`proofs/PebbleIOBounds.lean`](proofs/PebbleIOBounds.lean)：在显式缓存状态机（`CacheState` + `ValidRun`）上按结构归纳证明冷启动未命中、鸽笼显存溢出（`|req| - V <= loadCount`）与 Hong–Kung 时间片访问上界（`<= M + loadCount`）。
   - [`proofs/PerfRulerBounds.lean`](proofs/PerfRulerBounds.lean) 与 [`proofs/MoEAndDecodeBounds.lean`](proofs/MoEAndDecodeBounds.lean)：通用调度下界定理、KV-Cache 二次累积流量恒等式、Top-$K$ MoE 激活专家显存流量上下包络定理与逐模型自动证书（参考样例 [`proofs/examples/RecurrentWM_RTX5090_Cert.lean`](proofs/examples/RecurrentWM_RTX5090_Cert.lean)）。
+  - [`proofs/ConcurrencyAndTrainingBounds.lean`](proofs/ConcurrencyAndTrainingBounds.lean) 与 [`proofs/DistributedCollectivesBounds.lean`](proofs/DistributedCollectivesBounds.lean)：同卡多流资源守恒、计算访存正交重叠见证、总显存溢出劣于串行判据、硬件组播相对 Ring 流量下界、去栅栏逐层延迟节省、计算通信重叠、通信占 SM 折损及 `1F1B` 流水线气泡下界定理。
 
 ## 参与贡献与开源协议
 

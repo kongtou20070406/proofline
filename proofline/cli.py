@@ -8,6 +8,10 @@ import importlib
 import importlib.util
 import os
 import sys
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .distributed import ParallelStrategy
 
 
 def load_target(spec: str):
@@ -23,6 +27,40 @@ def load_target(spec: str):
     else:
         m = importlib.import_module(target)
     return getattr(m, fn)
+
+
+def _parse_parallel_strategy(spec: str) -> ParallelStrategy:
+    from .distributed import ParallelStrategy
+
+    aliases = {"zero": "zero_stage", "sp": "sequence_parallel", "protocol": "comm_protocol",
+               "microbatches": "num_microbatches"}
+    integers = {"dp", "tp", "pp", "cp", "ep", "zero_stage", "num_microbatches"}
+    booleans = {"sequence_parallel", "async_tp_overlap"}
+    truth = {"0": False, "1": True, "false": False, "true": True}
+    values = {}
+    for entry in spec.split(","):
+        key, sep, value = entry.partition("=")
+        key, value = key.strip(), value.strip()
+        key = aliases.get(key, key)
+        if not sep or not value or key in values:
+            raise argparse.ArgumentTypeError(f"expected a unique key=value assignment, got {entry!r}")
+        try:
+            if key in integers:
+                values[key] = int(value)
+            elif key in booleans:
+                values[key] = truth[value.lower()]
+            elif key == "moe_skew_factor":
+                values[key] = float(value)
+            elif key == "comm_protocol":
+                values[key] = value
+            else:
+                raise argparse.ArgumentTypeError(f"unknown distributed option {key!r}")
+        except (KeyError, ValueError) as exc:
+            raise argparse.ArgumentTypeError(f"invalid value for {key}: {value!r}") from exc
+    try:
+        return ParallelStrategy(**values)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def main() -> None:
@@ -105,7 +143,14 @@ def main() -> None:
     p.add_argument("--bg-vram-gb", type=float, default=0.0, help="background occupied VRAM in GB for residual envelope")
     p.add_argument("--bg-tc-util-pct", type=float, default=0.0, help="background Tensor/ALU utilization %% (0..98)")
     p.add_argument("--bg-bw-util-pct", type=float, default=0.0, help="background HBM bandwidth utilization %% (0..98)")
+    dist = p.add_mutually_exclusive_group()
+    dist.add_argument("--dist", type=_parse_parallel_strategy, help="parallel layout, e.g. tp=2,dp=2,zero=1,sp=1")
+    dist.add_argument("--recommend-parallel", type=int, default=0, metavar="WORLD_SIZE",
+                      help="search parallel layouts using --input's leading dimension as global batch size")
+    p.add_argument("--interconnect", default=None, help="fabric preset for distributed analysis")
     a = p.parse_args()
+    if a.recommend_parallel < 0:
+        p.error("--recommend-parallel requires a positive world size")
 
     from .calibrate import load_profile
     from .devices import GPU_PRESETS
@@ -127,7 +172,8 @@ def main() -> None:
         raise SystemExit("unknown gpu %r; see --list-gpus" % a.gpu)
     if a.profile:
         gpu, a0, _ = load_profile(a.profile)
-        print("using calibrated profile: %s  a0=%.3fms" % (gpu, a0 * 1e3))
+        print("using calibrated profile: %s  a0=%.3fms" % (gpu, a0 * 1e3),
+              file=sys.stderr if a.dist or a.recommend_parallel else sys.stdout)
     if a.bg_vram_gb > 0.0 or a.bg_tc_util_pct > 0.0 or a.bg_bw_util_pct > 0.0:
         from .training_and_concurrency import residual_gpu_envelope
 
@@ -137,7 +183,8 @@ def main() -> None:
             tc_util_pct=a.bg_tc_util_pct,
             bw_util_pct=a.bg_bw_util_pct,
         )
-        print("using residual GPU envelope: %s" % gpu)
+        print("using residual GPU envelope: %s" % gpu,
+              file=sys.stderr if a.dist or a.recommend_parallel else sys.stdout)
 
     if a.advise_gguf:
         from .advisor import advise_gguf_graph, print_graph_advice
@@ -180,6 +227,43 @@ def main() -> None:
         factory = load_target(spec)
         name = spec.split(":")[-1]
         models[name] = factory()
+
+    if a.dist or a.recommend_parallel:
+        import json
+
+        from .distributed import (
+            analyze_distributed_module,
+            emit_distributed_lean4_certificate,
+            infer_interconnect,
+            prove_distributed_step_z3,
+            recommend_optimal_parallelism,
+        )
+
+        try:
+            fabric = infer_interconnect(gpu, a.interconnect)
+        except ValueError as exc:
+            p.error(str(exc))
+        phase = "forward" if a.phase == "forward" else "train"
+        options = {"interconnect": fabric, "phase": phase, "dtype": a.dtype}
+        reports = {}
+        for name, model in models.items():
+            if a.recommend_parallel:
+                report = recommend_optimal_parallelism(
+                    world_size=a.recommend_parallel, gpu=gpu, model=model, example_input=shape,
+                    global_batch_size=shape[0], **options,
+                )
+            else:
+                report = analyze_distributed_module(model, shape, gpu, a.dist, **options)
+                if a.formal_z3:
+                    report["z3"] = prove_distributed_step_z3(model, shape, gpu, a.dist, **options)
+                if a.emit_lean:
+                    output = a.emit_lean if len(models) == 1 else f"{a.emit_lean}.{name}.lean"
+                    report["lean"] = emit_distributed_lean4_certificate(
+                        model, shape, gpu, a.dist, output, verify=True, **options,
+                    )
+            reports[name] = report
+        print(json.dumps(next(iter(reports.values())) if len(reports) == 1 else reports, indent=2))
+        return
 
     if a.compare_gpus:
         from .microarch import compare_hardware, print_hardware_compare

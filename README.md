@@ -210,6 +210,24 @@ Single-model forward/backward tracing omits optimizer state traffic, gradient cl
 - **Full 6-stage training saturation planner (`analyze_training_saturation`, `--train-saturate`)**: Accounts for `Fwd + Bwd + Saved-Activation/Remat + GradClip + Optimizer(AdamW fused vs unfused) + Pinned H2D`, deriving safe `B_max_vram_store` / `B_max_vram_remat` (preventing WDDM shared-memory PCIe paging), compute-saturating `B_saturation`, net throughput tests for activation checkpointing, `grad_accum_steps` amortization, and minimum DataLoader throughput.
 - **Multi-program & multi-seed concurrent lower bounds (`analyze_concurrent_workloads`, `sweep_optimal_job_packing`, `residual_gpu_envelope`, `prove_concurrent_makespan_z3`, `emit_concurrent_lean4_certificate`)**: Models $P$ homogeneous or heterogeneous workloads sharing Tensor Cores, FP32 ALUs, SFUs, HBM bandwidth, L2 capacity, VRAM capacity, and PCIe, proving when orthogonal compute+memory jobs overlap ($T_{\text{conc}} < \sum T_p$), when L2 thrashing or VRAM overflow makes concurrent execution slower than sequential queueing, and finding the optimal concurrency degree $P^*$ (`multiprocess` vs single-process `vmap` packing) when `batch_size` is scientifically locked.
 
+## v1.4 Multi-GPU Collectives and Parallelism
+
+Proofline v1.4 models per-rank link traffic and latency for all-reduce, reduce-scatter, all-gather, all-to-all, and point-to-point transfers. The standard Ring/Tree model charges per-step synchronization. The symmetric-memory model uses fabric latency and hardware multicast where the topology supports them. NCCL 2.27 introduced symmetric memory registration and specialized kernels. NCCL 2.28 exposed device-side LSA and Multimem primitives. Crossing node boundaries adds an uplink bandwidth and latency term. [Every Microsecond Matters (arXiv:2607.16100)](https://arxiv.org/abs/2607.16100) · [NCCL 2.28 Device API](https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2287/user-guide/docs/usage/deviceapi.html)
+
+`analyze_distributed_module` traces on meta tensors and reports per-GPU memory, exposed and overlapped communication, and the 1F1B step bound for DP/ZeRO/FSDP, TP+SP, CP, and PP. For dense and MoE LLM serving, use `analyze_distributed_llm` to model prefill, decode, KV-cache sharding, and EP routing skew. EP shares ranks with the other axes. Fit and throughput estimates depend on the supplied device, topology, and scheduling assumptions.
+
+```bash
+python -m proofline.cli --model examples/quickstart_models.py:transformer_block \
+  --input 8,256,512 --dtype bf16 --phase train --gpu b200 \
+  --dist tp=2,dp=2,zero=1,sp=1,protocol=symmetric_sol --formal-z3
+
+python -m proofline.cli --model examples/quickstart_models.py:transformer_block \
+  --input 64,256,512 --dtype bf16 --phase train \
+  --recommend-parallel 4 --interconnect pcie5_p2p
+```
+
+With `--dist`, the leading input dimension is the per-replica microbatch. With `--recommend-parallel`, it is the fixed global batch. The advisor reports the best fitting layout, its modeled protocol upgrade gain where supported, and the Pareto frontier for latency, throughput, and memory. Z3 checks the modeled step bound. The Lean proofs cover multicast traffic, barrier overhead, overlap, SM allocation, and pipeline timing. [proofs/DistributedCollectivesBounds.lean](proofs/DistributedCollectivesBounds.lean)
+
 ## Machine-Checked Certificates & Explicit Assumptions (Z3 + SymPy + Lean 4)
 
 Proofline couples empirical CPU tracing with machine-checked certificates inside an **explicit idealized roofline and scheduling model**. These certificates verify arithmetic and logical consistency under the model's axioms—they do not independently verify real silicon microcode, driver behavior, or compiler passes. Every bound rests on three explicit assumption layers:
@@ -226,6 +244,7 @@ Within that explicit model:
   - [`proofs/OperationalBounds.lean`](proofs/OperationalBounds.lean): Derives compute, memory, three-unit (`TC`/`ALU`/`SFU`), and critical-path lower bounds from local per-tick hardware capacity traces via Fubini double-summation swap (`OpTrace`, without assuming global `compute`/`memory` inequality fields).
   - [`proofs/PebbleIOBounds.lean`](proofs/PebbleIOBounds.lean): Proves cold-miss, pigeonhole VRAM spill (`|req| - V <= loadCount`), and Hong–Kung epoch access bounds (`<= M + loadCount`) by structural induction over an explicit cache state machine (`CacheState` + `ValidRun`).
   - [`proofs/PerfRulerBounds.lean`](proofs/PerfRulerBounds.lean) & [`proofs/MoEAndDecodeBounds.lean`](proofs/MoEAndDecodeBounds.lean): Universal DAG makespan theorems, quadratic KV-cache decode trajectory bounds, Top-$K$ MoE active-expert HBM envelope theorems, and auto-generated per-model certificates (sample in [`proofs/examples/RecurrentWM_RTX5090_Cert.lean`](proofs/examples/RecurrentWM_RTX5090_Cert.lean)).
+  - [`proofs/ConcurrencyAndTrainingBounds.lean`](proofs/ConcurrencyAndTrainingBounds.lean) & [`proofs/DistributedCollectivesBounds.lean`](proofs/DistributedCollectivesBounds.lean): Multi-stream shared-unit conservation, complementary overlap witnesses, VRAM-spill slowdown criteria, NVLS multicast vs. Ring traffic bounds, barrier-free collective savings, compute–communication overlap, SM stealing, and `1F1B` pipeline makespan theorems.
 
 ## Contributing & License
 
