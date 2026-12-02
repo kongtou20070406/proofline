@@ -204,6 +204,8 @@ def test_measure_machine_cpu_json_helper(capsys) -> None:
         assert k in res
     assert res["backend"] == "cpu"
     assert res["F_fp32"] > 0 and res["F_sfu"] > 0 and res["host_bw_gbs"] > 0
+    assert res["tau_graph_measured"] is False
+    assert res["tau_graph_method"] == "heuristic_0.25x_tau_eager"
 
     mm_main(["--device", "cpu", "--n", "128", "--json"])
     out = capsys.readouterr().out

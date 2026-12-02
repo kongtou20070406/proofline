@@ -83,10 +83,19 @@ def test_profile_loader_and_rtx5090_readme_spec() -> None:
     assert a0 == 0.0
 
     assert "apple_m3_measured" in GPU_PRESETS
+    assert "apple_m4_pro_measured" in GPU_PRESETS
+    assert GPU_PRESETS["m4_max"].F == GPU_PRESETS["m4_max"].F_fp32
+    assert GPU_PRESETS["m3_ultra"].F == GPU_PRESETS["m3_ultra"].F_fp32
     assert GPU_PRESETS["rtx5090_measured"].F < GPU_PRESETS["rtx5090"].F
     assert GPU_PRESETS["rtx5090_measured"].BW < GPU_PRESETS["rtx5090"].BW
 
+    m4p_path = ROOT / "profiles" / "apple-m4-pro.json"
+    assert m4p_path.is_file()
+    gpu_m4p, _, _ = load_profile(str(m4p_path))
+    assert gpu_m4p.vendor == "apple" and gpu_m4p.arch == "apple_m4"
+    assert abs(gpu_m4p.vram_gb - 25.77) < 1e-6
+
     for fname in ("README.md", "README.zh-CN.md"):
         txt = (ROOT / fname).read_text(encoding="utf-8")
-        for token in ("`rtx5090`", "209.5", "419.0", "1,792", "`apple_m3_measured`"):
+        for token in ("`rtx5090`", "209.5", "419.0", "1,792", "`apple_m3_measured`", "`apple_m4_pro_measured`"):
             assert token in txt, f"Missing {token} in {fname}"

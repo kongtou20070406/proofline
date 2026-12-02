@@ -116,8 +116,8 @@ def _detect_apple_silicon_chip() -> str:
     return _detect_mps_device_and_unified()[0]
 
 
-def _sfu_chain_32(v: torch.Tensor) -> torch.Tensor:
-    for _ in range(32):
+def _sfu_chain_64(v: torch.Tensor) -> torch.Tensor:
+    for _ in range(64):
         v = torch.rsqrt(torch.exp2(v))
     return v
 
@@ -128,7 +128,7 @@ def _measure_sfu_peak(dev_or_str: torch.device | str, it_bw: int) -> tuple[float
     dev_type = dev_obj.type
     if dev_type == "cuda" and HAS_TRITON:
         try:
-            sfu_n = 1024 * 1024
+            sfu_n = 2 * 1024 * 1024
             with torch.cuda.device(dev_obj):
                 s_in = torch.rand(sfu_n, device=dev_obj, dtype=torch.float32) * 0.8 + 0.1
                 s_out = torch.empty_like(s_in)
@@ -136,8 +136,8 @@ def _measure_sfu_peak(dev_or_str: torch.device | str, it_bw: int) -> tuple[float
                 t_sfu = _best(
                     lambda: _sfu_register_chain_kernel[grid](s_in, s_out, sfu_n, BLOCK_SIZE=256),
                     dev_obj=dev_obj,
-                    it=max(10, it_bw * 2),
-                    rep=3,
+                    it=max(16, it_bw * 2),
+                    rep=5,
                 )
             return (128.0 * sfu_n) / t_sfu, "triton_register_chain_128op"
         except Exception:
@@ -145,13 +145,13 @@ def _measure_sfu_peak(dev_or_str: torch.device | str, it_bw: int) -> tuple[float
 
     if dev_type != "cpu" and hasattr(torch, "compile"):
         try:
-            sfu_n = 1024 * 1024
+            sfu_n = 2 * 1024 * 1024
             s_in = torch.rand(sfu_n, device=dev_obj, dtype=torch.float32) * 0.8 + 0.1
-            compiled_fn = torch.compile(_sfu_chain_32)
+            compiled_fn = torch.compile(_sfu_chain_64)
             _ = compiled_fn(s_in)
             _sync(dev_obj)
-            t_sfu = _best(lambda: compiled_fn(s_in), dev_obj=dev_obj, it=it_bw, rep=3)
-            return (64.0 * sfu_n) / t_sfu, "torch_compile_register_chain_64op"
+            t_sfu = _best(lambda: compiled_fn(s_in), dev_obj=dev_obj, it=max(16, it_bw * 2), rep=5)
+            return (128.0 * sfu_n) / t_sfu, "torch_compile_register_chain_128op"
         except Exception:
             pass
 
@@ -169,8 +169,8 @@ def _measure_sfu_peak(dev_or_str: torch.device | str, it_bw: int) -> tuple[float
             t_sfu = _best(lambda: g_sfu.replay(), dev_obj=dev_obj, it=max(10, it_bw * 2), rep=3)
         return (32.0 * sfu_n) / t_sfu, "cudagraph_l2_unfused_chain_32op"
 
-    t_sfu = _best(lambda: _sfu_chain_32(s_in), dev_obj=dev_obj, it=max(3, it_bw), rep=3)
-    return (64.0 * sfu_n) / t_sfu, "eager_l2_unfused_chain_64op"
+    t_sfu = _best(lambda: _sfu_chain_64(s_in), dev_obj=dev_obj, it=max(3, it_bw), rep=3)
+    return (128.0 * sfu_n) / t_sfu, "eager_l2_unfused_chain_128op"
 
 
 def detect_backend() -> str:
@@ -220,7 +220,7 @@ def measure(dev: str | None = None, n: int | None = None) -> dict:
     elif dev_type == "mps":
         n_gemm = int(n) if n is not None else 4096
         n_vec = 64 * 1024 * 1024
-        it_fast, it_gemm, it_bw = 500, 10, 8
+        it_fast, it_gemm, it_bw = 500, 12, 16
         device_name, is_unified_mem = _detect_mps_device_and_unified()
         vram_gb = _detect_host_ram_gb() if is_unified_mem else 0.0
         if vram_gb <= 0.0 and hasattr(torch, "mps") and hasattr(torch.mps, "recommended_max_memory"):
@@ -256,8 +256,12 @@ def measure(dev: str | None = None, n: int | None = None) -> dict:
                 static_y.copy_(cur)
             tau_graph = _best(lambda: g.replay(), dev_obj=dev_obj, it=500, rep=3) / float(chain_len)
             del static_x, static_y, g
+        tau_graph_measured = True
+        tau_graph_method = "cudagraph_replay_64op"
     else:
         tau_graph = tau_eager * 0.25
+        tau_graph_measured = False
+        tau_graph_method = "heuristic_0.25x_tau_eager"
 
     bf16_ok = (dev_type != "cuda") or bool(torch.cuda.is_bf16_supported())
     dt_low = torch.bfloat16 if bf16_ok else torch.float16
@@ -296,7 +300,7 @@ def measure(dev: str | None = None, n: int | None = None) -> dict:
     buf_dst = torch.empty_like(buf_src)
     bw_working_set_mb = (buf_src.numel() * buf_src.element_size() * 2) / 1e6
     bw = (buf_src.numel() * buf_src.element_size() * 2) / _best(
-        lambda: buf_dst.copy_(buf_src), dev_obj=dev_obj, it=it_bw, rep=3
+        lambda: buf_dst.copy_(buf_src), dev_obj=dev_obj, it=it_bw, rep=(5 if dev_type != "cpu" else 3)
     )
     del buf_src, buf_dst, x
 
@@ -340,6 +344,8 @@ def measure(dev: str | None = None, n: int | None = None) -> dict:
         "t": tau_eager,
         "tau_eager": tau_eager,
         "tau_graph": tau_graph,
+        "tau_graph_measured": tau_graph_measured,
+        "tau_graph_method": tau_graph_method,
     }
 
 

@@ -66,22 +66,30 @@ def fit_simple(pairs, gpu):
     return replace(gpu, t=tau), a0
 
 def fit_category(pairs, gpu):
-    """Non-negative least squares on per-category op counts.
+    """Non-negative least squares on per-category op counts (zero NumPy/SciPy required).
     Returns (costs dict, a0).  Requires >= 6 measured models to be meaningful."""
-    import numpy as np
-    A=[]; b=[]
+    import torch
+
+    rows = []
+    targets = []
     for a, tm in pairs:
         cnt = categorize(a["rec"])
-        A.append([1.0]+[cnt[c] for c in CATEGORIES])
-        b.append(float(tm - _base(a,gpu)))
-    A=np.array(A,float); b=np.array(b,float)
-    try:
-        from scipy.optimize import nnls
-        w,_ = nnls(A,b)
-    except Exception:
-        w = np.maximum(np.linalg.lstsq(A,b,rcond=None)[0], 0.0)
-    w = np.maximum(w, 0.0)
-    return dict(zip(CATEGORIES, w[1:])), float(w[0])
+        rows.append([1.0] + [float(cnt[c]) for c in CATEGORIES])
+        targets.append(float(tm - _base(a, gpu)))
+    a_mat = torch.tensor(rows, dtype=torch.float64)
+    b_vec = torch.tensor(targets, dtype=torch.float64)
+    sol = torch.linalg.lstsq(a_mat, b_vec).solution
+    w = torch.clamp(sol, min=0.0)
+    # Projected gradient refinement on 0.5 * ||A w - b||^2 with w >= 0
+    ata = a_mat.T @ a_mat
+    atb = a_mat.T @ b_vec
+    lip = float(torch.linalg.norm(ata, ord=2).item())
+    if lip > 0.0:
+        step = 1.0 / lip
+        for _ in range(250):
+            w = torch.clamp(w - step * (ata @ w - atb), min=0.0)
+    vals = [float(x) for x in w.tolist()]
+    return dict(zip(CATEGORIES, vals[1:])), vals[0]
 
 def predict_s(analysis, gpu, a0=0.0):
     return _base(analysis, gpu) + a0 + analysis["n_ops"]*gpu.t

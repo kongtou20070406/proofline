@@ -101,6 +101,7 @@ pip install "proofline[formal] @ git+https://github.com/kongtou20070406/prooflin
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | `rtx5090_measured` | NVIDIA `sm120` | 170 | 32 GB | 96 MB | 195.7 / 95.0 TF | 1,508 GB/s | **已实测** |
 | `rtx5090` | NVIDIA `sm120` | 170 | 32 GB | 96 MB | 209.5\* / 104.8 TF | 1,792 GB/s | 官方理论峰值 |
+| `apple_m4_pro_measured` | Apple `apple_m4` | 16 | 25.8 GB | 24 MB | 5.99 / 5.26 TF | 213.5 GB/s | **已实测**（[`profiles/apple-m4-pro.json`](profiles/apple-m4-pro.json)） |
 | `apple_m3_measured` | Apple `apple_m3` | 10 | 17.2 GB | 8 MB | 2.53 / 2.32 TF | 85.8 GB/s | **已实测**（[`profiles/apple-m3.json`](profiles/apple-m3.json)） |
 | `b200` | NVIDIA `sm100` | 148 | 192 GB | 128 MB | 2,250.0 / 80.0 TF | 8,000 GB/s | 官方参数·未实测待验证 |
 | `h100` | NVIDIA `sm90` | 132 | 80 GB | 50 MB | 989.4 / 67.0 TF | 3,350 GB/s | 官方参数·未实测待验证 |
@@ -108,11 +109,11 @@ pip install "proofline[formal] @ git+https://github.com/kongtou20070406/prooflin
 | `l4` / `t4` | NVIDIA `sm89` / `sm75` | 58 / 40 | 24 / 16 GB | 48 / 4 MB | 121 / 65 TF (BF16/FP16) | 300 / 320 GB/s | 官方参数·未实测待验证 |
 | `mi300x` / `mi325x` | AMD `cdna3` | 304 | 192 / 256 GB | 256 MB | 1,307.4 / 163.4 TF | 5,300 / 6,000 GB/s | 官方参数·未实测待验证 |
 | `tpu_v6e` / `tpu_v5p` | Google TPU | 2 / 8 MXUs | 31.25 / 95 GB | 64 / 128 MB | 918 / 459 TF (BF16) | 1,638 / 2,765 GB/s | 官方参数·未实测待验证 |
-| `m3_ultra` / `m4_max` | Apple Silicon | 80 / 40 | 512 / 128 GB | 96 / 48 MB | 64 / 34 TF (BF16) | 819 / 546 GB/s | 官方参数·未实测待验证 |
+| `m3_ultra` / `m4_max` | Apple Silicon | 80 / 40 | 512 / 128 GB | 96 / 48 MB | 28.3 / 16.6 TF (1:1 BF16/FP32) | 819 / 546 GB/s | 官方参数·未实测待验证 |
 
 > *\*RTX 5090 官方白皮书理论峰值（`sm120`，170 SM @ 2.41 GHz，512-bit 28 Gbps GDDR7 = 1,792 GB/s）：稠密 BF16/FP16 Tensor Core 在 FP32 累加下（PyTorch/cuBLAS 默认模式）为 **209.5 TF**（`rtx5090_measured` 实测达 195.7 TF = 93.4%，FP32 实测 95.0/104.8 TF = 90.6%，GDDR7 实测 1,508/1,792 GB/s = 84.2%）；在 FP16 累加或稠密 FP8 下为 **419.0 TF**（稠密 NVFP4 / 2:4 稀疏 FP8 为 `838.0 TF`）。*
 >
-> **实测状态说明：** 当前 `rtx5090_measured` 与 `apple_m3_measured`（[`profiles/apple-m3.json`](profiles/apple-m3.json)）已完成真实硬件标定，其余芯片均基于官方公开白皮书参数建模（**未实测，待实机验证**）。如果你手头有 H100、B200、MI300X 或 Apple Silicon 设备，跑一条 15 秒命令即可生成实测 JSON 档：
+> **实测状态说明：** 当前 `rtx5090_measured`、`apple_m4_pro_measured`（[`profiles/apple-m4-pro.json`](profiles/apple-m4-pro.json)）与 `apple_m3_measured`（[`profiles/apple-m3.json`](profiles/apple-m3.json)）已完成真实硬件标定，其余芯片均基于官方公开白皮书参数建模（**未实测，待实机验证**）。如果你手头有 H100、B200、MI300X 或 Apple Silicon 设备，跑一条 15 秒命令即可生成实测 JSON 档：
 
 ```bash
 python -m proofline.measure_machine --json
