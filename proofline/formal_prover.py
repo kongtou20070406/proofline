@@ -35,13 +35,12 @@ from .autodiff_bounds import ComputeDAG, evaluate_dag_bounds
 from .canonical import canonicalize_dag, evaluate_canonical_bounds
 from .devices import GPU
 from .graph_rewrites import RewriteGroup, enumerate_rewrite_candidates
+from .lean_utils import find_lean_bin as _find_lean_bin
+from .lean_utils import safe_lean_ident as _safe_ident
+from .lean_utils import write_and_verify_lean
 from .microarch import evaluate_microarch_dag, fuse_stage_dag, spill_bandwidth_bps
 
 _GIB = float(1024**3)
-
-
-def _find_lean_bin() -> str | None:
-    return os.environ.get("PROOFLINE_LEAN_BIN") or shutil.which("lean")
 
 
 def _r(val: float, scale: float = 1.0) -> Any:
@@ -274,13 +273,6 @@ def derive_symbolic_bounds(op_kind: str = "gemm") -> dict[str, Any]:
     raise ValueError(f"Unsupported symbolic op_kind={op_kind!r}")
 
 
-def _safe_ident(s: str) -> str:
-    clean = re.sub(r"[^A-Za-z0-9_]", "_", s)
-    if not clean or clean[0].isdigit():
-        clean = "inst_" + clean
-    return clean
-
-
 def emit_lean4_certificate(
     dag: ComputeDAG,
     device: GPU,
@@ -378,34 +370,17 @@ theorem witness_feasible : Exists (fun s : ValidSchedule => s.makespanNs = {t_st
 
 end {ns}
 """
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    with open(out_path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(lean_code)
-
-    out: dict[str, Any] = {
+    lv = write_and_verify_lean(lean_code, out_path, verify=verify)
+    return {
         "lean_file": out_path,
         "namespace": ns,
         "certified_ns": t_floor_ns,
         "witness_ns": t_star_ns,
         "binding": ev["binding"],
-        "verified": False,
-        "exit_code": None,
-        "stdout": "",
+        "verified": lv["verified"],
+        "exit_code": lv["exit_code"],
+        "stdout": lv["stdout"],
     }
-    if verify:
-        lean_bin = _find_lean_bin()
-        if not lean_bin:
-            out["stdout"] = "lean binary not found in PATH (set PROOFLINE_LEAN_BIN to verify locally)"
-            return out
-        res = subprocess.run(
-            [lean_bin, "-DwarningAsError=true", out_path],
-            capture_output=True,
-            text=True,
-        )
-        out["exit_code"] = res.returncode
-        out["stdout"] = (res.stdout + "\n" + res.stderr).strip()
-        out["verified"] = (res.returncode == 0)
-    return out
 
 
 def prove_microarch_bound_z3(
@@ -757,35 +732,18 @@ theorem rewrite_witness_feasible : Exists (fun s : ValidRewriteSchedule => s.mak
 
 end {ns}
 """
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    with open(out_path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(lean_code)
-
-    out: dict[str, Any] = {
+    lv = write_and_verify_lean(lean_code, out_path, verify=verify)
+    return {
         "lean_file": out_path,
         "namespace": ns,
         "certified_ns": t_floor_ns,
         "witness_ns": t_star_ns,
         "T_rewrite_floor_us": cert["T_rewrite_floor_us"],
         "prescriptions": cert["prescriptions"],
-        "verified": False,
-        "exit_code": None,
-        "stdout": "",
+        "verified": lv["verified"],
+        "exit_code": lv["exit_code"],
+        "stdout": lv["stdout"],
     }
-    if verify:
-        lean_bin = _find_lean_bin()
-        if not lean_bin:
-            out["stdout"] = "lean binary not found in PATH (set PROOFLINE_LEAN_BIN to verify locally)"
-            return out
-        res = subprocess.run(
-            [lean_bin, "-DwarningAsError=true", out_path],
-            capture_output=True,
-            text=True,
-        )
-        out["exit_code"] = res.returncode
-        out["stdout"] = (res.stdout + "\n" + res.stderr).strip()
-        out["verified"] = (res.returncode == 0)
-    return out
 
 
 def prove_canonical_bound_z3(
@@ -956,11 +914,8 @@ theorem certified_canonical_speed_limit (tr : ValidPersistentTrace) :
 
 end {ns}
 """
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    with open(out_path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(lean_code)
-
-    out: dict[str, Any] = {
+    lv = write_and_verify_lean(lean_code, out_path, verify=verify)
+    return {
         "lean_file": out_path,
         "namespace": ns,
         "certified_ns": t_certified_ns,
@@ -969,21 +924,7 @@ end {ns}
         "persistent_launches": s_persist,
         "T_canonical_abs_us": ev["T_canonical_abs_us"],
         "T_canonical_stage_us": ev["T_canonical_stage_us"],
-        "verified": False,
-        "exit_code": None,
-        "stdout": "",
+        "verified": lv["verified"],
+        "exit_code": lv["exit_code"],
+        "stdout": lv["stdout"],
     }
-    if verify:
-        lean_bin = _find_lean_bin()
-        if not lean_bin:
-            out["stdout"] = "lean binary not found in PATH (set PROOFLINE_LEAN_BIN to verify locally)"
-            return out
-        res = subprocess.run(
-            [lean_bin, "-DwarningAsError=true", out_path],
-            capture_output=True,
-            text=True,
-        )
-        out["exit_code"] = res.returncode
-        out["stdout"] = (res.stdout + "\n" + res.stderr).strip()
-        out["verified"] = (res.returncode == 0)
-    return out

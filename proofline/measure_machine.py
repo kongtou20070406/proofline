@@ -256,9 +256,32 @@ def _bench_stats(
     min_window_s: float = 0.0,
     max_it: int = 2000,
     use_cuda_events: bool = False,
+    use_triton_do_bench: bool = True,
 ) -> tuple[float, float, float]:
-    """Return `(best_per_call_s, median_per_call_s, spread_pct)` with optional adaptive window & CUDA Event timing."""
+    """Return `(best_per_call_s, median_per_call_s, spread_pct)` using `triton.testing.do_bench`
+    (with automatic CUDA L2 cache flushing) when available, falling back to CUDA Events or host timing."""
     d_obj = torch.device(dev_obj) if isinstance(dev_obj, str) else dev_obj
+    if (
+        use_cuda_events
+        and use_triton_do_bench
+        and d_obj.type == "cuda"
+        and HAS_TRITON
+        and hasattr(triton, "testing")
+        and hasattr(triton.testing, "do_bench")
+    ):
+        try:
+            rep_ms = max(50, int(round(max(min_window_s, 0.025) * 2000.0)))
+            with torch.cuda.device(d_obj):
+                res = triton.testing.do_bench(fn, warmup=25, rep=rep_ms, quantiles=(0.2, 0.5, 0.8))
+            if isinstance(res, (tuple, list)) and len(res) >= 3:
+                q20, q50, q80 = float(res[0]), float(res[1]), float(res[2])
+                best_s = max(q20 * 1e-3, 1e-12)
+                med_s = max(q50 * 1e-3, 1e-12)
+                spread_pct = 100.0 * max(0.0, q80 - q20) / max(q50, 1e-12)
+                return best_s, med_s, spread_pct
+        except Exception:
+            pass
+
     for _ in range(3):
         fn()
     _sync(d_obj)
@@ -473,7 +496,14 @@ def measure(dev: str | None = None, n: int | None = None) -> dict:
 
             g = _capture_cuda_graph_safe(dev_obj, _graph_chain_body)
             tau_graph = (
-                _bench_stats(lambda: g.replay(), dev_obj=dev_obj, it=500, rep=3, use_cuda_events=True)[0]
+                _bench_stats(
+                    lambda: g.replay(),
+                    dev_obj=dev_obj,
+                    it=500,
+                    rep=3,
+                    use_cuda_events=True,
+                    use_triton_do_bench=False,
+                )[0]
                 / float(chain_len)
             )
             del static_x, static_y, g
@@ -601,11 +631,18 @@ def measure(dev: str | None = None, n: int | None = None) -> dict:
         host_bw_gbs = (h_buf.numel() * h_buf.element_size() / t_h2d) / 1e9
         del h_buf, d_buf
 
+    timing_backend = (
+        "triton_do_bench_l2_flush"
+        if (dev_type == "cuda" and HAS_TRITON and hasattr(triton, "testing") and hasattr(triton.testing, "do_bench"))
+        else ("cuda_events" if dev_type == "cuda" else "host_perf_counter")
+    )
+
     return {
         "device_name": device_name,
         "device": device_name,
         "name": device_name,
         "backend": str(dev_obj),
+        "timing_backend": timing_backend,
         "vendor": vendor,
         "arch": arch,
         "sm_count": sm_count,

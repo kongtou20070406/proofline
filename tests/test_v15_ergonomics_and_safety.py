@@ -209,3 +209,44 @@ def test_diagnose_one_call_and_cudagraph_thread_local_warning() -> None:
     adv = advise_torch_graph(mod, (1, 8, 2048), GPU_PRESETS["rtx5090_measured"], dtype="bf16")
     l2_presc = [p for p in adv["prescriptions"] if p["category"] == "recurrent_l2_residency_and_cudagraph"]
     assert l2_presc and "thread_local" in l2_presc[0]["action"] and "pin_memory" in l2_presc[0]["action"]
+
+
+def test_unified_tracer_dedup_lean_utils_and_triton_do_bench() -> None:
+    import contextlib
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from proofline import measure_machine, phase_report
+    from proofline.lean_utils import safe_lean_ident
+
+    # 1. Unused legacy prototypes removed
+    for legacy in ("critpath.py", "scaling.py", "opzoo.py"):
+        assert not (ROOT / "proofline" / legacy).exists()
+
+    # 2. Shared Lean identifier helper works across modules
+    assert safe_lean_ident("5090-test block") == "M_5090_test_block"
+
+    # 3. `phase_report` runs through the unified `ComputeDAG` tracer
+    lin = nn.Sequential(nn.Linear(128, 128), nn.GELU(), nn.Linear(128, 128))
+    pr = phase_report(lin, (1, 64, 128), gpu=GPU_PRESETS["rtx5090_measured"], dtype="bf16")
+    assert pr["跟踪路径"] == "unified_dag"
+    assert pr["融合阶段数"] == 2
+
+    # 4. `_bench_stats` delegates to `triton.testing.do_bench` on CUDA when Triton is available
+    calls: list[dict] = []
+
+    def _fake_do_bench(fn, warmup=25, rep=100, quantiles=None):
+        calls.append({"warmup": warmup, "rep": rep, "quantiles": quantiles})
+        return [0.40, 0.50, 0.60]  # ms
+
+    fake_triton = SimpleNamespace(testing=SimpleNamespace(do_bench=_fake_do_bench))
+    with patch.object(measure_machine, "HAS_TRITON", True), patch.object(
+        measure_machine, "triton", fake_triton, create=True
+    ), patch.object(torch.cuda, "device", lambda _d: contextlib.nullcontext()):
+        best_s, med_s, spread = measure_machine._bench_stats(
+            lambda: None, dev_obj="cuda:0", use_cuda_events=True, min_window_s=0.025
+        )
+    assert len(calls) == 1
+    assert abs(best_s - 0.0004) < 1e-9
+    assert abs(med_s - 0.0005) < 1e-9
+    assert abs(spread - 40.0) < 1e-6

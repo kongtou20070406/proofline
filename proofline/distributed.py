@@ -1017,9 +1017,8 @@ def prove_distributed_step_z3(
     }
 
 
-def _safe_lean_ns(text: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", text)
-    return ("M_" + cleaned) if (not cleaned or cleaned[0].isdigit()) else cleaned
+from .lean_utils import safe_lean_ident as _safe_lean_ns
+from .lean_utils import write_and_verify_lean
 
 
 def _lean_certificate_source(report: dict[str, Any], model_name: str = "Model") -> tuple[str, int]:
@@ -1113,31 +1112,15 @@ def emit_distributed_lean4_certificate(
     report = analyze_distributed_module(model, example_input, gpu, strategy,
                                         interconnect=interconnect, dtype=dtype, phase=phase)
     source, certified_ns = _lean_certificate_source(report, model.__class__.__name__)
-    path = Path(out_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(source, encoding="utf-8")
-    result = {
-        "lean_file": str(path),
+    lv = write_and_verify_lean(source, out_path, verify=verify, timeout_s=60)
+    return {
+        "lean_file": str(Path(out_path)),
         "certified_ns": certified_ns,
         "T_step_floor_us": report["T_step_floor_us"],
-        "verified": False,
-        "exit_code": None,
-        "stdout": "",
+        "verified": lv["verified"],
+        "exit_code": lv["exit_code"],
+        "stdout": lv["stdout"],
     }
-    if verify:
-        from .formal_prover import _find_lean_bin
-
-        lean = _find_lean_bin()
-        if lean is None:
-            result["stdout"] = "lean binary not found in PATH"
-        else:
-            proc = subprocess.run(
-                [lean, "-DwarningAsError=true", str(path)],
-                capture_output=True, encoding="utf-8", errors="replace", timeout=60,
-            )
-            result.update(verified=proc.returncode == 0, exit_code=proc.returncode,
-                          stdout=(proc.stdout + "\n" + proc.stderr).strip())
-    return result
 
 
 

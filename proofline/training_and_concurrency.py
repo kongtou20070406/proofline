@@ -42,13 +42,10 @@ from .devices import GPU, GPU_PRESETS, dtype_bytes
 from .formal_prover import _find_lean_bin
 from .llm_moe import LLMConfig, LLMQuantSpec, analyze_llm_generation
 from .meter import _parse_dtype, analyze
+from .lean_utils import safe_lean_ident as _safe_id
+from .lean_utils import write_and_verify_lean
 from .microarch import _raw_unit_flops
 from .recurrent_and_gap import _scale_batch_spec
-
-
-def _safe_id(text: str) -> str:
-    s = re.sub(r"[^A-Za-z0-9_]", "_", text)
-    return ("M_" + s) if (not s or s[0].isdigit()) else s
 
 
 def _host_bw_gbs(device: GPU) -> float:
@@ -1046,27 +1043,14 @@ theorem concurrent_makespan_lower_bound (s : ValidConcurrentSchedule) :
 
 end {ns}
 """
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(lean_src)
-
-    res_out: dict[str, Any] = {
+    lv = write_and_verify_lean(lean_src, out_path, verify=verify)
+    return {
         "lean_file": out_path,
         "namespace": ns,
         "certified_ns": t_cert_ns,
         "T_concurrent_floor_us": rep["T_concurrent_floor_us"],
         "dominant_shared_bottleneck": rep["dominant_shared_bottleneck"],
-        "verified": False,
-        "exit_code": None,
-        "stdout": "",
+        "verified": lv["verified"],
+        "exit_code": lv["exit_code"],
+        "stdout": lv["stdout"],
     }
-    if verify:
-        lean_bin = _find_lean_bin()
-        if not lean_bin:
-            res_out["stdout"] = "lean binary not found in PATH"
-            return res_out
-        proc = subprocess.run([lean_bin, "-DwarningAsError=true", out_path], capture_output=True, text=True)
-        res_out["exit_code"] = proc.returncode
-        res_out["stdout"] = (proc.stdout + "\n" + proc.stderr).strip()
-        res_out["verified"] = proc.returncode == 0
-    return res_out

@@ -940,8 +940,8 @@ def trace_dynamic_module_bounds(
 # ---------------------------------------------------------------------------
 
 
-def _find_lean_bin() -> str | None:
-    return os.environ.get("PROOFLINE_LEAN_BIN") or shutil.which("lean")
+from .lean_utils import find_lean_bin as _find_lean_bin
+from .lean_utils import write_and_verify_lean
 
 
 def prove_moe_routing_bounds_z3(
@@ -1215,29 +1215,14 @@ theorem llm_e2e_trajectory_lower_bound
 
 end ProoflineCert
 """
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as fh:
-        fh.write(lean_src)
-
-    verified = False
-    lean_bin = _find_lean_bin()
-    if verify and lean_bin is not None:
-        proc = subprocess.run(
-            [lean_bin, "-DwarningAsError=true", out_path],
-            capture_output=True,
-            text=True,
-            timeout=45,
-            check=False,
-        )
-        verified = proc.returncode == 0
-
+    lv = write_and_verify_lean(lean_src, out_path, verify=verify, timeout_s=45)
     return {
         "out_path": out_path,
         "certified_e2e_ns": tot_ns,
         "prefill_ns": pre_ns,
         "decode_ns": dec_ns,
         "kv_read_bytes": kv_read_bytes,
-        "verified": verified,
+        "verified": lv["verified"],
     }
 
 

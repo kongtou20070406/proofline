@@ -733,350 +733,11 @@ def _interval_overlap_bytes(a_ivs: list[tuple[int, int]], b_ivs: list[tuple[int,
     return tot
 
 
-class CostMeter(TorchDispatchMode):
-    """Dynamic operator + fused-stage HBM traffic tracer on Fake/Meta tensors."""
+def CostMeter(*args: Any, **kwargs: Any):
+    """Unified FakeTensor/Meta tracer alias backed by `autodiff_bounds._DAGTraceMeter`."""
+    from .autodiff_bounds import _DAGTraceMeter
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.rec: dict[str, dict[str, int]] = {}
-        self.errors: list[tuple[str, str]] = []
-        self.n_ops = 0
-        self.n_kernels = 0
-        self.n_view_ops = 0
-
-        # Keep live references so Python never reuses tensor object IDs during trace.
-        self._live_tensors: list[torch.Tensor] = []
-        # id(tensor) -> (root_id, stage_id, nbytes)
-        self._tensor_info: dict[int, tuple[int, int | None, int]] = {}
-        self._tensor_range: dict[int, tuple[int, int] | None] = {}
-        self._tensor_view_sig: dict[int, tuple[Any, ...]] = {}
-        self._root_bytes: dict[int, int] = {}
-
-        # Per-stage stats
-        self.stage_flops: list[float] = []
-        self.stage_ext_read_bytes: list[int] = []
-        self.stage_kinds: list[str] = []
-        self.stage_serial_steps: list[float] = []
-        self.stage_bwd_ratios: list[float] = []
-        self._stage_read_roots: list[dict[int, int]] = []
-        self._stage_param_intervals: list[dict[int, list[tuple[int, int]]]] = []
-        self._stage_param_sigs: list[dict[int, dict[tuple[Any, ...], int]]] = []
-        self._stage_escaped: list[dict[int, int]] = []
-        self.external_inputs_seen: dict[int, int] = {}
-        self.param_root_ids: set[int] = set()
-        self.param_stage_reads: dict[int, int] = {}
-        self.linalg_panel_steps: int = 0
-        self.host_sync_ops: dict[str, int] = {}
-        self.custom_ops_used: dict[str, int] = {}
-        self.dynamic_ops_used: dict[str, int] = {}
-        self.auto_inferred_ops: dict[str, str] = {}
-
-    def register_parameters(self, model: torch.nn.Module) -> None:
-        for p in model.parameters():
-            if p is None:
-                continue
-            root_id, _, _ = self._register_external(p)
-            self.param_root_ids.add(root_id)
-
-    def _register_external(self, t: torch.Tensor) -> tuple[int, int | None, int]:
-        tid = id(t)
-        info = self._tensor_info.get(tid)
-        if info is not None:
-            return info
-        self._live_tensors.append(t)
-        nb = _tensor_nbytes(t)
-        info = (tid, None, nb)
-        self._tensor_info[tid] = info
-        self._tensor_range[tid] = (0, nb)
-        self._tensor_view_sig[tid] = (0, tuple(int(s) for s in t.shape), tuple(int(s) for s in t.stride()), int(t.element_size()))
-        self._root_bytes[tid] = nb
-        return info
-
-    def _record_external_read(
-        self,
-        sid: int,
-        root_id: int,
-        p_sid: int | None,
-        nb: int,
-        byte_range: tuple[int, int] | None = None,
-        view_sig: tuple[Any, ...] | None = None,
-    ) -> None:
-        if nb <= 0 or p_sid == sid:
-            return
-        max_nb = self._root_bytes.get(root_id, nb)
-        if root_id in self.param_root_ids and byte_range is not None:
-            prev_ivs = self._stage_param_intervals[sid].get(root_id, [])
-            new_ivs = _merge_byte_intervals([*prev_ivs, (max(0, byte_range[0]), min(max_nb, byte_range[1]))])
-            new_cov = min(max_nb, sum(e - s for s, e in new_ivs))
-            self._stage_param_intervals[sid][root_id] = new_ivs
-            already = self._stage_read_roots[sid].get(root_id, 0)
-            new_total = min(max_nb, max(already, new_cov))
-        else:
-            already = self._stage_read_roots[sid].get(root_id, 0)
-            new_total = min(max_nb, already + nb)
-            if root_id in self.param_root_ids and view_sig is not None:
-                sig_map = self._stage_param_sigs[sid].setdefault(root_id, {})
-                sig_map[view_sig] = max(sig_map.get(view_sig, 0), min(max_nb, nb))
-        delta = new_total - already
-        if delta > 0:
-            self._stage_read_roots[sid][root_id] = new_total
-            self.stage_ext_read_bytes[sid] += delta
-        if p_sid is None:
-            prev_ext = self.external_inputs_seen.get(root_id, 0)
-            self.external_inputs_seen[root_id] = max(prev_ext, new_total)
-        else:
-            # Mark producer stage output tensor as escaped so src stage counts HBM write once.
-            prev_w = self._stage_escaped[p_sid].get(root_id, 0)
-            self._stage_escaped[p_sid][root_id] = max(prev_w, min(max_nb, nb))
-
-    def mark_final_outputs(self, outputs: Any) -> int:
-        final_bytes = 0
-        seen_roots: dict[int, int] = {}
-        for t in _iter_tensors(outputs):
-            info = self._tensor_info.get(id(t))
-            if info is None:
-                if self.stage_flops:
-                    final_bytes += _tensor_nbytes(t)
-                continue
-            root_id, p_sid, nb = info
-            if p_sid is None:
-                continue
-            max_nb = self._root_bytes.get(root_id, nb)
-            prev_f = seen_roots.get(root_id, 0)
-            new_f = min(max_nb, prev_f + nb)
-            final_bytes += max(0, new_f - prev_f)
-            seen_roots[root_id] = new_f
-            prev_w = self._stage_escaped[p_sid].get(root_id, 0)
-            self._stage_escaped[p_sid][root_id] = max(prev_w, new_f)
-        return final_bytes
-
-    def compute_param_l2_reuse(self) -> tuple[list[int], int, int]:
-        """Return `(per_stage_l2_hit_bytes, unique_param_bytes_read, max_overlapping_reuse_stages)`."""
-        n_st = len(self.stage_flops)
-        stage_hits = [0] * n_st
-        cum_ivs: dict[int, list[tuple[int, int]]] = {}
-        cum_sigs: dict[int, dict[tuple[Any, ...], int]] = {}
-        overlap_stage_counts: dict[int, int] = {}
-
-        for sid in range(n_st):
-            hit_sid = 0
-            st_roots = self._stage_read_roots[sid]
-            st_ivs_map = self._stage_param_intervals[sid]
-            st_sig_map = self._stage_param_sigs[sid]
-            for rid, st_b in st_roots.items():
-                if rid not in self.param_root_ids or st_b <= 0:
-                    continue
-                ivs = st_ivs_map.get(rid)
-                if ivs:
-                    prev = cum_ivs.get(rid, [])
-                    ov = min(st_b, _interval_overlap_bytes(ivs, prev))
-                    if ov > 0:
-                        hit_sid += ov
-                        overlap_stage_counts[rid] = overlap_stage_counts.get(rid, 1) + 1
-                    elif rid not in overlap_stage_counts:
-                        overlap_stage_counts[rid] = 1
-                    cum_ivs[rid] = _merge_byte_intervals([*prev, *ivs])
-                else:
-                    sigs = st_sig_map.get(rid, {})
-                    prev_s = cum_sigs.setdefault(rid, {})
-                    ov_s = 0
-                    for sg, sb in sigs.items():
-                        if sg in prev_s:
-                            ov_s += min(sb, prev_s[sg])
-                        prev_s[sg] = max(prev_s.get(sg, 0), sb)
-                    ov_s = min(st_b, ov_s)
-                    if ov_s > 0:
-                        hit_sid += ov_s
-                        overlap_stage_counts[rid] = overlap_stage_counts.get(rid, 1) + 1
-                    elif rid not in overlap_stage_counts:
-                        overlap_stage_counts[rid] = 1
-            stage_hits[sid] = hit_sid
-
-        unique_param_bytes = 0
-        for rid in self.param_root_ids:
-            if rid in cum_ivs:
-                u_b = min(self._root_bytes.get(rid, 0), sum(e - s for s, e in cum_ivs[rid]))
-                self.external_inputs_seen[rid] = max(self.external_inputs_seen.get(rid, 0), u_b)
-                unique_param_bytes += u_b
-            elif rid in self.external_inputs_seen:
-                unique_param_bytes += self.external_inputs_seen[rid]
-
-        self.param_stage_reads = dict(overlap_stage_counts)
-        max_reuse = max(overlap_stage_counts.values(), default=1) if overlap_stage_counts else 0
-        return stage_hits, unique_param_bytes, max_reuse
-
-    def stages(self) -> list[tuple[float, int]]:
-        out: list[tuple[float, int]] = []
-        for sid in range(len(self.stage_flops)):
-            w = self.stage_flops[sid]
-            q_read = self.stage_ext_read_bytes[sid]
-            q_write = sum(self._stage_escaped[sid].values())
-            out.append((w, q_read + q_write))
-        return out
-
-    def record_custom_op(self, cost: CustomOpCost, in_tensors: list[torch.Tensor], out: Any) -> None:
-        self.n_ops += 1
-        self.n_kernels += int(cost.kernels)
-        if not cost.is_builtin_aten:
-            self.custom_ops_used[cost.name] = self.custom_ops_used.get(cost.name, 0) + 1
-
-        out_tensors = list(_iter_tensors(out))
-        in_infos = [self._register_external(t) for t in in_tensors]
-
-        if cost.kernels == 0:
-            self.n_view_ops += 1
-            if in_infos:
-                base_root, base_sid, _ = in_infos[0]
-                for ot in out_tensors:
-                    oid = id(ot)
-                    self._live_tensors.append(ot)
-                    self._tensor_info[oid] = (base_root, base_sid, _tensor_nbytes(ot))
-            return
-
-        q_read_raw = int(cost.bytes_read) if cost.bytes_read is not None else sum(_tensor_nbytes(t) for t in in_tensors)
-        q_write_raw = int(cost.bytes_write) if cost.bytes_write is not None else sum(_tensor_nbytes(t) for t in out_tensors)
-        op_key = f"aten.{cost.name}" if cost.is_builtin_aten else f"custom.{cost.name}"
-        r = self.rec.setdefault(op_key, {"count": 0, "flops": 0, "bytes": 0})
-        r["count"] += 1
-        r["flops"] += int(cost.flops_fwd)
-        r["bytes"] += int(q_read_raw + q_write_raw)
-
-        sid = len(self.stage_flops)
-        self.stage_flops.append(float(cost.flops_fwd))
-        self.stage_ext_read_bytes.append(0)
-        self.stage_kinds.append(cost.kind)
-        self.stage_serial_steps.append(max(1.0, float(cost.serial_steps)))
-        self.stage_bwd_ratios.append(max(1.0, float(cost.bwd_dx_ratio + cost.bwd_dw_ratio)))
-        self._stage_read_roots.append({})
-        self._stage_param_intervals.append({})
-        self._stage_param_sigs.append({})
-        self._stage_escaped.append({})
-
-        for idx_in, (root_id, p_sid, nb) in enumerate(in_infos):
-            t_in = in_tensors[idx_in] if idx_in < len(in_tensors) else None
-            b_rng = self._tensor_range.get(id(t_in)) if t_in is not None else None
-            v_sig = self._tensor_view_sig.get(id(t_in)) if t_in is not None else None
-            self._record_external_read(sid, root_id, p_sid, nb, byte_range=b_rng, view_sig=v_sig)
-        if cost.bytes_read is not None and self.stage_ext_read_bytes[sid] < int(cost.bytes_read):
-            self.stage_ext_read_bytes[sid] = int(cost.bytes_read)
-
-        for idx, ot in enumerate(out_tensors):
-            oid = id(ot)
-            self._live_tensors.append(ot)
-            nb = int(cost.bytes_write) if (cost.bytes_write is not None and idx == 0 and len(out_tensors) == 1) else _tensor_nbytes(ot)
-            self._tensor_info[oid] = (oid, sid, nb)
-            self._tensor_range[oid] = (0, nb)
-            self._root_bytes[oid] = nb
-
-    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        kwargs = kwargs or {}
-        if is_tracer_paused():
-            return func(*args, **kwargs)
-        name = str(func)
-        short = _short_op_name(name)
-        if short == "_linalg_check_errors":
-            self.host_sync_ops[short] = self.host_sync_ops.get(short, 0) + 1
-        out, handled_custom = _dispatch_or_auto_synthesize(self, func, name, short, args, kwargs)
-        if handled_custom:
-            return out
-        kind = _classify_op(name)
-        if kind == "prim":
-            return out
-
-        self.n_ops += 1
-        in_tensors = list(_iter_tensors((args, kwargs)))
-        out_tensors = list(_iter_tensors(out))
-        in_infos = [self._register_external(t) for t in in_tensors]
-
-        if kind == "view":
-            self.n_view_ops += 1
-            r = self.rec.setdefault(name, {"count": 0, "flops": 0, "bytes": 0})
-            r["count"] += 1
-            if in_infos:
-                base_root, base_sid, _ = in_infos[0]
-                base_max = self._root_bytes.get(base_root, 0)
-                for ot in out_tensors:
-                    oid = id(ot)
-                    self._live_tensors.append(ot)
-                    nb = _tensor_nbytes(ot)
-                    # Same storage root lets stage fusion deduplicate overlapping stencil slices
-                    # while capping split slices at base tensor bytes.
-                    self._tensor_info[oid] = (base_root, base_sid, min(nb, base_max) if base_max else nb)
-                    try:
-                        if in_tensors and self._tensor_range.get(id(in_tensors[0])) is not None and ot.is_contiguous():
-                            off_b = int(ot.storage_offset()) * int(ot.element_size())
-                            end_b = min(base_max, off_b + nb) if base_max else (off_b + nb)
-                            self._tensor_range[oid] = (off_b, end_b) if end_b >= off_b else None
-                        else:
-                            self._tensor_range[oid] = None
-                        self._tensor_view_sig[oid] = (
-                            int(ot.storage_offset()),
-                            tuple(int(s) for s in ot.shape),
-                            tuple(int(s) for s in ot.stride()),
-                            int(ot.element_size()),
-                        )
-                    except Exception:
-                        self._tensor_range[oid] = None
-            return out
-
-        self.n_kernels += 1
-        flops = _op_flops(name, kind, args, kwargs, out)
-        if kind == "embedding" and len(in_tensors) >= 2:
-            w_t, idx_t = in_tensors[0], in_tensors[1]
-            emb_dim = int(w_t.shape[-1]) if w_t.dim() >= 2 else 1
-            gathered_b = min(_tensor_nbytes(w_t), int(idx_t.numel()) * emb_dim * int(w_t.element_size()))
-            unfused_bytes = gathered_b + _tensor_nbytes(idx_t) + sum(_tensor_nbytes(t) for t in out_tensors)
-            in_infos = [(in_infos[0][0], in_infos[0][1], gathered_b), *in_infos[1:]]
-        elif kind == "scatter_atomic" and in_tensors:
-            out_primary = out_tensors[0] if out_tensors else None
-            _, unfused_bytes, _, _ = _scatter_domain_info(short, args, kwargs, in_tensors, out_primary)
-        else:
-            unfused_bytes = sum(_tensor_nbytes(t) for t in in_tensors) + sum(_tensor_nbytes(t) for t in out_tensors)
-        r = self.rec.setdefault(name, {"count": 0, "flops": 0, "bytes": 0})
-        r["count"] += 1
-        r["flops"] += flops
-        r["bytes"] += unfused_bytes
-
-        op_serial = 1.0
-        if kind == "linalg_decomp" and in_tensors and in_tensors[0].dim() >= 2:
-            p_dim = min(int(in_tensors[0].shape[-2]), int(in_tensors[0].shape[-1]))
-            self.linalg_panel_steps += p_dim
-
-        producer_sids = [p_sid for _, p_sid, _ in in_infos if p_sid is not None]
-        if kind == "pointwise" and producer_sids:
-            # Topological max producer prevents fused cycles across residual skip connections.
-            sid = max(producer_sids)
-        else:
-            sid = len(self.stage_flops)
-            self.stage_flops.append(0.0)
-            self.stage_ext_read_bytes.append(0)
-            self.stage_kinds.append(kind)
-            self.stage_serial_steps.append(op_serial)
-            self.stage_bwd_ratios.append(2.0)
-            self._stage_read_roots.append({})
-            self._stage_param_intervals.append({})
-            self._stage_param_sigs.append({})
-            self._stage_escaped.append({})
-
-        self.stage_flops[sid] += float(flops)
-        for idx_in, (root_id, p_sid, nb) in enumerate(in_infos):
-            t_in = in_tensors[idx_in] if idx_in < len(in_tensors) else None
-            b_rng = self._tensor_range.get(id(t_in)) if t_in is not None else None
-            if kind == "embedding" and idx_in == 0:
-                b_rng = None
-            v_sig = self._tensor_view_sig.get(id(t_in)) if t_in is not None else None
-            self._record_external_read(sid, root_id, p_sid, nb, byte_range=b_rng, view_sig=v_sig)
-
-        # Update tracking on outputs (for in-place ops like copy_, tag target as mutated stage output)
-        for ot in out_tensors:
-            oid = id(ot)
-            self._live_tensors.append(ot)
-            nb = _tensor_nbytes(ot)
-            self._tensor_info[oid] = (oid, sid, nb)
-            self._tensor_range[oid] = (0, nb)
-            self._root_bytes[oid] = nb
-
-        return out
+    return _DAGTraceMeter(*args, **kwargs)
 
 
 def analyze(
@@ -1090,52 +751,36 @@ def analyze(
     custom_modules: Mapping[Any, CustomModuleSpec] | Sequence[CustomModuleSpec] | None = None,
     enable_custom_ops: bool = True,
 ) -> dict[str, Any]:
-    """Trace model on FakeTensorMode/meta without mutating caller model."""
+    """Trace model once via the unified `ComputeDAG` tracer (zero VRAM, caller unmutated)."""
     del warmup
+    from .autodiff_bounds import dag_from_torch_module
+
     target_dtype = _parse_dtype(dtype)
-    m_trace = cast_module_for_meta(model, target_dtype)
-
-    fwd_error = None
-    cm = CostMeter()
-    out_val: Any = None
-    with meta_trace_guards(target_dtype), intercept_custom_ops(
-        m_trace, custom_ops=custom_ops, custom_modules=custom_modules, enabled=enable_custom_ops
-    ):
-        with FakeTensorMode(allow_non_fake_inputs=True):
-            cm.register_parameters(m_trace)
-            pos_in, kw_in = materialize_meta_inputs(input_shape, target_dtype)
-            with bind_active_tracer(cm), cm, torch.no_grad():
-                try:
-                    out_val = m_trace(*pos_in, **kw_in)
-                except Exception as exc:
-                    fwd_error = repr(exc)[:240]
-
-        if out_val is None and fwd_error is not None:
-            # Clean fallback in case custom module rejects FakeTensorMode nesting.
-            cm = CostMeter()
-            cm.register_parameters(m_trace)
-            fwd_error = None
-            pos_meta, kw_meta = materialize_meta_inputs(input_shape, target_dtype)
-            with bind_active_tracer(cm), cm, torch.no_grad():
-                try:
-                    out_val = m_trace(*pos_meta, **kw_meta)
-                except Exception as exc:
-                    fwd_error = repr(exc)[:240]
-
-    final_out_bytes = cm.mark_final_outputs(out_val)
-    stage_l2_hits, unique_param_bytes, max_param_reuse = cm.compute_param_l2_reuse()
-    stages = cm.stages()
-    per = cm.rec
-    n_ops = cm.n_ops
-    n_kernels = cm.n_kernels
-    serial_steps_list = cm.stage_serial_steps if len(cm.stage_serial_steps) == len(stages) else [1.0] * len(stages)
-    bwd_ratios_list = cm.stage_bwd_ratios if len(cm.stage_bwd_ratios) == len(stages) else [2.0] * len(stages)
+    dag = dag_from_torch_module(
+        model,
+        input_shape,
+        dtype=target_dtype,
+        gpu=gpu,
+        input_requires_grad=False,
+        custom_ops=custom_ops,
+        custom_modules=custom_modules,
+        enable_custom_ops=enable_custom_ops,
+    )
+    ss = dag.notes["stage_summary"]
+    fwd_error = dag.notes.get("trace_error")
+    stages = ss["stages"]
+    per = ss["rec"]
+    n_ops = int(ss["n_ops"])
+    n_kernels = int(ss["n_kernels"])
+    n_view_ops = int(ss["n_view_ops"])
+    serial_steps_list = ss["stage_serial_steps"] if len(ss["stage_serial_steps"]) == len(stages) else [1.0] * len(stages)
+    bwd_ratios_list = ss["stage_bwd_ratios"] if len(ss["stage_bwd_ratios"]) == len(stages) else [2.0] * len(stages)
     n_stages = max(1, len(stages)) if n_kernels > 0 else 0
 
     W_total = float(sum(w for w, _ in stages))
     Q_fused = float(sum(q for _, q in stages))
     Q_unfused = float(sum(v["bytes"] for v in per.values()))
-    Q_min_io = float(sum(cm.external_inputs_seen.values()) + final_out_bytes) if stages else 0.0
+    Q_min_io = float(ss["Q_min_io_bytes"])
 
     f_eff = float(gpu.peak_flops(target_dtype)) if hasattr(gpu, "peak_flops") else float(gpu.F)
     bw = float(gpu.BW)
@@ -1147,7 +792,6 @@ def analyze(
         if stages
         else 0.0
     )
-    # Lower bound on backward: ~2x compute (or custom adjoint ratio), ~2x traffic, at least same serial stage count.
     t_stage_bwd = (
         sum(
             max(b_ratio * w / f_eff, 2.0 * q / bw, s_step * tau_g)
@@ -1168,7 +812,6 @@ def analyze(
     t_no_fusion = max(t_compute, Q_unfused / bw, n_kernels * tau_g)
     t_eager = t_stage_fwd + n_kernels * tau_e
 
-    # Stage breakdown determines overall binding regime cleanly.
     stage_comp_tot = sum(w / f_eff for w, _ in stages)
     stage_mem_tot = sum(q / bw for _, q in stages)
     stage_ser_tot = sum(serial_steps_list) * tau_g if stages else 0.0
@@ -1178,15 +821,12 @@ def analyze(
     )[0]
     ai = W_total / max(Q_fused, 1.0)
 
-    # Exact byte-range parameter L2 cache reuse across stages (preserves T_abs_floor <= T_stage_l2 <= T_stage_fwd)
+    stage_l2_hits = ss["stage_l2_hits"]
+    unique_param_bytes = int(ss["unique_param_bytes"])
+    max_param_reuse = int(ss["max_param_reuse"])
     repeated_param_bytes = int(sum(stage_l2_hits))
-    max_stage_act_bytes = max(
-        (
-            max(0, q - sum(cm._stage_read_roots[sid].get(rid, 0) for rid in cm.param_root_ids))
-            for sid, (_, q) in enumerate(stages)
-        ),
-        default=0,
-    )
+    max_stage_act_bytes = int(ss["max_stage_act_bytes"])
+
     l2_cap = float(getattr(gpu, "sram_bytes", 0.0) or 0.0)
     l2_bw = float(getattr(gpu, "l2_bw_gbs", 0.0) or 0.0) * 1e9
     l2_recurrent_resident = bool(
@@ -1210,7 +850,7 @@ def analyze(
         "dtype": str(target_dtype).replace("torch.", ""),
         "n_ops": n_ops,
         "n_kernels": n_kernels,
-        "n_view_ops": cm.n_view_ops,
+        "n_view_ops": n_view_ops,
         "n_stages": n_stages,
         "W_GFLOP": W_total / 1e9,
         "Q_MB": Q_fused / 1e6,
@@ -1224,10 +864,10 @@ def analyze(
         "T_serial_us": t_serial * 1e6,
         "T_stage_fwd_us": t_stage_fwd * 1e6,
         "T_stage_l2_recurrent_us": t_stage_l2_rec * 1e6,
-        "max_param_reuse_steps": int(max_param_reuse),
+        "max_param_reuse_steps": max_param_reuse,
         "l2_recurrent_resident": l2_recurrent_resident,
         "repeated_param_MB": repeated_param_bytes / 1e6,
-        "host_sync_ops": dict(cm.host_sync_ops),
+        "host_sync_ops": dict(ss["host_sync_ops"]),
         "T_stage_train_us": t_stage_train * 1e6,
         "T_abs_floor_fwd_us": t_abs_floor_fwd * 1e6,
         "T_no_fusion_us": t_no_fusion * 1e6,
@@ -1235,10 +875,10 @@ def analyze(
         "T_eager_us": t_eager * 1e6,
         "fusion_gain_x": t_eager / max(t_stage_fwd, 1e-18),
         "top_ops": [(_short_op_name(k), v["count"]) for k, v in top],
-        "custom_ops_used": dict(cm.custom_ops_used),
-        "auto_inferred_ops": dict(cm.auto_inferred_ops),
-        "dynamic_ops_used": dict(cm.dynamic_ops_used),
-        "rec": {k: dict(v) for k, v in per.items()},
+        "custom_ops_used": dict(dag.notes.get("custom_ops_used", {})),
+        "auto_inferred_ops": dict(dag.notes.get("auto_inferred_ops", {})),
+        "dynamic_ops_used": dict(dag.notes.get("dynamic_ops_used", {})),
+        "rec": per,
         "stages": stages,
     }
     if not quiet:
@@ -1248,7 +888,7 @@ def analyze(
                 out["ok"],
                 out["dtype"],
                 n_kernels,
-                cm.n_view_ops,
+                n_view_ops,
                 n_stages,
                 out["W_GFLOP"],
                 out["Q_fused_MB"],
