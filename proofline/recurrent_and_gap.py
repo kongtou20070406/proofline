@@ -492,15 +492,29 @@ def profile_live_gap(
                 kw_g = _clone_meta_to_live(kw_meta, dev_obj, tdt)
                 m_g = copy.deepcopy(model).eval().to(device=dev_obj, dtype=tdt)
                 with torch.cuda.device(dev_obj):
+                    cap_stream = torch.cuda.Stream(device=dev_obj)
+                    cap_stream.wait_stream(torch.cuda.current_stream(dev_obj))
+                    with torch.cuda.stream(cap_stream):
+                        for _ in range(3):
+                            _ = m_g(*pos_g, **kw_g)
+                    torch.cuda.current_stream(dev_obj).wait_stream(cap_stream)
+                    _sync()
                     g = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(g):
+                    try:
+                        ctx = torch.cuda.graph(g, stream=cap_stream, capture_error_mode="thread_local")
+                    except TypeError:
+                        ctx = torch.cuda.graph(g, stream=cap_stream)
+                    with ctx:
                         _ = m_g(*pos_g, **kw_g)
                     _sync()
-                    t1 = time.perf_counter()
+                    ev_s = torch.cuda.Event(enable_timing=True)
+                    ev_e = torch.cuda.Event(enable_timing=True)
+                    ev_s.record()
                     for _ in range(iters * 2):
                         g.replay()
+                    ev_e.record()
                     _sync()
-                    t_graph_us = ((time.perf_counter() - t1) / max(1, iters * 2)) * 1e6
+                    t_graph_us = (float(ev_s.elapsed_time(ev_e)) * 1e3) / max(1, iters * 2)
                     cudagraph_ok = True
             except Exception as exc:
                 cudagraph_err = repr(exc)[:200]

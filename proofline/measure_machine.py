@@ -226,6 +226,28 @@ def _sync(dev_obj: torch.device | str) -> None:
         torch.mps.synchronize()
 
 
+def _capture_cuda_graph_safe(dev_obj: torch.device, body_fn) -> torch.cuda.CUDAGraph:
+    """Capture a CUDA Graph on a dedicated non-default stream with warmup & thread-local error mode."""
+    with torch.cuda.device(dev_obj):
+        cap_stream = torch.cuda.Stream(device=dev_obj)
+        cap_stream.wait_stream(torch.cuda.current_stream(dev_obj))
+        with torch.cuda.stream(cap_stream):
+            for _ in range(3):
+                body_fn()
+        torch.cuda.current_stream(dev_obj).wait_stream(cap_stream)
+        torch.cuda.synchronize(dev_obj)
+
+        g = torch.cuda.CUDAGraph()
+        try:
+            ctx = torch.cuda.graph(g, stream=cap_stream, capture_error_mode="thread_local")
+        except TypeError:
+            ctx = torch.cuda.graph(g, stream=cap_stream)
+        with ctx:
+            body_fn()
+        torch.cuda.synchronize(dev_obj)
+        return g
+
+
 def _bench_stats(
     fn,
     dev_obj: torch.device | str = "cpu",
@@ -233,11 +255,13 @@ def _bench_stats(
     rep: int = 3,
     min_window_s: float = 0.0,
     max_it: int = 2000,
+    use_cuda_events: bool = False,
 ) -> tuple[float, float, float]:
-    """Return `(best_per_call_s, median_per_call_s, spread_pct)` with optional adaptive window sizing."""
+    """Return `(best_per_call_s, median_per_call_s, spread_pct)` with optional adaptive window & CUDA Event timing."""
+    d_obj = torch.device(dev_obj) if isinstance(dev_obj, str) else dev_obj
     for _ in range(3):
         fn()
-    _sync(dev_obj)
+    _sync(d_obj)
 
     eff_it = max(1, int(it))
     if min_window_s > 0.0:
@@ -245,18 +269,31 @@ def _bench_stats(
         t_p0 = time.perf_counter()
         for _ in range(probe_it):
             fn()
-        _sync(dev_obj)
+        _sync(d_obj)
         per_call = max((time.perf_counter() - t_p0) / float(probe_it), 1e-7)
         if per_call * eff_it < min_window_s:
             eff_it = min(max_it, max(eff_it, int(math.ceil(min_window_s / per_call))))
 
     samples: list[float] = []
+    use_ev = bool(use_cuda_events and d_obj.type == "cuda")
     for _ in range(max(1, int(rep))):
-        t0 = time.perf_counter()
-        for _ in range(eff_it):
-            fn()
-        _sync(dev_obj)
-        samples.append(max((time.perf_counter() - t0) / float(eff_it), 1e-12))
+        if use_ev:
+            with torch.cuda.device(d_obj):
+                ev_s = torch.cuda.Event(enable_timing=True)
+                ev_e = torch.cuda.Event(enable_timing=True)
+                ev_s.record()
+                for _ in range(eff_it):
+                    fn()
+                ev_e.record()
+                torch.cuda.synchronize(d_obj)
+                elapsed_s = float(ev_s.elapsed_time(ev_e)) * 1e-3
+        else:
+            t0 = time.perf_counter()
+            for _ in range(eff_it):
+                fn()
+            _sync(d_obj)
+            elapsed_s = time.perf_counter() - t0
+        samples.append(max(elapsed_s / float(eff_it), 1e-12))
 
     best = min(samples)
     med = statistics.median(samples)
@@ -285,6 +322,7 @@ def _measure_sfu_peak_stats(dev_or_str: torch.device | str, it_bw: int, min_wind
                     it=max(16, it_bw * 2),
                     rep=5,
                     min_window_s=min_window_s,
+                    use_cuda_events=True,
                 )
             return (128.0 * sfu_n) / t_sfu, "triton_register_chain_128op", sp_pct
         except Exception:
@@ -312,15 +350,22 @@ def _measure_sfu_peak_stats(dev_or_str: torch.device | str, it_bw: int, min_wind
     s_in = torch.rand(sfu_n, device=dev_obj, dtype=torch.float32) * 0.8 + 0.1
     if dev_type == "cuda":
         with torch.cuda.device(dev_obj):
-            g_sfu = torch.cuda.CUDAGraph()
             s_out = torch.empty_like(s_in)
-            with torch.cuda.graph(g_sfu):
+
+            def _sfu_body() -> None:
                 v = s_in
                 for _ in range(16):
                     v = torch.rsqrt(torch.exp2(v))
                 s_out.copy_(v)
+
+            g_sfu = _capture_cuda_graph_safe(dev_obj, _sfu_body)
             t_sfu, _, sp_pct = _bench_stats(
-                lambda: g_sfu.replay(), dev_obj=dev_obj, it=max(10, it_bw * 2), rep=3, min_window_s=min_window_s
+                lambda: g_sfu.replay(),
+                dev_obj=dev_obj,
+                it=max(10, it_bw * 2),
+                rep=3,
+                min_window_s=min_window_s,
+                use_cuda_events=True,
             )
         return (32.0 * sfu_n) / t_sfu, "cudagraph_l2_unfused_chain_32op", sp_pct
 
@@ -340,7 +385,9 @@ def _measure_gemm_dtype(dev_obj: torch.device, n_dim: int, dt: torch.dtype, it_g
         b = torch.randn(n_dim, n_dim, device=dev_obj, dtype=dt)
         _ = a @ b
         _sync(dev_obj)
-        t_best, _, sp_pct = _bench_stats(lambda: a @ b, dev_obj=dev_obj, it=it_gemm, rep=3, min_window_s=min_window_s, max_it=256)
+        t_best, _, sp_pct = _bench_stats(
+            lambda: a @ b, dev_obj=dev_obj, it=it_gemm, rep=3, min_window_s=min_window_s, max_it=256, use_cuda_events=True
+        )
         del a, b
         return (2.0 * (n_dim**3)) / t_best, sp_pct
     except Exception:
@@ -414,16 +461,21 @@ def measure(dev: str | None = None, n: int | None = None) -> dict:
 
     if dev_type == "cuda":
         with torch.cuda.device(dev_obj):
-            g = torch.cuda.CUDAGraph()
             static_x = torch.ones(1024, device=dev_obj, dtype=torch.float32)
             static_y = torch.empty_like(static_x)
             chain_len = 64
-            with torch.cuda.graph(g):
+
+            def _graph_chain_body() -> None:
                 cur = static_x
                 for _ in range(chain_len):
                     cur = cur + 1.0
                 static_y.copy_(cur)
-            tau_graph = _best(lambda: g.replay(), dev_obj=dev_obj, it=500, rep=3) / float(chain_len)
+
+            g = _capture_cuda_graph_safe(dev_obj, _graph_chain_body)
+            tau_graph = (
+                _bench_stats(lambda: g.replay(), dev_obj=dev_obj, it=500, rep=3, use_cuda_events=True)[0]
+                / float(chain_len)
+            )
             del static_x, static_y, g
         tau_graph_measured = True
         tau_graph_method = "cudagraph_replay_64op"
@@ -500,6 +552,7 @@ def measure(dev: str | None = None, n: int | None = None) -> dict:
         it=it_bw,
         rep=(5 if dev_type != "cpu" else 3),
         min_window_s=min_win_s,
+        use_cuda_events=True,
     )
     bw_copy = copy_bytes / t_copy
 
@@ -517,6 +570,7 @@ def measure(dev: str | None = None, n: int | None = None) -> dict:
                 it=it_bw,
                 rep=5,
                 min_window_s=min_win_s,
+                use_cuda_events=True,
             )
             bw_add = triad_bytes / t_add
             if bw_add > bw_copy:

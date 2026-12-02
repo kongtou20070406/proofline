@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import copy
 import math
+import numbers
 from typing import Any, Mapping, Sequence
 
 import torch
@@ -603,6 +604,27 @@ def _op_flops(func_name: str, kind: str, args: tuple[Any, ...], kwargs: dict[str
             if short in _TRANSCENDENTAL_PW_OPS:
                 return int(4 * out_el)
             return int(out_el)
+
+        # Fallback to PyTorch's built-in `torch.utils.flop_counter.flop_registry` for newer ATen ops
+        # (e.g. `_scaled_mm`, `_grouped_mm`, `_scaled_grouped_mm`, `addbmm`, `_efficient_attention_forward`).
+        if short not in _ZERO_FLOP_PW_OPS:
+            try:
+                from torch.utils._pytree import tree_map
+                from torch.utils.flop_counter import flop_registry
+
+                pkt = getattr(torch.ops.aten, short, None)
+                flop_fn = flop_registry.get(pkt) if pkt is not None else None
+                if flop_fn is not None:
+                    _to_sh = lambda x: x.shape if torch.is_tensor(x) else x
+                    res_f = flop_fn(
+                        *tree_map(_to_sh, args),
+                        **tree_map(_to_sh, kwargs),
+                        out_val=tree_map(_to_sh, out),
+                    )
+                    if isinstance(res_f, (int, float)) and res_f > 0:
+                        return int(res_f)
+            except Exception:
+                pass
     except Exception:
         return 0
     return 0
@@ -1281,16 +1303,30 @@ def compare_models(
         r_row["sort_val"] = float(r[sort_key])
         rows.append(r_row)
 
-    rows.sort(key=lambda x: x["sort_val"])
-    best = max(rows[0]["sort_val"], 1e-12) if rows else 1.0
+    rows.sort(key=lambda x: (not bool(x.get("ok", True)), x["sort_val"]))
+    ok_vals = [r["sort_val"] for r in rows if r.get("ok", True)]
+    best = max(ok_vals[0], 1e-12) if ok_vals else (max(rows[0]["sort_val"], 1e-12) if rows else 1.0)
     for r in rows:
-        r["vs_best"] = r["sort_val"] / best
+        r["vs_best"] = (r["sort_val"] / best) if r.get("ok", True) else float("nan")
     return rows
+
+
+def _format_input_spec(spec: Any) -> str:
+    if torch.is_tensor(spec):
+        dt = str(spec.dtype).replace("torch.", "")
+        return f"{tuple(spec.shape)}:{dt}"
+    if isinstance(spec, Mapping):
+        return "{" + ", ".join(f"{k}={_format_input_spec(v)}" for k, v in spec.items()) + "}"
+    if isinstance(spec, (tuple, list)):
+        if spec and all(isinstance(x, numbers.Integral) and not isinstance(x, bool) for x in spec):
+            return str(tuple(int(x) for x in spec))
+        return "(" + ", ".join(_format_input_spec(v) for v in spec) + ")"
+    return str(spec)
 
 
 def print_compare(
     models: dict[str, torch.nn.Module] | list[torch.nn.Module] | tuple[torch.nn.Module, ...],
-    input_shape: tuple[int, ...],
+    input_shape: Any,
     gpu: Any,
     names: list[str] | None = None,
     use: str = "stage_fwd",
@@ -1299,22 +1335,24 @@ def print_compare(
 ) -> list[dict[str, Any]]:
     rows = compare_models(models, input_shape, gpu, names=names, use=use, dtype=dtype)
     dt_str = str(_parse_dtype(dtype)).replace("torch.", "")
+    col_w = min(36, max(16, max((len(str(r["name"])) for r in rows), default=16)))
     print(gpu)
-    print("input %s | dtype=%s | ranked by T_%s (lower = faster floor)" % (input_shape, dt_str, use))
+    print("input %s | dtype=%s | ranked by T_%s (lower = faster floor)" % (_format_input_spec(input_shape), dt_str, use))
     print()
     if phase == "forward":
-        hdr = "%-16s %10s %10s %7s %7s %8s %9s %7s %8s"
+        hdr = f"%-{col_w}s %10s %10s %7s %7s %8s %9s %7s %8s"
         print(hdr % ("model", "T_fwd(us)", "T_eag(us)", "vsBest", "stages", "W(GF)", "Q_f(MB)", "AI", "binding"))
-        print("-" * 92)
+        print("-" * (col_w + 76))
         for r in rows:
             mark = "" if r["ok"] else " *"
+            vs_str = ("%6.2fx" % r["vs_best"]) if r["ok"] else "   ERR "
             print(
-                "%-16s %10.1f %10.1f %6.2fx %7d %8.3f %9.2f %7.1f %8s%s"
+                f"%-{col_w}s %10.1f %10.1f %7s %7d %8.3f %9.2f %7.1f %8s%s"
                 % (
-                    r["name"][:16],
+                    r["name"][:col_w],
                     r["T_stage_fwd_us"],
                     r["T_eager_us"],
-                    r["vs_best"],
+                    vs_str,
                     r["n_stages"],
                     r["W_GFLOP"],
                     r["Q_fused_MB"],
@@ -1324,19 +1362,20 @@ def print_compare(
                 )
             )
     else:
-        hdr = "%-16s %10s %10s %10s %7s %7s %8s %9s %8s"
+        hdr = f"%-{col_w}s %10s %10s %10s %7s %7s %8s %9s %8s"
         print(hdr % ("model", "T_fwd(us)", "T_trn(us)", "T_eag(us)", "vsBest", "stages", "W(GF)", "Q_f(MB)", "binding"))
-        print("-" * 96)
+        print("-" * (col_w + 80))
         for r in rows:
             mark = "" if r["ok"] else " *"
+            vs_str = ("%6.2fx" % r["vs_best"]) if r["ok"] else "   ERR "
             print(
-                "%-16s %10.1f %10.1f %10.1f %6.2fx %7d %8.3f %9.2f %8s%s"
+                f"%-{col_w}s %10.1f %10.1f %10.1f %7s %7d %8.3f %9.2f %8s%s"
                 % (
-                    r["name"][:16],
+                    r["name"][:col_w],
                     r["T_stage_fwd_us"],
                     r["T_stage_train_us"],
                     r["T_eager_us"],
-                    r["vs_best"],
+                    vs_str,
                     r["n_stages"],
                     r["W_GFLOP"],
                     r["Q_fused_MB"],
@@ -1344,6 +1383,9 @@ def print_compare(
                     mark,
                 )
             )
-    if any(not r["ok"] for r in rows):
-        print("\n* trace partially failed (unsupported op during meta/FakeTensor trace)")
+    failed = [r for r in rows if not r["ok"]]
+    if failed:
+        print("\n* trace failed on %d model(s):" % len(failed))
+        for r in failed:
+            print("  - %s: %s" % (r["name"], r.get("error") or "unsupported op during meta/FakeTensor trace"))
     return rows

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "proofline"
-version = "1.4.1"
+version = "1.5.0"
 description = "Zero-GPU PyTorch Roofline profiler with machine-checked latency-bound certificates (Z3 + Lean 4) under an explicit idealized scheduling model."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -44,6 +44,9 @@ Issues = "https://github.com/kongtou20070406/proofline/issues"
 
 [tool.setuptools.packages.find]
 include = ["proofline*"]
+
+[tool.setuptools.package-data]
+proofline = ["profiles/*.json"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

@@ -291,8 +291,9 @@ def advise_torch_graph(
                     saved_l2_us,
                     True,
                     f"Capture the {m_rep['max_param_reuse_steps']}-step weight-shared rollout inside `torch.cuda.CUDAGraph` "
-                    f"so shared weights stay resident in the {device.sram_bytes / 1e6:.0f} MB L2 cache across steps instead of "
-                    f"paying Python dispatch and cold HBM reload overhead.",
+                    f"(on a dedicated stream with `capture_error_mode='thread_local'`; disable background `DataLoader(pin_memory=True)` "
+                    f"during capture) so shared weights stay resident in the {device.sram_bytes / 1e6:.0f} MB L2 cache across steps "
+                    f"instead of paying Python dispatch and cold HBM reload overhead.",
                     {
                         "reuse_steps": m_rep["max_param_reuse_steps"],
                         "reused_param_MB": round(float(m_rep["repeated_param_MB"]), 3),
@@ -726,3 +727,116 @@ def print_graph_advice(report: dict[str, Any]) -> None:
             f"     Target : {p['target']}\n"
             f"     Action : {p['action']}"
         )
+
+
+def _resolve_gpu_arg(gpu: GPU | str | None) -> GPU:
+    if isinstance(gpu, GPU):
+        return gpu
+    if gpu is None or str(gpu).strip().lower() == "auto":
+        # Match local hardware name to a preset when available, without running a slow benchmark
+        try:
+            if torch.cuda.is_available():
+                nm = torch.cuda.get_device_name(0).lower()
+                for token, key in (
+                    ("b200", "b200"),
+                    ("h100", "h100"),
+                    ("a100", "a100"),
+                    ("5090", "rtx5090_measured"),
+                    ("4090", "rtx4090"),
+                    ("mi325", "mi325x"),
+                    ("mi300", "mi300x"),
+                    ("l4", "l4"),
+                    ("t4", "t4"),
+                ):
+                    if token in nm:
+                        return GPU_PRESETS[key]
+            elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                from .measure_machine import _detect_apple_silicon_chip
+
+                chip = _detect_apple_silicon_chip().lower()
+                if "m3" in chip and "ultra" in chip:
+                    return GPU_PRESETS["m3_ultra"]
+                if "m4" in chip and "max" in chip:
+                    return GPU_PRESETS["m4_max"]
+                if "m4" in chip and "pro" in chip:
+                    return GPU_PRESETS["apple_m4_pro_measured"]
+                if "m3" in chip:
+                    return GPU_PRESETS["apple_m3_measured"]
+                return GPU_PRESETS["apple_m4_pro_measured"]
+        except Exception:
+            pass
+        return GPU_PRESETS["rtx5090_measured"]
+
+    key = str(gpu).strip()
+    if key in GPU_PRESETS:
+        return GPU_PRESETS[key]
+    if key.endswith(".json") or os.path.isfile(key):
+        from .calibrate import load_profile
+
+        g_prof, _, _ = load_profile(key)
+        return g_prof
+    bundled = os.path.join(os.path.dirname(__file__), "profiles", key if key.endswith(".json") else f"{key}.json")
+    if os.path.isfile(bundled):
+        from .calibrate import load_profile
+
+        g_prof, _, _ = load_profile(bundled)
+        return g_prof
+    raise ValueError(f"Unknown GPU preset or profile path: {gpu!r}")
+
+
+def diagnose(
+    model: nn.Module,
+    example_input: Any,
+    gpu: GPU | str | None = "auto",
+    *,
+    dtype: Any = "bf16",
+    phase: str = "fwd",
+    quiet: bool = False,
+) -> dict[str, Any]:
+    """One-call zero-GPU diagnosis combining roofline bounds, 5-wall microarch check, and top graph advice."""
+    from .microarch import microarch_report
+
+    device = _resolve_gpu_arg(gpu)
+    m_rep = analyze(model, example_input, device, quiet=True, dtype=dtype)
+    if not m_rep["ok"]:
+        out_err = {"ok": False, "error": m_rep["error"], "device": device.name, "roofline": m_rep}
+        if not quiet:
+            print(f"[Proofline Diagnose] FAILED on {model.__class__.__name__}: {m_rep['error']}")
+        return out_err
+
+    u_phase = "fwd" if phase in ("fwd", "forward", "both") else "train"
+    u_rep = microarch_report(model, example_input, gpu=device, dtype=str(dtype), phase=u_phase)
+    adv_rep = advise_torch_graph(model, example_input, gpu=device, dtype=str(dtype))
+
+    summary = {
+        "ok": True,
+        "model": model.__class__.__name__,
+        "device": device.name,
+        "dtype": m_rep["dtype"],
+        "T_stage_fwd_us": round(float(m_rep["T_stage_fwd_us"]), 3),
+        "T_stage_train_us": round(float(m_rep["T_stage_train_us"]), 3),
+        "T_eager_us": round(float(m_rep["T_eager_us"]), 3),
+        "T_microarch_floor_us": round(float(u_rep["T_microarch_floor_us"]), 3),
+        "binding": m_rep["binding"],
+        "dominant_wall": u_rep["dominant_wall"],
+        "wave_efficiency": round(float(u_rep["wave_efficiency"]), 4),
+        "fits_in_vram": bool(u_rep["fits_in_vram"]),
+        "required_mem_GiB": round(float(u_rep["required_mem_gb"]), 3),
+        "usable_vram_GiB": round(float(u_rep["usable_vram_gb"]), 3),
+        "top_prescriptions": adv_rep["prescriptions"][:5],
+        "roofline": m_rep,
+        "microarch": u_rep,
+        "advice": adv_rep,
+    }
+    if not quiet:
+        print(
+            f"[Proofline Diagnose] {summary['model']} on {device.name} ({summary['dtype']})\n"
+            f"  Roofline : T_fwd={summary['T_stage_fwd_us']:.2f} us | T_train={summary['T_stage_train_us']:.2f} us | "
+            f"T_eager={summary['T_eager_us']:.2f} us | binding={summary['binding']}\n"
+            f"  Microarch: T_uArch={summary['T_microarch_floor_us']:.2f} us | wall={summary['dominant_wall']} | "
+            f"WaveEff={summary['wave_efficiency']*100:.1f}% | VRAM={summary['required_mem_GiB']:.3f}/{summary['usable_vram_GiB']:.2f} GiB "
+            f"({'fit' if summary['fits_in_vram'] else 'OVERFLOW'})"
+        )
+        for p in summary["top_prescriptions"][:3]:
+            print(f"  #{p['rank']} [{p['category']}] (-{p['saved_us']:.1f} us): {p['action']}")
+    return summary

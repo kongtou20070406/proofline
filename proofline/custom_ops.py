@@ -301,44 +301,78 @@ def materialize_meta_inputs(input_spec: Any, target_dtype: torch.dtype) -> tuple
 
 
 def cast_module_for_meta(model: nn.Module, target_dtype: torch.dtype) -> nn.Module:
-    """Deep-copy a module onto meta device while preserving complex and integer dtypes safely.
+    """Zero-copy deep-copy of a module onto `meta` while preserving weight tying, complex, and integer dtypes.
 
-    Unlike a blanket `model.to(device="meta", dtype=target_dtype)`, this helper:
-    - Converts real floating-point parameters/buffers to `target_dtype`;
-    - Preserves complex parameters/buffers in `complex128` (for fp64) or `complex64`
-      (avoiding PyTorch's incomplete `ComplexHalf` meta kernels and never stripping imaginary parts);
-    - Preserves integer/boolean index buffers untouched.
+    Pre-populates `deepcopy`'s memo table with zero-byte `meta` clones of every parameter,
+    buffer, and direct tensor attribute BEFORE copying the module tree, so:
+    - Real CPU/GPU weights are NEVER duplicated in RAM (0-byte clone even for 70B+ models);
+    - Weight tying (`lm_head.weight is embed.weight`) is preserved identically;
+    - Real floating-point tensors convert to `target_dtype`, complex stays `complex64`/`complex128`,
+      and integer/boolean index tensors stay untouched.
     """
     m_src = getattr(model, "_orig_mod", model)
-    try:
-        m_copy = copy.deepcopy(model).eval()
-    except Exception:
-        m_copy = copy.deepcopy(m_src).eval()
     complex_target = torch.complex128 if target_dtype == torch.float64 else torch.complex64
+
+    def _target_dt(t: torch.Tensor) -> torch.dtype:
+        if t.is_complex():
+            return complex_target
+        if t.is_floating_point():
+            return target_dtype
+        return t.dtype
+
+    memo: dict[int, Any] = {}
+
+    def _prime_meta(obj: Any) -> None:
+        if torch.is_tensor(obj):
+            tid = id(obj)
+            if tid in memo:
+                return
+            meta_t = torch.empty(obj.shape, device="meta", dtype=_target_dt(obj))
+            memo[tid] = nn.Parameter(meta_t, requires_grad=obj.requires_grad) if isinstance(obj, nn.Parameter) else meta_t
+        elif isinstance(obj, (tuple, list)):
+            for item in obj:
+                if torch.is_tensor(item):
+                    _prime_meta(item)
+        elif isinstance(obj, dict):
+            for item in obj.values():
+                if torch.is_tensor(item):
+                    _prime_meta(item)
+
+    for mod in m_src.modules():
+        for p in mod._parameters.values():
+            if p is not None:
+                _prime_meta(p)
+        for b in mod._buffers.values():
+            if b is not None:
+                _prime_meta(b)
+        for val in mod.__dict__.values():
+            if torch.is_tensor(val) or isinstance(val, (tuple, list, dict)):
+                _prime_meta(val)
+
+    try:
+        m_copy = copy.deepcopy(m_src, memo).eval()
+    except Exception:
+        try:
+            m_copy = copy.deepcopy(model, memo).eval()
+        except Exception:
+            m_copy = copy.deepcopy(model).eval()
 
     try:
         for mod in m_copy.modules():
             for k, p in list(mod._parameters.items()):
                 if p is None:
                     continue
-                if p.is_complex():
-                    dt = complex_target
-                elif p.is_floating_point():
-                    dt = target_dtype
-                else:
-                    dt = p.dtype
-                new_t = torch.empty(p.shape, device="meta", dtype=dt)
-                mod._parameters[k] = nn.Parameter(new_t, requires_grad=p.requires_grad)
+                dt = _target_dt(p)
+                if p.device.type != "meta" or p.dtype != dt:
+                    mod._parameters[k] = nn.Parameter(
+                        torch.empty(p.shape, device="meta", dtype=dt), requires_grad=p.requires_grad
+                    )
             for k, b in list(mod._buffers.items()):
                 if b is None:
                     continue
-                if b.is_complex():
-                    dt = complex_target
-                elif b.is_floating_point():
-                    dt = target_dtype
-                else:
-                    dt = b.dtype
-                mod._buffers[k] = torch.empty(b.shape, device="meta", dtype=dt)
+                dt = _target_dt(b)
+                if b.device.type != "meta" or b.dtype != dt:
+                    mod._buffers[k] = torch.empty(b.shape, device="meta", dtype=dt)
             w_param = mod._parameters.get("weight")
             if w_param is not None and w_param.is_floating_point():
                 def _align_in_dtype(m: nn.Module, inputs: tuple[Any, ...]) -> tuple[Any, ...] | None:
@@ -357,7 +391,7 @@ def cast_module_for_meta(model: nn.Module, target_dtype: torch.dtype) -> nn.Modu
         return m_copy
     except Exception:
         try:
-            return copy.deepcopy(model).eval().to(device="meta", dtype=target_dtype)
+            return copy.deepcopy(m_src, memo).eval().to(device="meta", dtype=target_dtype)
         except Exception:
             return copy.deepcopy(model).eval()
 

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-__version__ = "1.4.1"
+__version__ = "1.5.0"
 
 from .advisor import (
     GraphPrescription,
     advise_gguf_graph,
     advise_torch_graph,
+    diagnose,
     print_graph_advice,
 )
 from .autodiff_bounds import (
@@ -120,6 +121,7 @@ __all__ = [
     "GraphPrescription",
     "advise_torch_graph",
     "advise_gguf_graph",
+    "diagnose",
     "print_graph_advice",
     "analyze_recurrent_rollout",
     "sweep_2d_phase_surface",

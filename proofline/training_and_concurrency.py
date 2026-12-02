@@ -747,7 +747,11 @@ def analyze_training_saturation(
     prescriptions: list[dict[str, Any]] = []
     compile_save_us = max(0.0, (t_fwd_bwd_eager_s - (t_fwd_fused_s + t_bwd_fused_s)) * 1e6)
     if compile_save_us > 5.0:
-        graph_note = "" if is_unified else " (and `CUDAGraph` if static shapes)"
+        graph_note = (
+            ""
+            if is_unified
+            else " (and `CUDAGraph` with `capture_error_mode='thread_local'` if static shapes; keep `DataLoader(pin_memory=False)` during capture to avoid multi-thread capture errors)"
+        )
         prescriptions.append(
             {
                 "action": "torch_compile_and_cudagraph",

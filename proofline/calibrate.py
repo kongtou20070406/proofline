@@ -80,28 +80,44 @@ def fit_simple(pairs, gpu):
 
 
 def fit_category(pairs, gpu):
-    """Non-negative least squares on per-category op counts (zero NumPy/SciPy required).
+    """Non-negative least squares on per-category op counts.
+    Uses exact `scipy.optimize.nnls` when SciPy is installed, falling back to pure-PyTorch
+    FISTA-accelerated projected gradient (zero NumPy/SciPy required).
     Returns (costs dict, a0).  Requires >= 6 measured models to be meaningful."""
-    import torch
-
     rows = []
     targets = []
     for a, tm in pairs:
         cnt = categorize(a["rec"])
         rows.append([1.0] + [float(cnt[c]) for c in CATEGORIES])
         targets.append(float(tm - _base(a, gpu)))
+    try:
+        from scipy.optimize import nnls
+
+        w_np, _ = nnls(rows, targets)
+        vals = [float(x) for x in w_np.tolist()]
+        return dict(zip(CATEGORIES, vals[1:])), vals[0]
+    except Exception:
+        pass
+
+    import torch
+
     a_mat = torch.tensor(rows, dtype=torch.float64)
     b_vec = torch.tensor(targets, dtype=torch.float64)
     sol = torch.linalg.lstsq(a_mat, b_vec).solution
     w = torch.clamp(sol, min=0.0)
-    # Projected gradient refinement on 0.5 * ||A w - b||^2 with w >= 0
+    # FISTA-accelerated projected gradient on 0.5 * ||A w - b||^2 with w >= 0
     ata = a_mat.T @ a_mat
     atb = a_mat.T @ b_vec
     lip = float(torch.linalg.norm(ata, ord=2).item())
     if lip > 0.0:
         step = 1.0 / lip
-        for _ in range(250):
-            w = torch.clamp(w - step * (ata @ w - atb), min=0.0)
+        y = w.clone()
+        t_k = 1.0
+        for _ in range(300):
+            w_next = torch.clamp(y - step * (ata @ y - atb), min=0.0)
+            t_next = 0.5 * (1.0 + (1.0 + 4.0 * t_k * t_k) ** 0.5)
+            y = w_next + ((t_k - 1.0) / t_next) * (w_next - w)
+            w, t_k = w_next, t_next
     vals = [float(x) for x in w.tolist()]
     return dict(zip(CATEGORIES, vals[1:])), vals[0]
 

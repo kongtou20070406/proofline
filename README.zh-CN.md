@@ -29,13 +29,15 @@ python -m proofline.cli \
 RTX5090-measured: 195.7 TF(bf16) / 95.0 TF(fp32), 1508 GB/s, L2 96 MB, 0.93 us graph / 10.32 us eager
 input (1, 256, 512) | dtype=bfloat16 | ranked by T_stage_fwd (lower = faster floor)
 
-model             T_fwd(us)  T_trn(us)  T_eag(us)  vsBest  stages    W(GF)   Q_f(MB)  binding
-------------------------------------------------------------------------------------------------
-mlp_block               6.4       18.4       58.0   1.00x       3    1.077      7.60  compute
-transformer_bloc       21.2       58.0      289.5   3.30x      13    1.752     23.86   memory
+model              T_fwd(us)  T_trn(us)  T_eag(us)  vsBest  stages    W(GF)   Q_f(MB)  binding
+-------------------------------------------------------------------------------------------------
+mlp_block                6.4       18.4       58.0   1.00x       3    1.077      7.60  compute
+transformer_block       21.2       58.0      289.5   3.30x      13    1.752     23.86   memory
 [Z3] mlp_block        T_abs=33.43us binding=memory proven=True core=['global_hbm_and_sram_io_ceiling', 'claim_beating_lower_bound']
 [Z3] transformer_block T_abs=86.13us binding=memory proven=True core=['claim_beating_lower_bound', 'global_hbm_and_sram_io_ceiling']
 ```
+
+命令行同时支持带参零内存模型实例化（`--model "torch.nn:Linear(512, 2048)"`）、多输入与整数索引张量（`--input "1,512:long"` 或 `--input "obs=1,40;act=1,24,6"`）、大模型与 MoE 分层卸载预设（`--llm qwen3.8-flash-next --moe-offload`）以及全局 `--json` 机器输出；Python 侧也提供了一键诊断入口 `proofline.diagnose(model, example_input, gpu="auto")`。
 
 Python 调用：
 
