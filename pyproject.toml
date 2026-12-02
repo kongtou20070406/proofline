@@ -47,3 +47,6 @@ include = ["proofline*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
+filterwarnings = [
+    "ignore:Failed to initialize NumPy:UserWarning",
+]

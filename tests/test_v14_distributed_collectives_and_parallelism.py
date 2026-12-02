@@ -232,9 +232,22 @@ def test_optimal_parallelism_recommender_and_formal_proofs(tmp_path: Path) -> No
 
 
 def test_adversarial_edge_cases_and_core_only_imports(tmp_path: Path) -> None:
+    import numbers
     import subprocess
     import sys
-    import numpy as np
+
+    class _NonBuiltinInt64:
+        def __init__(self, v: int) -> None:
+            self._v = int(v)
+
+        def __int__(self) -> int:
+            return self._v
+
+        def __index__(self) -> int:
+            return self._v
+
+    numbers.Integral.register(_NonBuiltinInt64)
+    assert isinstance(_NonBuiltinInt64(4), numbers.Integral) and not isinstance(_NonBuiltinInt64(4), int)
 
     gpu_5090 = GPU_PRESETS["rtx5090_measured"]
 
@@ -246,7 +259,7 @@ def test_adversarial_edge_cases_and_core_only_imports(tmp_path: Path) -> None:
     v_z3 = analyze_distributed_module(one_lin, (8, 512), gpu_5090, ParallelStrategy(dp=4, zero_stage=3))["vram_static_per_gpu_GiB"]
     assert v_z3 < v_z2 < v_z1 < v_ddp
 
-    # 2. nn.Sequential ConvNet (no GEMM, no ModuleList): supports PP=4 & non-divisible global_batch_size=6 & np.int64!
+    # 2. nn.Sequential ConvNet (no GEMM, no ModuleList): supports PP=4 & non-divisible global_batch_size=6 & non-builtin Integral!
     cnn = nn.Sequential(
         nn.Conv2d(32, 32, 3, padding=1),
         nn.Conv2d(32, 32, 3, padding=1),
@@ -254,11 +267,11 @@ def test_adversarial_edge_cases_and_core_only_imports(tmp_path: Path) -> None:
         nn.Conv2d(32, 32, 3, padding=1),
     )
     rec_cnn = recommend_optimal_parallelism(
-        world_size=np.int64(4),
+        world_size=_NonBuiltinInt64(4),
         gpu=gpu_5090,
         model=cnn,
-        example_input=(np.int64(6), 32, 32, 32),
-        global_batch_size=np.int64(6),
+        example_input=(_NonBuiltinInt64(6), 32, 32, 32),
+        global_batch_size=_NonBuiltinInt64(6),
         phase="train",
     )
     assert rec_cnn["best"] is not None
@@ -284,9 +297,9 @@ def test_adversarial_edge_cases_and_core_only_imports(tmp_path: Path) -> None:
     if lean_bin:
         assert cert_id["verified"] is True
 
-    # 5. Core-only `import proofline` (with z3 & sympy blocked) MUST succeed cleanly
+    # 5. Core-only `import proofline` (with numpy, z3 & sympy blocked) MUST succeed cleanly
     code = (
-        "import sys; sys.modules['z3'] = None; sys.modules['sympy'] = None; "
+        "import sys; sys.modules['numpy'] = None; sys.modules['z3'] = None; sys.modules['sympy'] = None; "
         "import proofline; assert hasattr(proofline, 'recommend_optimal_parallelism')"
     )
     proc = subprocess.run([sys.executable, "-E", "-s", "-X", "utf8", "-B", "-c", code], capture_output=True, text=True)
