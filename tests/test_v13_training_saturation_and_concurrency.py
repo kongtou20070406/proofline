@@ -124,6 +124,7 @@ def test_concurrent_heterogeneous_overlap_l2_and_vram_cliffs_z3_and_lean4(tmp_pa
     assert abs(hom["T_concurrent_floor_us"] - hom["T_serial_queue_us"]) < 1e-2
 
     # 3. Shared-weight single-process forward batching vs multi-process weight duplication
+    gib = float(1024**3)
     job_llm = ConcurrentWorkloadSpec(
         name="SharedLLMDecode",
         dtype="bf16",
@@ -132,15 +133,15 @@ def test_concurrent_heterogeneous_overlap_l2_and_vram_cliffs_z3_and_lean4(tmp_pa
         W_tc_flops=1.0e9,
         Q_hbm_cold_bytes=15.5e9,
         Q_shared_weight_bytes=15.0e9,
-        peak_vram_bytes=16.0e9,
-        shared_static_vram_bytes=15.0e9,
+        peak_vram_bytes=16.0 * gib,
+        shared_static_vram_bytes=15.0 * gib,
         T_crit_solo_s=15.5e9 / gpu.BW,
         n_kernels=64,
     )
     mp_llm = analyze_concurrent_workloads([job_llm, job_llm], gpu, mode="multiprocess")
     pk_llm = analyze_concurrent_workloads([job_llm, job_llm], gpu, mode="shared_process_packed")
-    # Multi-process overflows 32 GB VRAM (16+16+0.3 > 30.4 GiB usable -> triggers PCIe spill!)
-    # whereas shared-process keeps weights once (15 + 1 + 1 = 17 GB) and shares HBM weight read!
+    # Multi-process overflows 32 GiB VRAM (16+16+0.29 > 30.5 GiB usable -> triggers PCIe spill!)
+    # whereas shared-process keeps weights once (15 + 1 + 1 = 17 GiB) and shares HBM weight read!
     assert mp_llm["vram_spill_cliff_triggered"] is True
     assert mp_llm["slower_than_serial"] is True
     assert pk_llm["vram_spill_cliff_triggered"] is False

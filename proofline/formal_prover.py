@@ -35,7 +35,9 @@ from .autodiff_bounds import ComputeDAG, evaluate_dag_bounds
 from .canonical import canonicalize_dag, evaluate_canonical_bounds
 from .devices import GPU
 from .graph_rewrites import RewriteGroup, enumerate_rewrite_candidates
-from .microarch import evaluate_microarch_dag, fuse_stage_dag
+from .microarch import evaluate_microarch_dag, fuse_stage_dag, spill_bandwidth_bps
+
+_GIB = float(1024**3)
 
 
 def _find_lean_bin() -> str | None:
@@ -413,18 +415,20 @@ def prove_microarch_bound_z3(
     eps_rel: float = 1e-6,
     kv_cache_gb: float = 0.0,
 ) -> dict[str, Any]:
-    """Formally certify all 5 microarchitecture physical walls via Z3 SMT from per-stage conservation."""
+    """Formally certify all 5 microarchitecture walls via Z3 SMT from per-stage conservation."""
+    if z3 is None:
+        raise ImportError("z3-solver is required for prove_microarch_bound_z3 (`pip install proofline[formal]`).")
+    _assert_certifiable_dag(dag)
     fused = fuse_stage_dag(dag)
     rep = evaluate_microarch_dag(fused, device, phase=phase, kv_cache_gb=kv_cache_gb)
     t_floor_us = float(rep["T_microarch_floor_us"])
 
-    scale = 1.0 if phase in ("fwd", "forward") else 3.0
     eff_dt = rep["dtype"]
     f_tc_per_us = float(device.peak_flops(eff_dt)) / 1e6
     f_alu_per_us = float(device.peak_flops("fp32")) / 1e6
     f_sfu_per_us = float(device.sfu_flops()) / 1e6
     mem_bw_per_us = float(device.l2_bw_gbs * 1e9 if (rep["l2_resident"] and device.l2_bw_gbs) else device.BW) / 1e6
-    host_bw_per_us = float(device.host_bw_gbs) * 1e9 / 1e6
+    host_bw_per_us = spill_bandwidth_bps(device) / 1e6
 
     solver = z3.Solver()
     solver.set(unsat_core=True)
@@ -465,8 +469,8 @@ def prove_microarch_bound_z3(
     solver.assert_and_track(T_uarch >= _r(rep["T_sync_and_serial_us"]), "wall4_sync_and_serial_ceiling")
 
     # Wall 5: Pigeonhole VRAM Capacity Overflow (spill = max(0, req - usable_vram); transfer <= host_bw * T)
-    req_bytes = float(rep["required_mem_gb"]) * 1e9
-    usable_bytes = float(rep["usable_vram_gb"]) * 1e9
+    req_bytes = float(rep["required_mem_gb"]) * _GIB
+    usable_bytes = float(rep["usable_vram_gb"]) * _GIB
     transfer_factor = 1.0 if phase in ("fwd", "forward") else 2.0
     spill_var = z3.Real("vram_spill_bytes")
     solver.assert_and_track(spill_var >= 0, "non_negative_spill")
@@ -782,98 +786,6 @@ end {ns}
         out["stdout"] = (res.stdout + "\n" + res.stderr).strip()
         out["verified"] = (res.returncode == 0)
     return out
-
-
-def prove_microarch_bound_z3(
-    dag: ComputeDAG,
-    device: GPU,
-    phase: str = "fwd",
-    eps_rel: float = 1e-6,
-    kv_cache_gb: float = 0.0,
-) -> dict[str, Any]:
-    """Formally certify all 5 microarchitecture physical walls via Z3 SMT from per-stage conservation."""
-    fused = fuse_stage_dag(dag)
-    rep = evaluate_microarch_dag(fused, device, phase=phase, kv_cache_gb=kv_cache_gb)
-    t_floor_us = float(rep["T_microarch_floor_us"])
-
-    scale = 1.0 if phase in ("fwd", "forward") else 3.0
-    eff_dt = rep["dtype"]
-    f_tc_per_us = float(device.peak_flops(eff_dt)) / 1e6
-    f_alu_per_us = float(device.peak_flops("fp32")) / 1e6
-    f_sfu_per_us = float(device.sfu_flops()) / 1e6
-    mem_bw_per_us = float(device.l2_bw_gbs * 1e9 if (rep["l2_resident"] and device.l2_bw_gbs) else device.BW) / 1e6
-    host_bw_per_us = float(device.host_bw_gbs) * 1e9 / 1e6
-
-    solver = z3.Solver()
-    solver.set(unsat_core=True)
-    T_uarch = z3.Real("T_microarch_us")
-    solver.assert_and_track(T_uarch >= 0, "non_negative_makespan")
-
-    # Per-unit conservation across stages (never pre-asserting T >= precomputed_T)
-    w_tc_tot = float(rep["W_tc_GFLOP"]) * 1e9
-    w_alu_tot = float(rep["W_alu_GFLOP"]) * 1e9
-    w_sfu_tot = float(rep["W_sfu_GFLOP"]) * 1e9
-
-    w_tc_var = z3.Real("w_tc_total_flops")
-    w_alu_var = z3.Real("w_alu_total_flops")
-    w_sfu_var = z3.Real("w_sfu_total_flops")
-    solver.assert_and_track(w_tc_var >= _r(w_tc_tot), "compulsory_tc_work")
-    solver.assert_and_track(w_alu_var >= _r(w_alu_tot), "compulsory_alu_work")
-    solver.assert_and_track(w_sfu_var >= _r(w_sfu_tot), "compulsory_sfu_work")
-
-    # Wall 1: SM wave quantization / TPU MXU systolic padding (encoded via effective wave-inflated TC work)
-    w_wave_equiv = float(rep["T_wave_compute_us"]) * f_tc_per_us
-    w_wave_var = z3.Real("w_wave_equiv_flops")
-    solver.assert_and_track(w_wave_var >= w_tc_var, "wave_ge_raw_tc")
-    solver.assert_and_track(w_wave_var >= _r(w_wave_equiv), "compulsory_wave_quantized_work")
-    solver.assert_and_track(w_wave_var <= _r(f_tc_per_us) * T_uarch, "wall1_sm_wave_quantization")
-
-    # Wall 2: Three-unit execution roofs
-    solver.assert_and_track(w_tc_var <= _r(f_tc_per_us) * T_uarch, "wall2_three_unit_tensor_core")
-    solver.assert_and_track(w_alu_var <= _r(f_alu_per_us) * T_uarch, "wall2_three_unit_alu")
-    solver.assert_and_track(w_sfu_var <= _r(f_sfu_per_us) * T_uarch, "wall2_three_unit_sfu")
-
-    # Wall 3: Three-level memory conservation (Q_bytes <= BW * T)
-    q_bytes = float(rep["T_mem_us"]) * mem_bw_per_us
-    q_var = z3.Real("q_mem_total_bytes")
-    solver.assert_and_track(q_var >= _r(q_bytes), "compulsory_three_level_io")
-    solver.assert_and_track(q_var <= _r(mem_bw_per_us) * T_uarch, "wall3_memory_roof")
-
-    # Wall 4: Inter-SM Grid Sync vs Cluster DSM + Serial Launch Ceiling
-    solver.assert_and_track(T_uarch >= _r(rep["T_sync_and_serial_us"]), "wall4_sync_and_serial_ceiling")
-
-    # Wall 5: Pigeonhole VRAM Capacity Overflow (spill = max(0, req - usable_vram); transfer <= host_bw * T)
-    req_bytes = float(rep["required_mem_gb"]) * 1e9
-    usable_bytes = float(rep["usable_vram_gb"]) * 1e9
-    transfer_factor = 1.0 if phase in ("fwd", "forward") else 2.0
-    spill_var = z3.Real("vram_spill_bytes")
-    solver.assert_and_track(spill_var >= 0, "non_negative_spill")
-    solver.assert_and_track(spill_var >= _r(req_bytes - usable_bytes), "pigeonhole_vram_overflow")
-    solver.assert_and_track(_r(transfer_factor) * spill_var <= _r(host_bw_per_us) * T_uarch, "offload_pigeonhole_ceiling")
-
-    strict_target = max(t_floor_us * (1.0 - eps_rel), 0.0)
-    solver.push()
-    if t_floor_us > 0.0:
-        solver.assert_and_track(T_uarch < _r(strict_target), "claim_beating_microarch_floor")
-        ref_res = solver.check()
-        core = [str(x) for x in solver.unsat_core()] if ref_res == z3.unsat else []
-    else:
-        ref_res = z3.unsat
-        core = ["zero_cost_graph"]
-    solver.pop()
-
-    solver.push()
-    solver.assert_and_track(T_uarch <= _r(t_floor_us * (1.0 + 1e-6)), "tight_upper_witness")
-    sat_res = solver.check()
-    solver.pop()
-
-    return {
-        **rep,
-        "z3_refutation_unsat": (ref_res == z3.unsat),
-        "z3_tight_witness_sat": (sat_res == z3.sat),
-        "proven": (ref_res == z3.unsat) and (sat_res == z3.sat),
-        "unsat_core": core,
-    }
 
 
 def prove_canonical_bound_z3(

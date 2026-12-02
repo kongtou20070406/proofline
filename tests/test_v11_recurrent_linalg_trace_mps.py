@@ -29,16 +29,18 @@ from proofline import measure_machine
 
 def test_measure_machine_mps_sysctl_and_register_sfu() -> None:
     def _fake_check_output(cmd, *args, **kwargs):
+        if cmd[0] == "ioreg":
+            return '  "gpu-core-count" = 40\n'
         if cmd[:2] == ["sysctl", "-n"] and cmd[2] == "machdep.cpu.brand_string":
             return "Apple M4 Max\n"
         if cmd[:2] == ["sysctl", "-n"] and cmd[2] == "hw.memsize":
-            return str(128 * (10**9)) + "\n"
+            return str(128 * (1024**3)) + "\n"
         raise RuntimeError("unexpected cmd")
 
     with patch.object(measure_machine.sys, "platform", "darwin"), patch.object(
         measure_machine.subprocess, "check_output", side_effect=_fake_check_output
     ):
-        assert measure_machine._detect_apple_silicon_chip() == "Apple M4 Max"
+        assert measure_machine._detect_apple_silicon_chip() == "Apple M4 Max (40-core GPU)"
         assert abs(measure_machine._detect_host_ram_gb() - 128.0) < 1e-6
 
     # Verify register-chained SFU fixed-point recurrence is numerically bounded and non-NaN

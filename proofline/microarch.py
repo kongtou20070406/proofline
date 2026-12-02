@@ -23,6 +23,46 @@ import torch
 from .autodiff_bounds import ComputeDAG, OpNode, dag_from_torch_module, evaluate_dag_bounds
 from .devices import GPU, GPU_PRESETS, _dtype_key, dtype_bytes
 
+_GIB = float(1024**3)
+_ROW_LOCAL_REDUCE_TOKENS = (
+    "layer_norm",
+    "rms_norm",
+    "group_norm",
+    "instance_norm",
+    "softmax",
+    "log_softmax",
+)
+
+
+def spill_bandwidth_bps(device: GPU) -> float:
+    """Effective memory-overflow backing bandwidth [B/s]: PCIe/C2C on discrete GPUs, NVMe swap on unified RAM."""
+    hbw = max(float(device.host_bw_gbs) * 1e9, 1.0)
+    if getattr(device, "unified_memory", False):
+        return min(hbw, 7.0e9)
+    return hbw
+
+
+def _requires_intra_stage_sync(node: OpNode, device: GPU, b_elem: int, onchip_sm_bytes: float, stage_ws: float) -> bool:
+    """Return True only when a stage needs an intra-kernel cross-SM/cluster barrier beyond normal stream launch ordering."""
+    low = node.name.lower()
+    if node.kind in ("ssm_scan", "fft", "linalg_decomp"):
+        return stage_ws > onchip_sm_bytes
+    if node.kind == "reduce":
+        if any(tok in low for tok in _ROW_LOCAL_REDUCE_TOKENS):
+            # Per-row / per-channel norms & softmax stay inside one CTA unless a single row exceeds SMEM
+            act_in = float(node.attrs.get("act_in_bytes", 0.0))
+            out_b = float(node.attrs.get("out_bytes", 0.0))
+            if out_b >= 0.5 * act_in:
+                return False
+        return stage_ws > onchip_sm_bytes
+    if node.kind == "gemm" and "k" in node.attrs:
+        n_sm = max(1, int(device.sm_count))
+        n_cta = _estimate_stage_ctas(node, device, b_elem)
+        # Skinny split-K GEMM reduces partial K tiles across CTAs when tile grid under-fills half the GPU
+        if n_cta < max(1, n_sm // 2) and int(node.attrs.get("k", 0) or 0) >= 4096:
+            return True
+    return False
+
 _POINTWISE_FUSIBLE_OPS = {
     "relu", "relu_", "leaky_relu", "gelu", "silu", "sigmoid", "tanh", "exp",
     "log", "sqrt", "rsqrt", "neg", "abs", "pow", "clamp", "where", "masked_fill",
@@ -384,12 +424,13 @@ def evaluate_microarch_dag(
         if stage_ws <= 0.0:
             stage_ws = max(float(node.Q_fwd), float(node.Q_hk_fwd))
 
-        if stage_ws > cluster_cap_bytes or node.kind == "reduce":
-            grid_sync_stages += 1
-            t_sync_us += float(device.tau_grid_sync_us) * (1.0 if scale == 1.0 else 2.0)
-        elif stage_ws > onchip_sm_bytes and device.cluster_max_sms > 1:
-            cluster_dsm_stages += 1
-            t_sync_us += float(device.tau_cluster_sync_us) * (1.0 if scale == 1.0 else 2.0)
+        if _requires_intra_stage_sync(node, device, b_elem, onchip_sm_bytes, stage_ws):
+            if stage_ws > cluster_cap_bytes or int(device.cluster_max_sms) <= 1:
+                grid_sync_stages += 1
+                t_sync_us += float(device.tau_grid_sync_us) * (1.0 if scale == 1.0 else 2.0)
+            elif stage_ws > onchip_sm_bytes:
+                cluster_dsm_stages += 1
+                t_sync_us += float(device.tau_cluster_sync_us) * (1.0 if scale == 1.0 else 2.0)
 
     wave_efficiency = (weighted_eta_num / weighted_eta_den) if weighted_eta_den > 0.0 else 1.0
 
@@ -424,13 +465,13 @@ def evaluate_microarch_dag(
         float(fused.input_bytes) + float(fused.output_bytes),
         max((float(n.act_save_bytes) for n in fused.nodes), default=0.0),
     )
-    kv_bytes = max(0.0, float(kv_cache_gb)) * 1e9
+    kv_bytes = max(0.0, float(kv_cache_gb)) * _GIB
     if phase in ("fwd", "forward"):
         required_mem_bytes = unique_param_bytes + kv_bytes + peak_act_bytes
     else:
         required_mem_bytes = unique_param_bytes * 4.0 + kv_bytes + peak_act_bytes
 
-    usable_vram_bytes = max(float(device.vram_gb) * 1e9 * 0.90, 1.0)
+    usable_vram_bytes = max(device.usable_vram_bytes(frac_cap=0.90), 1.0)
     if required_mem_bytes <= usable_vram_bytes:
         fits_in_vram = True
         spill_bytes = 0.0
@@ -441,7 +482,7 @@ def evaluate_microarch_dag(
         fits_in_vram = False
         spill_bytes = required_mem_bytes - usable_vram_bytes
         transfer_bytes = spill_bytes if phase in ("fwd", "forward") else 2.0 * spill_bytes
-        host_bw_bps = max(float(device.host_bw_gbs) * 1e9, 1.0)
+        host_bw_bps = spill_bandwidth_bps(device)
         t_offload_us = (transfer_bytes / host_bw_bps) * 1e6
         min_chips_no_offload = int(math.ceil(required_mem_bytes / usable_vram_bytes))
         ic_bw_bps = max(
@@ -456,13 +497,14 @@ def evaluate_microarch_dag(
         )
         t_multichip_comm_us = (comm_bytes / ic_bw_bps) * 1e6
 
+    sync_wall_key = "grid_sync" if t_sync_us > 0.0 else "serial"
     walls = {
         "wave_compute": t_wave_compute_us,
         "tensor_core": t_tc_us,
         "alu": t_alu_us,
         "sfu": t_sfu_us,
         "memory": t_mem_hbm_us,
-        "grid_sync": t_sync_and_serial_us,
+        sync_wall_key: t_sync_and_serial_us,
         "pcie_offload": t_offload_us,
     }
     dominant_wall = max(walls, key=walls.get)
@@ -470,11 +512,18 @@ def evaluate_microarch_dag(
 
     advice: list[str] = []
     if not fits_in_vram:
-        advice.append(
-            f"VRAM overflow ({required_mem_bytes/1e9:.2f} GB > {usable_vram_bytes/1e9:.2f} GB usable on "
-            f"{device.vram_gb:.1f} GB); host offload adds {t_offload_us/1e3:.2f} ms/step or shard across "
-            f">={min_chips_no_offload} chips (interconnect comm ~{t_multichip_comm_us:.1f} us)."
-        )
+        if getattr(device, "unified_memory", False):
+            advice.append(
+                f"Unified memory overflow ({required_mem_bytes/_GIB:.2f} GiB > {usable_vram_bytes/_GIB:.2f} GiB usable on "
+                f"{device.vram_gb:.1f} GiB); NVMe swap adds {t_offload_us/1e3:.2f} ms/step or shard across "
+                f">={min_chips_no_offload} nodes."
+            )
+        else:
+            advice.append(
+                f"VRAM overflow ({required_mem_bytes/_GIB:.2f} GiB > {usable_vram_bytes/_GIB:.2f} GiB usable on "
+                f"{device.vram_gb:.1f} GiB); host offload adds {t_offload_us/1e3:.2f} ms/step or shard across "
+                f">={min_chips_no_offload} chips (interconnect comm ~{t_multichip_comm_us:.1f} us)."
+            )
     if wave_efficiency < 0.75:
         advice.append(
             f"SM wave quantization efficiency={wave_efficiency:.2f} on {n_sm} SMs; "
@@ -521,10 +570,10 @@ def evaluate_microarch_dag(
         "T_offload_us": t_offload_us,
         "T_multichip_comm_us": t_multichip_comm_us,
         "vram_gb": float(device.vram_gb),
-        "usable_vram_gb": usable_vram_bytes / 1e9,
-        "required_mem_gb": required_mem_bytes / 1e9,
+        "usable_vram_gb": usable_vram_bytes / _GIB,
+        "required_mem_gb": required_mem_bytes / _GIB,
         "fits_in_vram": fits_in_vram,
-        "spill_gb": spill_bytes / 1e9,
+        "spill_gb": spill_bytes / _GIB,
         "min_chips_no_offload": min_chips_no_offload,
         "dominant_wall": dominant_wall,
         "wave_efficiency": wave_efficiency,
@@ -586,9 +635,15 @@ def compare_hardware(
                 gpu_list.append(item)
             else:
                 key = str(item).strip()
-                if key not in GPU_PRESETS:
+                if key in GPU_PRESETS:
+                    gpu_list.append(GPU_PRESETS[key])
+                elif key.endswith(".json"):
+                    from .calibrate import load_profile
+
+                    prof_gpu, _, _ = load_profile(key)
+                    gpu_list.append(prof_gpu)
+                else:
                     raise ValueError(f"Unknown GPU preset {key!r}")
-                gpu_list.append(GPU_PRESETS[key])
 
     rows: list[dict[str, Any]] = []
     for dev in gpu_list:

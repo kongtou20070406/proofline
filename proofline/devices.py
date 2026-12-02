@@ -96,9 +96,22 @@ class GPU:
     vendor: str = "nvidia"
     mxu_dim: int = 0
     vram_gb: float = 80.0
+    usable_vram_gb: float | None = None
     host_bw_gbs: float = 56.0
     interconnect_bw_gbs: float = 0.0
     unified_memory: bool = False
+
+    def vram_bytes(self) -> float:
+        """Total device (or unified) memory capacity in bytes (`vram_gb` is binary GiB)."""
+        return float(self.vram_gb) * float(1024**3)
+
+    def usable_vram_bytes(self, reserve_gib: float = 0.0, frac_cap: float = 1.0) -> float:
+        """Allocatable memory in bytes after OS/wired-memory cap (`usable_vram_gb`) and `reserve_gib`."""
+        gib = float(1024**3)
+        cap_b = self.vram_bytes() * float(frac_cap)
+        if self.usable_vram_gb is not None and self.usable_vram_gb > 0.0:
+            cap_b = min(cap_b, float(self.usable_vram_gb) * gib)
+        return max(0.0, cap_b - max(0.0, float(reserve_gib)) * gib)
 
     @property
     def l2_bytes(self) -> float:
@@ -318,18 +331,18 @@ GPU_PRESETS = {
         tmem_per_sm_kb=0.0, cluster_max_sms=1, tau_grid_sync_us=3.0,
         supports_bf16=True, supports_fp8=False, supports_fp4=False,
         vendor="apple", mxu_dim=0,
-        vram_gb=17.18, host_bw_gbs=85.80, interconnect_bw_gbs=85.80, unified_memory=True,
+        vram_gb=16.0, host_bw_gbs=85.80, interconnect_bw_gbs=85.80, unified_memory=True,
     ),
     "apple_m3": GPU(
-        "Apple-M3", 3.55e12, 100.0e9, 10.0e-6, F_fp32=3.55e12,
-        tau_graph=2.00e-6, tau_eager=10.0e-6, sram_bytes=8e6, sm_sram_bytes=32 * 1024.0,
+        "Apple-M3", 3.55e12, 100.0e9, 7.00e-6, F_fp32=3.55e12,
+        tau_graph=1.75e-6, tau_eager=7.00e-6, sram_bytes=8e6, sm_sram_bytes=32 * 1024.0,
         F_tf32=3.55e12, F_fp8=3.55e12, F_int8=7.10e12, F_fp4=7.10e12,
         sparse_24_multiplier=1.0, l2_bw_gbs=350.0,
         arch="apple_m3", sm_count=10, smem_per_sm_kb=32.0, regfile_per_sm_kb=208.0,
         tmem_per_sm_kb=0.0, cluster_max_sms=1, tau_grid_sync_us=3.0,
         supports_bf16=True, supports_fp8=False, supports_fp4=False,
         vendor="apple", mxu_dim=0,
-        vram_gb=24.0, host_bw_gbs=100.0, interconnect_bw_gbs=100.0, unified_memory=True,
+        vram_gb=16.0, host_bw_gbs=100.0, interconnect_bw_gbs=100.0, unified_memory=True,
     ),
     "apple_m4_pro_measured": GPU(
         "Apple-M4-Pro-measured", 5.987e12, 213.48e9, 6.88e-6, F_fp32=5.262e12,
@@ -340,7 +353,7 @@ GPU_PRESETS = {
         tmem_per_sm_kb=0.0, cluster_max_sms=1, tau_grid_sync_us=3.0,
         supports_bf16=True, supports_fp8=False, supports_fp4=False,
         vendor="apple", mxu_dim=0,
-        vram_gb=25.77, host_bw_gbs=213.48, interconnect_bw_gbs=213.48, unified_memory=True,
+        vram_gb=24.0, host_bw_gbs=213.48, interconnect_bw_gbs=213.48, unified_memory=True,
     ),
     "apple_m4_pro": GPU(
         "Apple-M4-Pro", 6.50e12, 273.0e9, 7.00e-6, F_fp32=6.50e12,

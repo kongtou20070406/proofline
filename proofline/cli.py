@@ -168,8 +168,14 @@ def main() -> None:
         return
 
     gpu = GPU_PRESETS.get(a.gpu)
+    if gpu is None and (a.gpu.endswith(".json") or os.path.isfile(a.gpu)):
+        gpu, a0_gpu, _ = load_profile(a.gpu)
+        print(
+            "using calibrated profile: %s  a0=%.3fms" % (gpu, a0_gpu * 1e3),
+            file=sys.stderr if a.dist or a.recommend_parallel else sys.stdout,
+        )
     if gpu is None:
-        raise SystemExit("unknown gpu %r; see --list-gpus" % a.gpu)
+        raise SystemExit("unknown gpu %r; pass a preset (--list-gpus) or path to a profile .json" % a.gpu)
     if a.profile:
         gpu, a0, _ = load_profile(a.profile)
         print("using calibrated profile: %s  a0=%.3fms" % (gpu, a0 * 1e3),

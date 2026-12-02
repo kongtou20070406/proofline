@@ -27,14 +27,14 @@ lean -DwarningAsError=true proofs/examples/RecurrentWM_RTX5090_Cert.lean
 
 ## Calibration Profiles & New Hardware Presets
 
-To benchmark and export a measured hardware profile on your own GPU (peak `bf16`/`fp32` FLOP/s, HBM bandwidth, eager dispatch latency, and CUDA-Graph kernel launch floor):
+To benchmark, export, and validate a measured hardware profile on your own GPU or Apple Silicon machine (peak `bf16`/`fp16`/`fp32`/`sfu` FLOP/s, memory bandwidth, eager dispatch latency, and graph/command-buffer step floor):
 
 ```bash
-python -m proofline.measure_machine
-python -m proofline.calibrate --help
+python -m proofline.measure_machine --out profiles/your-device.json
+python -m proofline.calibrate --inspect profiles/your-device.json
 ```
 
-Pass the resulting JSON to `proofline --profile your_gpu.json` or open a PR adding your device preset in [`proofline/devices.py`](proofline/devices.py).
+Pass the resulting JSON directly via `proofline --gpu profiles/your-device.json` (or `--profile profiles/your-device.json`), or open a PR adding your profile under `profiles/` and [`proofline/devices.py`](proofline/devices.py).
 
 ## Documentation & Test Invariants
 

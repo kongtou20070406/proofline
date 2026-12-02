@@ -1,18 +1,24 @@
-"""Calibrate (F_bf16, F_fp32, F_sfu, BW, host_bw_gbs, tau_eager, tau_graph) on CUDA / ROCm / MPS / CPU."""
+"""Calibrate (F_bf16, F_fp16, F_fp32, F_sfu, BW, host_bw_gbs, tau_eager, tau_graph) on CUDA / ROCm / MPS / CPU."""
 
 from __future__ import annotations
 
 import argparse
 import ctypes
 import json
+import math
 import os
 import platform
 import re
+import statistics
 import subprocess
 import sys
 import time
+import warnings
 
-import torch
+# Suppress PyTorch's C++/Python initialization warning when optional `numpy` is absent
+warnings.filterwarnings("ignore", message=".*Failed to initialize NumPy.*")
+
+import torch  # noqa: E402
 
 try:
     import triton
@@ -21,6 +27,8 @@ try:
     HAS_TRITON = True
 except Exception:
     HAS_TRITON = False
+
+_GIB = float(1024**3)
 
 
 if HAS_TRITON:
@@ -38,17 +46,17 @@ if HAS_TRITON:
         tl.store(out_ptr + offs, v, mask=mask)
 
 
-def _detect_host_ram_gb() -> float:
-    """Detect physical host / unified RAM in decimal GB across macOS, Linux, and Windows."""
+def _detect_host_ram_bytes() -> int:
+    """Detect physical host / unified RAM in exact bytes across macOS, Linux, and Windows."""
     try:
         if sys.platform == "darwin":
             out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=3).strip()
-            return float(int(out)) / 1e9
+            return int(out)
         if sys.platform.startswith("linux") and hasattr(os, "sysconf"):
             pages = os.sysconf("SC_PHYS_PAGES")
             page_sz = os.sysconf("SC_PAGE_SIZE")
             if pages > 0 and page_sz > 0:
-                return float(pages * page_sz) / 1e9
+                return int(pages * page_sz)
         if sys.platform == "win32":
 
             class _MEMORYSTATUSEX(ctypes.Structure):
@@ -67,15 +75,78 @@ def _detect_host_ram_gb() -> float:
             stat = _MEMORYSTATUSEX()
             stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
-                return float(stat.ullTotalPhys) / 1e9
+                return int(stat.ullTotalPhys)
     except Exception:
         pass
-    return 0.0
+    return 0
 
 
-def _detect_mps_device_and_unified() -> tuple[str, bool]:
-    """Return `(device_name, is_unified_memory)` for macOS Metal/MPS devices."""
+def _detect_host_ram_gb() -> float:
+    """Detect physical host / unified RAM in binary GiB (`2^30` bytes)."""
+    raw = _detect_host_ram_bytes()
+    return float(raw) / _GIB if raw > 0 else 0.0
+
+
+def _detect_darwin_gpu_cores() -> int:
+    """Query Apple Silicon GPU core count via fast `ioreg` with `system_profiler` fallback."""
+    if sys.platform != "darwin":
+        return 0
+    try:
+        out = subprocess.check_output(
+            ["ioreg", "-r", "-d", "1", "-c", "AGXAccelerator"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        m = re.search(r'"gpu-core-count"\s*=\s*(\d+)', out)
+        if m:
+            return int(m.group(1))
+    except Exception:
+        pass
+    try:
+        sp_disp = subprocess.check_output(
+            ["system_profiler", "SPDisplaysDataType"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        m = re.search(r"Total Number of Cores:\s*(\d+)", sp_disp)
+        if m:
+            return int(m.group(1))
+    except Exception:
+        pass
+    return 0
+
+
+def _detect_mps_wired_limit_bytes() -> int:
+    """Detect macOS Metal / MPS maximum recommended wired GPU allocation in bytes."""
+    limit_b = 0
+    if hasattr(torch, "mps") and hasattr(torch.mps, "recommended_max_memory"):
+        try:
+            limit_b = int(torch.mps.recommended_max_memory())
+        except Exception:
+            limit_b = 0
+    if sys.platform == "darwin":
+        try:
+            wired_mb = int(
+                subprocess.check_output(
+                    ["sysctl", "-n", "iogpu.wired_limit_mb"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2,
+                ).strip()
+            )
+            if wired_mb > 0:
+                limit_b = wired_mb * 1024 * 1024
+        except Exception:
+            pass
+    return max(0, limit_b)
+
+
+def _detect_mps_device_and_unified() -> tuple[str, bool, int]:
+    """Return `(device_name, is_unified_memory, gpu_cores)` for macOS Metal/MPS devices."""
     arch_m = platform.machine().lower()
+    gpu_cores = _detect_darwin_gpu_cores()
     if sys.platform == "darwin":
         try:
             brand = subprocess.check_output(
@@ -83,18 +154,18 @@ def _detect_mps_device_and_unified() -> tuple[str, bool]:
             ).strip()
             if brand:
                 if brand.lower().startswith("apple"):
-                    return brand, True
-                # Intel Mac: query discrete Metal GPU instead of CPU brand
+                    label = f"{brand} ({gpu_cores}-core GPU)" if gpu_cores > 0 and "core" not in brand.lower() else brand
+                    return label, True, gpu_cores
                 try:
                     sp_disp = subprocess.check_output(
                         ["system_profiler", "SPDisplaysDataType"], text=True, stderr=subprocess.DEVNULL, timeout=5
                     )
                     m_gpu = re.search(r"Chipset Model:\s*(.+)", sp_disp)
                     if m_gpu:
-                        return m_gpu.group(1).strip(), False
+                        return m_gpu.group(1).strip(), False, gpu_cores
                 except Exception:
                     pass
-                return f"Mac-MPS-Discrete ({brand})", False
+                return f"Mac-MPS-Discrete ({brand})", False, gpu_cores
         except Exception:
             pass
         try:
@@ -104,16 +175,29 @@ def _detect_mps_device_and_unified() -> tuple[str, bool]:
             m = re.search(r"Chip:\s*(.+)", sp)
             if m:
                 chip = m.group(1).strip()
-                return chip, chip.lower().startswith("apple")
+                is_ap = chip.lower().startswith("apple")
+                label = f"{chip} ({gpu_cores}-core GPU)" if (is_ap and gpu_cores > 0 and "core" not in chip.lower()) else chip
+                return label, is_ap, gpu_cores
         except Exception:
             pass
     is_arm = arch_m in ("arm64", "aarch64")
-    return f"Apple-MPS ({arch_m})", is_arm
+    return f"Apple-MPS ({arch_m})", is_arm, gpu_cores
 
 
 def _detect_apple_silicon_chip() -> str:
     """Detect Apple Silicon SoC brand string (or discrete Mac Metal GPU) on macOS."""
     return _detect_mps_device_and_unified()[0]
+
+
+def _apple_slc_bytes_estimate(name: str, gpu_cores: int) -> float:
+    low = name.lower()
+    if "ultra" in low or gpu_cores >= 60:
+        return 96e6
+    if "max" in low or gpu_cores >= 30:
+        return 48e6
+    if "pro" in low or gpu_cores >= 14:
+        return 24e6
+    return 8e6
 
 
 def _sfu_chain_64(v: torch.Tensor) -> torch.Tensor:
@@ -122,55 +206,7 @@ def _sfu_chain_64(v: torch.Tensor) -> torch.Tensor:
     return v
 
 
-def _measure_sfu_peak(dev_or_str: torch.device | str, it_bw: int) -> tuple[float, str]:
-    """Measure SFU throughput; returns `(flops_per_s, method_name)`."""
-    dev_obj = torch.device(dev_or_str) if isinstance(dev_or_str, str) else dev_or_str
-    dev_type = dev_obj.type
-    if dev_type == "cuda" and HAS_TRITON:
-        try:
-            sfu_n = 2 * 1024 * 1024
-            with torch.cuda.device(dev_obj):
-                s_in = torch.rand(sfu_n, device=dev_obj, dtype=torch.float32) * 0.8 + 0.1
-                s_out = torch.empty_like(s_in)
-                grid = (sfu_n // 256,)
-                t_sfu = _best(
-                    lambda: _sfu_register_chain_kernel[grid](s_in, s_out, sfu_n, BLOCK_SIZE=256),
-                    dev_obj=dev_obj,
-                    it=max(16, it_bw * 2),
-                    rep=5,
-                )
-            return (128.0 * sfu_n) / t_sfu, "triton_register_chain_128op"
-        except Exception:
-            pass
-
-    if dev_type != "cpu" and hasattr(torch, "compile"):
-        try:
-            sfu_n = 2 * 1024 * 1024
-            s_in = torch.rand(sfu_n, device=dev_obj, dtype=torch.float32) * 0.8 + 0.1
-            compiled_fn = torch.compile(_sfu_chain_64)
-            _ = compiled_fn(s_in)
-            _sync(dev_obj)
-            t_sfu = _best(lambda: compiled_fn(s_in), dev_obj=dev_obj, it=max(16, it_bw * 2), rep=5)
-            return (128.0 * sfu_n) / t_sfu, "torch_compile_register_chain_128op"
-        except Exception:
-            pass
-
-    sfu_n = 262144 if dev_type != "cpu" else 16384
-    s_in = torch.rand(sfu_n, device=dev_obj, dtype=torch.float32) * 0.8 + 0.1
-    if dev_type == "cuda":
-        with torch.cuda.device(dev_obj):
-            g_sfu = torch.cuda.CUDAGraph()
-            s_out = torch.empty_like(s_in)
-            with torch.cuda.graph(g_sfu):
-                v = s_in
-                for _ in range(16):
-                    v = torch.rsqrt(torch.exp2(v))
-                s_out.copy_(v)
-            t_sfu = _best(lambda: g_sfu.replay(), dev_obj=dev_obj, it=max(10, it_bw * 2), rep=3)
-        return (32.0 * sfu_n) / t_sfu, "cudagraph_l2_unfused_chain_32op"
-
-    t_sfu = _best(lambda: _sfu_chain_64(s_in), dev_obj=dev_obj, it=max(3, it_bw), rep=3)
-    return (128.0 * sfu_n) / t_sfu, "eager_l2_unfused_chain_128op"
+_sfu_chain_32 = _sfu_chain_64
 
 
 def detect_backend() -> str:
@@ -190,44 +226,168 @@ def _sync(dev_obj: torch.device | str) -> None:
         torch.mps.synchronize()
 
 
-def _best(fn, dev_obj: torch.device | str = "cpu", it: int = 20, rep: int = 3) -> float:
+def _bench_stats(
+    fn,
+    dev_obj: torch.device | str = "cpu",
+    it: int = 20,
+    rep: int = 3,
+    min_window_s: float = 0.0,
+    max_it: int = 2000,
+) -> tuple[float, float, float]:
+    """Return `(best_per_call_s, median_per_call_s, spread_pct)` with optional adaptive window sizing."""
     for _ in range(3):
         fn()
     _sync(dev_obj)
-    best = 1e9
-    for _ in range(rep):
-        t0 = time.perf_counter()
-        for _ in range(it):
+
+    eff_it = max(1, int(it))
+    if min_window_s > 0.0:
+        probe_it = min(eff_it, 4)
+        t_p0 = time.perf_counter()
+        for _ in range(probe_it):
             fn()
         _sync(dev_obj)
-        best = min(best, (time.perf_counter() - t0) / max(1, it))
-    return max(best, 1e-12)
+        per_call = max((time.perf_counter() - t_p0) / float(probe_it), 1e-7)
+        if per_call * eff_it < min_window_s:
+            eff_it = min(max_it, max(eff_it, int(math.ceil(min_window_s / per_call))))
+
+    samples: list[float] = []
+    for _ in range(max(1, int(rep))):
+        t0 = time.perf_counter()
+        for _ in range(eff_it):
+            fn()
+        _sync(dev_obj)
+        samples.append(max((time.perf_counter() - t0) / float(eff_it), 1e-12))
+
+    best = min(samples)
+    med = statistics.median(samples)
+    spread_pct = 100.0 * (max(samples) - best) / max(med, 1e-12) if len(samples) > 1 else 0.0
+    return best, med, spread_pct
+
+
+def _best(fn, dev_obj: torch.device | str = "cpu", it: int = 20, rep: int = 3) -> float:
+    return _bench_stats(fn, dev_obj=dev_obj, it=it, rep=rep)[0]
+
+
+def _measure_sfu_peak_stats(dev_or_str: torch.device | str, it_bw: int, min_window_s: float = 0.0) -> tuple[float, str, float]:
+    """Measure SFU throughput; returns `(flops_per_s, method_name, spread_pct)`."""
+    dev_obj = torch.device(dev_or_str) if isinstance(dev_or_str, str) else dev_or_str
+    dev_type = dev_obj.type
+    if dev_type == "cuda" and HAS_TRITON:
+        try:
+            sfu_n = 2 * 1024 * 1024
+            with torch.cuda.device(dev_obj):
+                s_in = torch.rand(sfu_n, device=dev_obj, dtype=torch.float32) * 0.8 + 0.1
+                s_out = torch.empty_like(s_in)
+                grid = (sfu_n // 256,)
+                t_sfu, _, sp_pct = _bench_stats(
+                    lambda: _sfu_register_chain_kernel[grid](s_in, s_out, sfu_n, BLOCK_SIZE=256),
+                    dev_obj=dev_obj,
+                    it=max(16, it_bw * 2),
+                    rep=5,
+                    min_window_s=min_window_s,
+                )
+            return (128.0 * sfu_n) / t_sfu, "triton_register_chain_128op", sp_pct
+        except Exception:
+            pass
+
+    if dev_type != "cpu" and hasattr(torch, "compile"):
+        try:
+            sfu_n = 2 * 1024 * 1024
+            s_in = torch.rand(sfu_n, device=dev_obj, dtype=torch.float32) * 0.8 + 0.1
+            compiled_fn = torch.compile(_sfu_chain_64)
+            _ = compiled_fn(s_in)
+            _sync(dev_obj)
+            t_sfu, _, sp_pct = _bench_stats(
+                lambda: compiled_fn(s_in),
+                dev_obj=dev_obj,
+                it=max(16, it_bw * 2),
+                rep=5,
+                min_window_s=min_window_s,
+            )
+            return (128.0 * sfu_n) / t_sfu, "torch_compile_register_chain_128op", sp_pct
+        except Exception:
+            pass
+
+    sfu_n = 262144 if dev_type != "cpu" else 16384
+    s_in = torch.rand(sfu_n, device=dev_obj, dtype=torch.float32) * 0.8 + 0.1
+    if dev_type == "cuda":
+        with torch.cuda.device(dev_obj):
+            g_sfu = torch.cuda.CUDAGraph()
+            s_out = torch.empty_like(s_in)
+            with torch.cuda.graph(g_sfu):
+                v = s_in
+                for _ in range(16):
+                    v = torch.rsqrt(torch.exp2(v))
+                s_out.copy_(v)
+            t_sfu, _, sp_pct = _bench_stats(
+                lambda: g_sfu.replay(), dev_obj=dev_obj, it=max(10, it_bw * 2), rep=3, min_window_s=min_window_s
+            )
+        return (32.0 * sfu_n) / t_sfu, "cudagraph_l2_unfused_chain_32op", sp_pct
+
+    t_sfu, _, sp_pct = _bench_stats(lambda: _sfu_chain_64(s_in), dev_obj=dev_obj, it=max(3, it_bw), rep=3)
+    return (128.0 * sfu_n) / t_sfu, "eager_l2_unfused_chain_128op", sp_pct
+
+
+def _measure_sfu_peak(dev_or_str: torch.device | str, it_bw: int) -> tuple[float, str]:
+    """Measure SFU throughput; returns `(flops_per_s, method_name)`."""
+    val, method, _ = _measure_sfu_peak_stats(dev_or_str, it_bw=it_bw)
+    return val, method
+
+
+def _measure_gemm_dtype(dev_obj: torch.device, n_dim: int, dt: torch.dtype, it_gemm: int, min_window_s: float) -> tuple[float | None, float]:
+    try:
+        a = torch.randn(n_dim, n_dim, device=dev_obj, dtype=dt)
+        b = torch.randn(n_dim, n_dim, device=dev_obj, dtype=dt)
+        _ = a @ b
+        _sync(dev_obj)
+        t_best, _, sp_pct = _bench_stats(lambda: a @ b, dev_obj=dev_obj, it=it_gemm, rep=3, min_window_s=min_window_s, max_it=256)
+        del a, b
+        return (2.0 * (n_dim**3)) / t_best, sp_pct
+    except Exception:
+        return None, 0.0
 
 
 def measure(dev: str | None = None, n: int | None = None) -> dict:
-    """Run a fast hardware calibration microbenchmark on CUDA (including indexed `cuda:k`), MPS, or CPU."""
+    """Run a hardware calibration microbenchmark on CUDA (including indexed `cuda:k`), MPS, or CPU."""
     backend_raw = dev if dev is not None else detect_backend()
     dev_obj = torch.device(backend_raw)
     dev_type = dev_obj.type
     is_unified_mem = True
+    min_win_s = 0.025 if (dev_type != "cpu" and n is None) else 0.0
+
+    vendor = "cpu"
+    arch = "generic"
+    sm_count = max(1, os.cpu_count() or 1)
+    sram_bytes = 0.0
+    smem_per_sm_kb = 64.0
+    mps_rec_bytes = 0
 
     if dev_type == "cpu":
         n_gemm = int(n) if n is not None else 512
         n_vec = 32 * 1024 * 1024 if n is None else max(1024 * 1024, int(n) * 4096)
         it_fast, it_gemm, it_bw = 200, 5, 4
         device_name = platform.processor() or "CPU"
-        vram_gb = _detect_host_ram_gb()
+        vram_bytes = _detect_host_ram_bytes()
     elif dev_type == "mps":
         n_gemm = int(n) if n is not None else 4096
         n_vec = 64 * 1024 * 1024
         it_fast, it_gemm, it_bw = 500, 12, 16
-        device_name, is_unified_mem = _detect_mps_device_and_unified()
-        vram_gb = _detect_host_ram_gb() if is_unified_mem else 0.0
-        if vram_gb <= 0.0 and hasattr(torch, "mps") and hasattr(torch.mps, "recommended_max_memory"):
-            try:
-                vram_gb = float(torch.mps.recommended_max_memory()) / 1e9
-            except Exception:
-                vram_gb = 0.0
+        device_name, is_unified_mem, gpu_cores = _detect_mps_device_and_unified()
+        vendor = "apple" if is_unified_mem else "amd"
+        low_dn = device_name.lower()
+        for tag in ("m4", "m3", "m2", "m1"):
+            if tag in low_dn:
+                arch = f"apple_{tag}"
+                break
+        else:
+            arch = "apple_mps"
+        sm_count = gpu_cores if gpu_cores > 0 else 10
+        smem_per_sm_kb = 32.0
+        sram_bytes = _apple_slc_bytes_estimate(device_name, sm_count) if is_unified_mem else 0.0
+        mps_rec_bytes = _detect_mps_wired_limit_bytes()
+        vram_bytes = _detect_host_ram_bytes() if is_unified_mem else mps_rec_bytes
+        if vram_bytes <= 0:
+            vram_bytes = mps_rec_bytes
     else:
         dev_idx = int(dev_obj.index) if dev_obj.index is not None else int(torch.cuda.current_device())
         dev_obj = torch.device("cuda", dev_idx)
@@ -237,11 +397,20 @@ def measure(dev: str | None = None, n: int | None = None) -> dict:
         it_fast, it_gemm, it_bw = 5000, 10, 10
         device_name = torch.cuda.get_device_name(dev_idx)
         props = torch.cuda.get_device_properties(dev_idx)
-        vram_gb = float(props.total_memory) / 1e9
+        vram_bytes = int(props.total_memory)
+        vendor = "amd" if getattr(torch.version, "hip", None) else "nvidia"
+        arch = f"sm{props.major}{props.minor}" if vendor == "nvidia" else str(getattr(props, "gcnArchName", "rocm"))
+        sm_count = int(getattr(props, "multi_processor_count", 1) or 1)
+        sram_bytes = float(getattr(props, "L2_cache_size", 0) or 0)
+        smem_b = float(getattr(props, "shared_memory_per_multiprocessor", 0) or 0)
+        smem_per_sm_kb = smem_b / 1024.0 if smem_b > 0 else 128.0
+
+    vram_gib = float(vram_bytes) / _GIB if vram_bytes > 0 else 0.0
+    vram_dec_gb = float(vram_bytes) / 1e9 if vram_bytes > 0 else 0.0
+    mps_rec_gib = float(mps_rec_bytes) / _GIB if mps_rec_bytes > 0 else None
 
     x = torch.randn(1024, device=dev_obj, dtype=torch.float32)
-
-    tau_eager = _best(lambda: x + 1.0, dev_obj=dev_obj, it=it_fast, rep=3)
+    tau_eager, _, tau_spread = _bench_stats(lambda: x + 1.0, dev_obj=dev_obj, it=it_fast, rep=3)
 
     if dev_type == "cuda":
         with torch.cuda.device(dev_obj):
@@ -258,50 +427,106 @@ def measure(dev: str | None = None, n: int | None = None) -> dict:
             del static_x, static_y, g
         tau_graph_measured = True
         tau_graph_method = "cudagraph_replay_64op"
+    elif dev_type == "mps":
+        chain_len = 64
+
+        def _mps_chain() -> torch.Tensor:
+            cur = x
+            for _ in range(chain_len):
+                cur = cur + 1.0
+            return cur
+
+        t_cb = _best(_mps_chain, dev_obj=dev_obj, it=max(20, it_fast // 16), rep=5) / float(chain_len)
+        if 0.0 < t_cb < tau_eager:
+            tau_graph = t_cb
+            tau_graph_measured = True
+            tau_graph_method = "mps_command_buffer_64op"
+        else:
+            tau_graph = tau_eager * 0.25
+            tau_graph_measured = False
+            tau_graph_method = "heuristic_0.25x_tau_eager"
     else:
         tau_graph = tau_eager * 0.25
         tau_graph_measured = False
         tau_graph_method = "heuristic_0.25x_tau_eager"
 
     bf16_ok = (dev_type != "cuda") or bool(torch.cuda.is_bf16_supported())
-    dt_low = torch.bfloat16 if bf16_ok else torch.float16
-    try:
-        a16 = torch.randn(n_gemm, n_gemm, device=dev_obj, dtype=dt_low)
-        b16 = torch.randn(n_gemm, n_gemm, device=dev_obj, dtype=dt_low)
-        _ = a16 @ b16
-    except Exception:
-        if dt_low == torch.bfloat16:
-            dt_low = torch.float16
-            a16 = torch.randn(n_gemm, n_gemm, device=dev_obj, dtype=dt_low)
-            b16 = torch.randn(n_gemm, n_gemm, device=dev_obj, dtype=dt_low)
-        else:
-            raise
-    f_low16 = (2.0 * (n_gemm**3)) / _best(lambda: a16 @ b16, dev_obj=dev_obj, it=it_gemm, rep=3)
-    low16_dtype_name = "bf16" if dt_low == torch.bfloat16 else "fp16"
-    del a16, b16
+    f_bf16, bf16_spread = _measure_gemm_dtype(dev_obj, n_gemm, torch.bfloat16, it_gemm, min_win_s) if bf16_ok else (None, 0.0)
+    f_fp16, fp16_spread = _measure_gemm_dtype(dev_obj, n_gemm, torch.float16, it_gemm, min_win_s)
 
-    n32 = max(128, n_gemm // 2)
+    f_fp16_accum = None
+    if dev_type == "cuda" and hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
+        prev_acc = bool(torch.backends.cuda.matmul.allow_fp16_accumulation)
+        try:
+            torch.backends.cuda.matmul.allow_fp16_accumulation = True
+            f_fp16_accum, _ = _measure_gemm_dtype(dev_obj, n_gemm, torch.float16, it_gemm, min_win_s)
+        finally:
+            torch.backends.cuda.matmul.allow_fp16_accumulation = prev_acc
+
+    if f_bf16 is not None:
+        f_primary = f_bf16
+        low16_dtype_name = "bf16"
+        gemm_spread = bf16_spread
+    elif f_fp16 is not None:
+        f_primary = f_fp16
+        low16_dtype_name = "fp16"
+        gemm_spread = fp16_spread
+    else:
+        raise RuntimeError(f"Both bf16 and fp16 matmul failed on {dev_obj}")
+
+    # Apple Silicon executes FP32 at 1:1 with BF16, so keep full `n_gemm` on MPS to sustain boost clocks
+    n32 = n_gemm if (dev_type == "mps" and n is None) else max(128, n_gemm // 2)
     prev_tf32 = torch.backends.cuda.matmul.allow_tf32 if dev_type == "cuda" else None
     if dev_type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = False
     try:
-        a32 = torch.randn(n32, n32, device=dev_obj, dtype=torch.float32)
-        b32 = torch.randn(n32, n32, device=dev_obj, dtype=torch.float32)
-        f_fp32 = (2.0 * (n32**3)) / _best(lambda: a32 @ b32, dev_obj=dev_obj, it=it_gemm, rep=3)
-        del a32, b32
+        f_fp32_opt, fp32_spread = _measure_gemm_dtype(dev_obj, n32, torch.float32, it_gemm, min_win_s)
+        if f_fp32_opt is None:
+            raise RuntimeError(f"fp32 matmul failed on {dev_obj}")
+        f_fp32 = f_fp32_opt
     finally:
         if dev_type == "cuda" and prev_tf32 is not None:
             torch.backends.cuda.matmul.allow_tf32 = prev_tf32
 
-    f_sfu_val, sfu_method = _measure_sfu_peak(dev_obj, it_bw)
+    f_sfu_val, sfu_method, sfu_spread = _measure_sfu_peak_stats(dev_obj, it_bw, min_window_s=min_win_s)
     sfu_fused = "unfused" not in sfu_method
 
     buf_src = torch.randn(n_vec, device=dev_obj, dtype=torch.float16)
     buf_dst = torch.empty_like(buf_src)
-    bw_working_set_mb = (buf_src.numel() * buf_src.element_size() * 2) / 1e6
-    bw = (buf_src.numel() * buf_src.element_size() * 2) / _best(
-        lambda: buf_dst.copy_(buf_src), dev_obj=dev_obj, it=it_bw, rep=(5 if dev_type != "cpu" else 3)
+    copy_bytes = float(buf_src.numel() * buf_src.element_size() * 2)
+    t_copy, _, copy_spread = _bench_stats(
+        lambda: buf_dst.copy_(buf_src),
+        dev_obj=dev_obj,
+        it=it_bw,
+        rep=(5 if dev_type != "cpu" else 3),
+        min_window_s=min_win_s,
     )
+    bw_copy = copy_bytes / t_copy
+
+    bw = bw_copy
+    bw_method = "copy_2stream"
+    bw_spread = copy_spread
+    bw_working_set_mb = copy_bytes / 1e6
+    if dev_type != "cpu":
+        try:
+            buf_src2 = torch.randn(n_vec, device=dev_obj, dtype=torch.float16)
+            triad_bytes = float(buf_src.numel() * buf_src.element_size() * 3)
+            t_add, _, add_spread = _bench_stats(
+                lambda: torch.add(buf_src, buf_src2, out=buf_dst),
+                dev_obj=dev_obj,
+                it=it_bw,
+                rep=5,
+                min_window_s=min_win_s,
+            )
+            bw_add = triad_bytes / t_add
+            if bw_add > bw_copy:
+                bw = bw_add
+                bw_method = "add_3stream"
+                bw_spread = add_spread
+                bw_working_set_mb = triad_bytes / 1e6
+            del buf_src2
+        except Exception:
+            pass
     del buf_src, buf_dst, x
 
     if dev_type == "cuda":
@@ -325,20 +550,32 @@ def measure(dev: str | None = None, n: int | None = None) -> dict:
     return {
         "device_name": device_name,
         "device": device_name,
+        "name": device_name,
         "backend": str(dev_obj),
+        "vendor": vendor,
+        "arch": arch,
+        "sm_count": sm_count,
+        "sram_bytes": sram_bytes,
+        "smem_per_sm_kb": round(smem_per_sm_kb, 2),
         "unified_memory": is_unified_mem,
-        "vram_detected": vram_gb > 0.0,
-        "vram_gb": round(vram_gb, 2) if vram_gb > 0.0 else None,
+        "vram_detected": vram_gib > 0.0,
+        "vram_unit": "GiB",
+        "vram_gb": round(vram_gib, 2) if vram_gib > 0.0 else None,
+        "vram_decimal_gb": round(vram_dec_gb, 2) if vram_dec_gb > 0.0 else None,
+        "mps_recommended_max_gb": round(mps_rec_gib, 2) if mps_rec_gib is not None else None,
+        "usable_vram_gb": round(mps_rec_gib, 2) if mps_rec_gib is not None else None,
         "tensor_gemm_dtype": low16_dtype_name,
-        "F": f_low16,
-        "F_bf16": f_low16 if low16_dtype_name == "bf16" else None,
-        "F_fp16": f_low16 if low16_dtype_name == "fp16" else None,
+        "F": f_primary,
+        "F_bf16": f_bf16,
+        "F_fp16": f_fp16,
+        "F_fp16_accum": f_fp16_accum,
         "F_fp32": f_fp32,
         "F_sfu": f_sfu_val if (sfu_fused or dev_type == "cpu") else None,
         "F_sfu_unfused_fallback": None if (sfu_fused or dev_type == "cpu") else f_sfu_val,
         "sfu_is_register_fused": sfu_fused,
         "sfu_method": sfu_method,
         "BW": bw,
+        "bw_method": bw_method,
         "bw_working_set_MB": round(bw_working_set_mb, 2),
         "host_bw_gbs": host_bw_gbs,
         "t": tau_eager,
@@ -346,18 +583,34 @@ def measure(dev: str | None = None, n: int | None = None) -> dict:
         "tau_graph": tau_graph,
         "tau_graph_measured": tau_graph_measured,
         "tau_graph_method": tau_graph_method,
+        "spread_pct": {
+            "F_low16": round(gemm_spread, 2),
+            "F_fp32": round(fp32_spread, 2),
+            "F_sfu": round(sfu_spread, 2),
+            "BW": round(bw_spread, 2),
+            "tau_eager": round(tau_spread, 2),
+        },
+        "a0": 0.0,
     }
 
 
 def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(description="Calibrate Proofline hardware constants.")
+    p = argparse.ArgumentParser(description="Calibrate Proofline hardware constants and export JSON profile.")
     p.add_argument("--device", default=None, help="cuda | mps | cpu (auto-detected if omitted)")
     p.add_argument("--n", type=int, default=None, help="GEMM matrix dimension")
     p.add_argument("--json", action="store_true", help="print clean JSON output only")
+    p.add_argument("--out", "-o", default=None, help="optional file path to save the measured profile JSON")
     args = p.parse_args(argv)
 
     r = measure(dev=args.device, n=args.n)
-    print(json.dumps(r, indent=2))
+    text = json.dumps(r, indent=2)
+    if args.out:
+        out_dir = os.path.dirname(os.path.abspath(args.out))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        with open(args.out, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text + "\n")
+    print(text)
     if not args.json:
         print()
         clean_tag = re.sub(r"\s+", "-", r["device_name"].strip()) or str(r["backend"])

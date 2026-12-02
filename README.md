@@ -101,8 +101,8 @@ For local Lean 4 verification, install [Lean 4](https://leanprover.github.io/) (
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | `rtx5090_measured` | NVIDIA `sm120` | 170 | 32 GB | 96 MB | 195.7 / 95.0 TF | 1,508 GB/s | **Measured** |
 | `rtx5090` | NVIDIA `sm120` | 170 | 32 GB | 96 MB | 209.5\* / 104.8 TF | 1,792 GB/s | Spec (datasheet) |
-| `apple_m4_pro_measured` | Apple `apple_m4` | 16 | 25.8 GB | 24 MB | 5.99 / 5.26 TF | 213.5 GB/s | **Measured** ([`profiles/apple-m4-pro.json`](profiles/apple-m4-pro.json)) |
-| `apple_m3_measured` | Apple `apple_m3` | 10 | 17.2 GB | 8 MB | 2.53 / 2.32 TF | 85.8 GB/s | **Measured** ([`profiles/apple-m3.json`](profiles/apple-m3.json)) |
+| `apple_m4_pro_measured` | Apple `apple_m4` | 16 | 24 GiB | 24 MB | 5.99 / 5.26 TF | 213.5 GB/s | **Measured** ([`profiles/apple-m4-pro.json`](profiles/apple-m4-pro.json)) |
+| `apple_m3_measured` | Apple `apple_m3` | 10 | 16 GiB | 8 MB | 2.53 / 2.32 TF | 85.8 GB/s | **Measured** ([`profiles/apple-m3.json`](profiles/apple-m3.json)) |
 | `b200` | NVIDIA `sm100` | 148 | 192 GB | 128 MB | 2,250.0 / 80.0 TF | 8,000 GB/s | Spec (uncalibrated) |
 | `h100` | NVIDIA `sm90` | 132 | 80 GB | 50 MB | 989.4 / 67.0 TF | 3,350 GB/s | Spec (uncalibrated) |
 | `a100` | NVIDIA `sm80` | 108 | 80 GB | 40 MB | 312.0 / 19.5 TF | 2,039 GB/s | Spec (uncalibrated) |
@@ -116,7 +116,7 @@ For local Lean 4 verification, install [Lean 4](https://leanprover.github.io/) (
 > **Calibration status:** `rtx5090_measured`, `apple_m4_pro_measured` ([`profiles/apple-m4-pro.json`](profiles/apple-m4-pro.json)), and `apple_m3_measured` ([`profiles/apple-m3.json`](profiles/apple-m3.json)) have been empirically calibrated on hardware; all other presets use published vendor specifications and await hardware verification. If you have access to H100, B200, MI300X, or Apple Silicon, run the 15-second `--json` calibration and share the output:
 
 ```bash
-python -m proofline.measure_machine --json
+python -m proofline.measure_machine --json --out profiles/your-device.json
 ```
 
 ## v4 Microarchitecture Walls & Cross-Hardware Comparison (`--compare-gpus --microarch`)
@@ -134,12 +134,12 @@ Actual `--compare-gpus` output on `transformer_block` (`(1, 256, 512)`, `bf16`):
 [Microarch Hardware Compare] transformer_block (input=(1, 256, 512), dtype=bf16, phase=fwd)
 Device            Arch     SMs   VRAM Fit? Offload(ms) T_uArch(us) T_wave(us)  T_mem(us) WaveEff  L2? Chips DominantWall 
 ------------------------------------------------------------------------------------------------------------------------
-B200              sm100    148   192G yes         0.00      15.50       8.14       0.85   13.7% yes      1 grid_sync    
-H100              sm90     132    80G yes         0.00      26.50      16.51       2.04   15.4% yes      1 grid_sync    
-RTX5090-measured  sm120    170    32G yes         0.00     107.48     107.48       4.52   11.9% yes      1 wave_compute 
-MI300X            cdna3    304   192G yes         0.00      39.50      28.77       1.29    6.7% yes      1 grid_sync    
-TPU-v6e           tpu_v6e    2    31G yes         0.00       4.16       2.12       4.16   97.1% yes      1 memory       
-M3-Ultra          apple_m3   80   512G yes         0.00      61.00      51.12       8.33   58.5% yes      1 grid_sync    
+B200              sm100    148   192G yes         0.00       7.75       7.75       0.85   13.5% yes      1 wave_compute 
+H100              sm90     132    80G yes         0.00      15.74      15.74       2.04   15.2% yes      1 wave_compute 
+RTX5090-measured  sm120    170    32G yes         0.00     102.36     102.36       4.52   11.8% yes      1 wave_compute 
+MI300X            cdna3    304   192G yes         0.00      27.36      27.36       1.29    6.6% yes      1 wave_compute 
+TPU-v6e           tpu_v6e    2    31G yes         0.00       4.16       1.83       4.16  100.0% yes      1 memory       
+M3-Ultra          apple_m3   80   512G yes         0.00     109.08     109.08       8.33   58.3% yes      1 wave_compute 
 ```
 
 ## Caveats & v3 Extensions (Precision, L2 Residency & Exact Rewrites)

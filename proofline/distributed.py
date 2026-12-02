@@ -397,7 +397,7 @@ def _vram_result(static: float, activations: float, reserve_gib: float, gpu: GPU
     if not math.isfinite(reserve_gib) or reserve_gib < 0:
         raise ValueError("vram_reserve_gib must be finite and nonnegative")
     peak = static + activations
-    usable = max(0.0, gpu.vram_gb * 1e9 / _GIB - reserve_gib)
+    usable = gpu.usable_vram_bytes(reserve_gib=reserve_gib) / _GIB
     return {
         "vram_static_per_gpu_GiB": static / _GIB,
         "vram_act_per_gpu_GiB": activations / _GIB,

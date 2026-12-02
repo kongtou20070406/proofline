@@ -1,5 +1,5 @@
 """
-Back-calibration: turn the floor into a latency budget.
+Back-calibration and profile management: turn the floor into a latency budget.
 
 Two models, both fitted from (traced analysis, measured latency) pairs.
 
@@ -12,26 +12,33 @@ unseen 5th, same backbone):
 
     simple    median 1.16x   mean 1.18x   max 1.32x
     category  median 1.12x   mean 1.21x   max 1.72x
-
-The category model has a better median but worse tail; with 4 training points
-its extra parameters buy variance, not accuracy.  Use it when you can measure
->=10 architectures.
 """
+
+from __future__ import annotations
+
+import argparse
 import json
+import sys
 from dataclasses import replace
+
 from .devices import GPU
 
-CATEGORIES = ("matmul","conv","norm","reduce","layout","pool","act","elem")
+_GIB = float(1024**3)
+
+CATEGORIES = ("matmul", "conv", "norm", "reduce", "layout", "pool", "act", "elem")
 _RULES = {
- "matmul": ("mm.","bmm.","matmul","addmm","baddbmm","sdpa","scaled_dot"),
- "conv":   ("convolution","conv2d","_convolution"),
- "norm":   ("layer_norm","group_norm","batch_norm","rms_norm"),
- "reduce": ("sum.","mean.","amax","argmax","cumsum"),
- "layout": ("clone","permute","view","reshape","contiguous","expand","unfold",
-            "copy","_to_copy","transpose","narrow","slice","as_strided"),
- "pool":   ("avg_pool","max_pool","pool2d","adaptive"),
- "act":    ("relu","gelu","silu","sigmoid","tanh","exp.","softmax","clamp","where","neg"),
+    "matmul": ("mm.", "bmm.", "matmul", "addmm", "baddbmm", "sdpa", "scaled_dot"),
+    "conv": ("convolution", "conv2d", "_convolution"),
+    "norm": ("layer_norm", "group_norm", "batch_norm", "rms_norm"),
+    "reduce": ("sum.", "mean.", "amax", "argmax", "cumsum"),
+    "layout": (
+        "clone", "permute", "view", "reshape", "contiguous", "expand", "unfold",
+        "copy", "_to_copy", "transpose", "narrow", "slice", "as_strided",
+    ),
+    "pool": ("avg_pool", "max_pool", "pool2d", "adaptive"),
+    "act": ("relu", "gelu", "silu", "sigmoid", "tanh", "exp.", "softmax", "clamp", "where", "neg"),
 }
+
 
 def categorize(rec):
     """rec: analysis["rec"]  ->  counts per category"""
@@ -41,29 +48,36 @@ def categorize(rec):
         hit = "elem"
         for c, keys in _RULES.items():
             if any(k in short for k in keys):
-                hit = c; break
+                hit = c
+                break
         out[hit] += v["count"]
     return out
 
+
 def _base(a, gpu):
-    return max(a["W_GFLOP"]*1e9/gpu.F, a["Q_MB"]*1e6/gpu.BW)
+    return max(a["W_GFLOP"] * 1e9 / gpu.F, a["Q_MB"] * 1e6 / gpu.BW)
+
 
 def fit_simple(pairs, gpu):
     """pairs: [(analysis, T_measured_s)] -> (gpu with t, a0)"""
-    xs = [float(a["n_ops"]) for a,_ in pairs]
-    ys = [float(tm - _base(a,gpu)) for a,tm in pairs]
+    xs = [float(a["n_ops"]) for a, _ in pairs]
+    ys = [float(tm - _base(a, gpu)) for a, tm in pairs]
     n = len(xs)
-    if n == 0: return gpu, 0.0
+    if n == 0:
+        return gpu, 0.0
     if n == 1:
-        tau = max(gpu.t, ys[0]/xs[0]) if xs[0] else gpu.t
+        tau = max(gpu.t, ys[0] / xs[0]) if xs[0] else gpu.t
         return replace(gpu, t=tau), 0.0
-    sx,sy = sum(xs),sum(ys)
-    sxx = sum(x*x for x in xs); sxy = sum(x*y for x,y in zip(xs,ys))
-    den = n*sxx - sx*sx
-    tau = (n*sxy - sx*sy)/den if den else max(gpu.t, sy/max(sx,1))
-    a0  = (sy - tau*sx)/n
-    if tau <= 0: tau, a0 = max(gpu.t, sy/max(sx,1)), 0.0
+    sx, sy = sum(xs), sum(ys)
+    sxx = sum(x * x for x in xs)
+    sxy = sum(x * y for x, y in zip(xs, ys))
+    den = n * sxx - sx * sx
+    tau = (n * sxy - sx * sy) / den if den else max(gpu.t, sy / max(sx, 1))
+    a0 = (sy - tau * sx) / n
+    if tau <= 0:
+        tau, a0 = max(gpu.t, sy / max(sx, 1)), 0.0
     return replace(gpu, t=tau), a0
+
 
 def fit_category(pairs, gpu):
     """Non-negative least squares on per-category op counts (zero NumPy/SciPy required).
@@ -91,15 +105,34 @@ def fit_category(pairs, gpu):
     vals = [float(x) for x in w.tolist()]
     return dict(zip(CATEGORIES, vals[1:])), vals[0]
 
+
 def predict_s(analysis, gpu, a0=0.0):
-    return _base(analysis, gpu) + a0 + analysis["n_ops"]*gpu.t
+    return _base(analysis, gpu) + a0 + analysis["n_ops"] * gpu.t
+
 
 def predict_us(analysis, gpu, a0=0.0):
-    return predict_s(analysis, gpu, a0)*1e6
+    return predict_s(analysis, gpu, a0) * 1e6
+
 
 def predict_category(analysis, costs, a0, gpu):
     cnt = categorize(analysis["rec"])
-    return _base(analysis,gpu) + a0 + sum(costs[c]*cnt[c] for c in CATEGORIES)
+    return _base(analysis, gpu) + a0 + sum(costs[c] * cnt[c] for c in CATEGORIES)
+
+
+def _infer_apple_topology_defaults(low_name: str) -> tuple[int, float, float]:
+    """Infer `(sm_count, sram_bytes, smem_per_sm_kb)` when loading minimal Apple Silicon profiles."""
+    import re
+
+    m_cores = re.search(r"(\d+)-core\s+gpu", low_name)
+    explicit_cores = int(m_cores.group(1)) if m_cores else 0
+    if "ultra" in low_name:
+        return (explicit_cores or 80), 96e6, 32.0
+    if "max" in low_name:
+        return (explicit_cores or 40), 48e6, 32.0
+    if "pro" in low_name:
+        return (explicit_cores or 16), 24e6, 32.0
+    return (explicit_cores or 10), 8e6, 32.0
+
 
 def save_profile(gpu, a0, path, costs=None):
     d = {
@@ -111,11 +144,14 @@ def save_profile(gpu, a0, path, costs=None):
         "t": gpu.t,
         "tau_eager": gpu.eager_tau,
         "tau_graph": gpu.tau_graph,
+        "vram_unit": "GiB",
         "vram_gb": gpu.vram_gb,
+        "usable_vram_gb": gpu.usable_vram_gb,
         "host_bw_gbs": gpu.host_bw_gbs,
         "interconnect_bw_gbs": gpu.interconnect_bw_gbs,
         "unified_memory": gpu.unified_memory,
         "sram_bytes": gpu.sram_bytes,
+        "smem_per_sm_kb": gpu.smem_per_sm_kb,
         "l2_bw_gbs": gpu.l2_bw_gbs,
         "vendor": gpu.vendor,
         "arch": gpu.arch,
@@ -169,7 +205,32 @@ def load_profile(path):
     unified = bool(d["unified_memory"]) if d.get("unified_memory") is not None else (vendor == "apple")
     host_bw = float(d["host_bw_gbs"]) if d.get("host_bw_gbs") is not None else ((bw_val / 1e9) if unified else 56.0)
     ic_bw = float(d["interconnect_bw_gbs"]) if d.get("interconnect_bw_gbs") is not None else (host_bw if unified else 0.0)
-    vram = float(d["vram_gb"]) if (d.get("vram_gb") is not None and float(d["vram_gb"]) > 0.0) else 80.0
+
+    if d.get("vram_gb") is not None and float(d["vram_gb"]) > 0.0:
+        raw_vram = float(d["vram_gb"])
+        vram_unit = str(d.get("vram_unit") or "").lower()
+        # Legacy `measure_machine` JSONs before v1.4.1 had `vram_detected=true` without `vram_unit` and divided bytes by 1e9
+        if not vram_unit and d.get("vram_detected") is True:
+            vram = round(raw_vram * 1e9 / _GIB, 2)
+        elif vram_unit in ("decimal_gb", "gb_1e9"):
+            vram = round(raw_vram * 1e9 / _GIB, 2)
+        else:
+            vram = raw_vram
+    else:
+        vram = 80.0
+
+    usable_raw = d.get("usable_vram_gb") if d.get("usable_vram_gb") is not None else d.get("mps_recommended_max_gb")
+    usable_vram = float(usable_raw) if (usable_raw is not None and float(usable_raw) > 0.0) else None
+
+    if vendor == "apple":
+        def_cores, def_sram, def_smem_kb = _infer_apple_topology_defaults(low_name)
+    else:
+        def_cores, def_sram, def_smem_kb = 1, 0.0, 128.0
+
+    sm_cnt = int(d["sm_count"]) if (d.get("sm_count") is not None and int(d["sm_count"]) > 0) else def_cores
+    sram_b = float(d["sram_bytes"]) if (d.get("sram_bytes") is not None and float(d["sram_bytes"]) > 0.0) else def_sram
+    smem_kb = float(d["smem_per_sm_kb"]) if (d.get("smem_per_sm_kb") is not None and float(d["smem_per_sm_kb"]) > 0.0) else def_smem_kb
+
     f_sfu = float(d["F_sfu"]) if d.get("F_sfu") is not None else None
     f_fp32 = float(d["F_fp32"]) if d.get("F_fp32") is not None else None
     gemm_dt = str(d.get("tensor_gemm_dtype") or "bf16").lower()
@@ -183,17 +244,62 @@ def load_profile(path):
         F_sfu=f_sfu,
         tau_graph=tau_g,
         tau_eager=tau_e,
-        sram_bytes=float(d["sram_bytes"]) if d.get("sram_bytes") is not None else 0.0,
+        sram_bytes=sram_b,
+        sm_sram_bytes=smem_kb * 1024.0,
+        smem_per_sm_kb=smem_kb,
         l2_bw_gbs=float(d["l2_bw_gbs"]) if d.get("l2_bw_gbs") is not None else None,
         arch=arch,
-        sm_count=int(d.get("sm_count") or 1),
+        sm_count=sm_cnt,
         supports_bf16=bool(d["supports_bf16"]) if d.get("supports_bf16") is not None else (gemm_dt == "bf16"),
         supports_fp8=bool(d["supports_fp8"]) if d.get("supports_fp8") is not None else (vendor == "nvidia"),
         supports_fp4=bool(d["supports_fp4"]) if d.get("supports_fp4") is not None else False,
         vendor=vendor,
         vram_gb=vram,
+        usable_vram_gb=usable_vram,
         host_bw_gbs=host_bw,
         interconnect_bw_gbs=ic_bw,
         unified_memory=unified,
     )
     return gpu, float(d.get("a0", 0.0)), d.get("costs")
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(
+        description="Inspect/validate calibrated Proofline hardware JSON profiles or run live hardware calibration."
+    )
+    p.add_argument("--inspect", metavar="PROFILE_JSON", default=None, help="load and validate a profile JSON and print reconstructed GPU spec")
+    p.add_argument("--measure", action="store_true", help="run live hardware calibration (`measure_machine`) and optionally save via --out")
+    p.add_argument("--device", default=None, help="device override for --measure (cuda | mps | cpu)")
+    p.add_argument("--n", type=int, default=None, help="GEMM matrix dimension override for --measure")
+    p.add_argument("--out", "-o", default=None, help="output JSON path when running --measure or re-saving --inspect")
+    args = p.parse_args(argv)
+
+    if args.inspect:
+        gpu, a0, costs = load_profile(args.inspect)
+        usable_str = f" (usable {gpu.usable_vram_gb:.2f} GiB)" if gpu.usable_vram_gb else ""
+        print(
+            f"{gpu} | vendor={gpu.vendor} arch={gpu.arch} cores/SMs={gpu.sm_count} "
+            f"VRAM={gpu.vram_gb:.2f} GiB{usable_str} unified={gpu.unified_memory} a0={a0*1e3:.3f} ms"
+        )
+        if args.out:
+            save_profile(gpu, a0, args.out, costs=costs)
+        return
+
+    if args.measure:
+        from .measure_machine import main as mm_main
+
+        fwd: list[str] = []
+        if args.device is not None:
+            fwd += ["--device", args.device]
+        if args.n is not None:
+            fwd += ["--n", str(args.n)]
+        if args.out is not None:
+            fwd += ["--out", args.out]
+        mm_main(fwd)
+        return
+
+    p.print_help(sys.stdout)
+
+
+if __name__ == "__main__":
+    main()

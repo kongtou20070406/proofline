@@ -56,6 +56,13 @@ def _host_bw_gbs(device: GPU) -> float:
     return float(val) if (val is not None and float(val) > 0.0) else 56.0
 
 
+def _spill_bw_gbs(device: GPU) -> float:
+    hbw = _host_bw_gbs(device)
+    if getattr(device, "unified_memory", False):
+        return min(hbw, 7.0)
+    return hbw
+
+
 def _dag_saved_act_bytes(dag: Any, phase: str = "train") -> float:
     if phase == "forward":
         return max(
@@ -215,7 +222,7 @@ def workload_from_module(
         q_shared_w = float(p_total) * b_elem
         peak_vram = float(p_total) * b_elem + float(buf_bytes) + _dag_saved_act_bytes(dag, "forward")
         shared_static_vram = float(p_total) * b_elem + float(buf_bytes)
-        q_pcie = float(dag.input_bytes)
+        q_pcie = 0.0 if getattr(device, "unified_memory", False) else float(dag.input_bytes)
         t_solo_s = float(m_rep["T_stage_l2_recurrent_us"]) * 1e-6
         t_eager_s = float(m_rep["T_eager_us"]) * 1e-6
         n_kern = int(m_rep["n_kernels"])
@@ -239,7 +246,7 @@ def workload_from_module(
         act_vram = _dag_saved_act_bytes(dag, "train")
         peak_vram = static_vram + act_vram
         shared_static_vram = 0.0
-        q_pcie = float(dag.input_bytes)
+        q_pcie = 0.0 if getattr(device, "unified_memory", False) else float(dag.input_bytes)
         tau_g = float(device.tau_graph)
         tau_e = float(device.eager_tau)
         opt_t_s = (opt_hbm / float(device.BW)) + (tau_g * 3.0 if fused_optimizer else tau_e * 4.0 * max(1, n_param_tensors)) / float(g_acc)
@@ -338,6 +345,11 @@ def residual_gpu_envelope(
         return max(0.02, 1.0 - max(0.0, min(98.0, float(pct))) / 100.0)
 
     rem_vram = max(0.1, float(base.vram_gb) - max(0.0, float(used_vram_gb)))
+    rem_usable = (
+        max(0.1, float(base.usable_vram_gb) - max(0.0, float(used_vram_gb)))
+        if base.usable_vram_gb is not None
+        else None
+    )
     base_l2_gbs = float(base.l2_bw_gbs) if base.l2_bw_gbs is not None else (float(base.BW) / 1e9)
     return dataclasses.replace(
         base,
@@ -349,6 +361,7 @@ def residual_gpu_envelope(
         l2_bw_gbs=(float(base.BW) / 1e9 * _rem(bw_util_pct)) if l2_clobbered else base_l2_gbs * _rem(bw_util_pct * 0.5),
         sram_bytes=0.0 if l2_clobbered else float(base.sram_bytes),
         vram_gb=rem_vram,
+        usable_vram_gb=rem_usable,
         host_bw_gbs=_host_bw_gbs(base) * _rem(pcie_util_pct),
     )
 
@@ -381,8 +394,8 @@ def analyze_concurrent_workloads(
     bw_hbm = float(device.BW)
     bw_l2 = float(getattr(device, "l2_bw_gbs", 0.0) or 0.0) * 1e9
     l2_cap = float(getattr(device, "sram_bytes", 0.0) or 0.0)
-    bw_pcie = max(1e9, _host_bw_gbs(device) * 1e9)
-    usable_vram_b = max(0.0, float(device.vram_gb) * 1e9 - float(vram_reserve_gib) * gib)
+    bw_pcie = max(1e9, _spill_bw_gbs(device) * 1e9)
+    usable_vram_b = device.usable_vram_bytes(reserve_gib=vram_reserve_gib)
 
     # 1. Check L2 co-residency cliff across all concurrent active working sets
     total_l2_ws = sum(float(w.l2_working_set_bytes) for w in workloads)
@@ -403,7 +416,8 @@ def analyze_concurrent_workloads(
         else:
             total_vram_b = sum(float(w.peak_vram_bytes) for w in workloads)
     else:
-        ctx_overhead_b = float(max(0, p_cnt - 1)) * float(cuda_context_mib_per_extra_proc) * mib
+        eff_ctx_mib = 32.0 if (getattr(device, "unified_memory", False) and cuda_context_mib_per_extra_proc == 300.0) else float(cuda_context_mib_per_extra_proc)
+        ctx_overhead_b = float(max(0, p_cnt - 1)) * eff_ctx_mib * mib
         total_vram_b = sum(float(w.peak_vram_bytes) for w in workloads) + ctx_overhead_b
 
     vram_spill_bytes = max(0.0, total_vram_b - usable_vram_b)
@@ -618,7 +632,7 @@ def analyze_training_saturation(
     remat_keep_frac = max(0.125, min(0.5, 1.0 / math.sqrt(max(2.0, float(n_stages)))))
     act_per_sample_remat = max(1.0, act_per_sample_store * remat_keep_frac)
 
-    usable_vram_bytes = max(0.0, float(device.vram_gb) * 1e9 - float(vram_reserve_gib) * gib)
+    usable_vram_bytes = device.usable_vram_bytes(reserve_gib=vram_reserve_gib)
     avail_for_act = max(0.0, usable_vram_bytes - v_static_bytes - act_const_store)
     b_max_store = max(1, int(math.floor(avail_for_act / act_per_sample_store))) if avail_for_act > 0 else 0
     b_max_remat = max(1, int(math.floor(avail_for_act / act_per_sample_remat))) if avail_for_act > 0 else 0
@@ -654,9 +668,10 @@ def analyze_training_saturation(
         / float(g_acc)
     )
 
-    q_h2d_cur = float(dag_cur.input_bytes)
-    t_h2d_pinned_s = q_h2d_cur / bw_pcie
-    t_h2d_unpinned_s = q_h2d_cur / (0.45 * bw_pcie) + 5.0e-6
+    is_unified = bool(getattr(device, "unified_memory", False))
+    q_h2d_cur = 0.0 if is_unified else float(dag_cur.input_bytes)
+    t_h2d_pinned_s = 0.0 if is_unified else (q_h2d_cur / bw_pcie)
+    t_h2d_unpinned_s = 0.0 if is_unified else (q_h2d_cur / (0.45 * bw_pcie) + 5.0e-6)
     t_cpu_data_s = float(b_cur) * max(0.0, float(cpu_data_ms_per_sample)) * 1e-3
 
     # Eager / unoptimized user config step time vs fully fused/compiled step time at `b_cur`
@@ -664,7 +679,7 @@ def analyze_training_saturation(
     t_clip_cur_s = t_clip_fused_s if sync_free_grad_clip else t_clip_unopt_s
     t_opt_cur_s = t_opt_fused_s if fused_optimizer else t_opt_unopt_s
     t_sync_log_s = tau_sync_s if per_step_item_sync else 0.0
-    if host_pinned_h2d and not per_step_item_sync:
+    if (host_pinned_h2d or is_unified) and not per_step_item_sync:
         t_step_current_s = max(t_fwd_bwd_eager_s + t_clip_cur_s + t_opt_cur_s, t_h2d_pinned_s, t_cpu_data_s)
     else:
         t_step_current_s = t_fwd_bwd_eager_s + t_clip_cur_s + t_opt_cur_s + t_sync_log_s + max(t_h2d_unpinned_s, t_cpu_data_s)
@@ -732,11 +747,12 @@ def analyze_training_saturation(
     prescriptions: list[dict[str, Any]] = []
     compile_save_us = max(0.0, (t_fwd_bwd_eager_s - (t_fwd_fused_s + t_bwd_fused_s)) * 1e6)
     if compile_save_us > 5.0:
+        graph_note = "" if is_unified else " (and `CUDAGraph` if static shapes)"
         prescriptions.append(
             {
                 "action": "torch_compile_and_cudagraph",
                 "saved_us_per_step": round(compile_save_us, 2),
-                "detail": f"Wrap forward+backward in `torch.compile` (and `CUDAGraph` if static shapes) to cut eager launch & unfused activation spills by {compile_save_us:.1f} us/step.",
+                "detail": f"Wrap forward+backward in `torch.compile`{graph_note} to cut eager launch & unfused activation spills by {compile_save_us:.1f} us/step.",
             }
         )
     if not fused_optimizer and (t_opt_unopt_s - t_opt_fused_s) * 1e6 > 2.0:
@@ -846,7 +862,7 @@ def prove_concurrent_makespan_z3(
     f_sfu_us = float(device.sfu_flops()) / 1e6
     bw_hbm_us = float(device.BW) / 1e6
     bw_l2_us = max(bw_hbm_us, (float(getattr(device, "l2_bw_gbs", 0.0) or 0.0) * 1e9) / 1e6)
-    bw_pcie_us = max(1e3, _host_bw_gbs(device) * 1e3)
+    bw_pcie_us = max(1e3, _spill_bw_gbs(device) * 1e3)
     spill_b = float(rep["vram_spill_GiB"]) * float(1024**3)
 
     solver = z3.Solver()
@@ -945,7 +961,7 @@ def emit_concurrent_lean4_certificate(
     f_tc_us = max(1, int(math.ceil(float(device.peak_flops("bf16")) / 1e6)))
     f_alu_us = max(1, int(math.ceil(float(device.peak_flops("fp32")) / 1e6)))
     bw_hbm_us = max(1, int(math.ceil(float(device.BW) / 1e6)))
-    bw_pcie_us = max(1, int(math.ceil(max(1e9, _host_bw_gbs(device) * 1e9) / 1e6)))
+    bw_pcie_us = max(1, int(math.ceil(max(1e9, _spill_bw_gbs(device) * 1e9) / 1e6)))
 
     w_tc = max(0, int(math.floor(sum(float(w.W_tc_flops) for w in workloads))))
     w_alu = max(0, int(math.floor(sum(float(w.W_alu_flops) for w in workloads))))

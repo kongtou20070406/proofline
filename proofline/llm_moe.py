@@ -549,7 +549,9 @@ def analyze_llm_generation(
         "mtp_weights_GB": mtp_weights_gb,
         "vram_kv_cache_GB": vram_kv_end_gb,
         "vram_total_min_GB": vram_weights_gb + vram_kv_end_gb,
-        "fits_vram": (vram_weights_gb + vram_kv_end_gb) <= float(device.vram_gb),
+        "vram_total_min_GiB": (vram_weights_gb + vram_kv_end_gb) * 1e9 / float(1024**3),
+        "usable_vram_GiB": device.usable_vram_bytes() / float(1024**3),
+        "fits_vram": (vram_weights_gb + vram_kv_end_gb) * 1e9 <= device.usable_vram_bytes(),
     }
 
 
@@ -1778,7 +1780,7 @@ def analyze_gguf_generation(
         vram_draft_kv_gib = 0.0
     vram_ssm_gib = (q_ssm_state_one_way + draft_ssm_bytes) / gib
     vram_total_gib = vram_main_gib + vram_draft_gib + vram_kv_alloc_gib + vram_draft_kv_gib + vram_ssm_gib
-    dev_vram_gib = float(device.vram_gb) * (1e9 / gib)
+    dev_vram_gib = device.usable_vram_bytes() / gib
 
     return {
         "model_info": info,
@@ -1894,8 +1896,8 @@ def analyze_moe_offload_placement(
         kv_step_read_bytes = float(n_full * b_sz * int(hdr["n_kv_heads"]) * dh_kv * eff_kv_seq) * b_kv + 2.0 * ssm_bytes
         model_name = str(hdr["name"])
 
-    dev_vram_bytes = float(device.vram_gb) * 1e9
-    usable_vram_bytes = max(0.0, dev_vram_bytes - float(vram_reserve_gib) * gib)
+    is_unified = bool(getattr(device, "unified_memory", False))
+    usable_vram_bytes = device.usable_vram_bytes(reserve_gib=vram_reserve_gib)
     pinned_gpu_bytes = always_active_bytes + kv_alloc_bytes + ssm_bytes + (mtp_bytes if spec_tokens > 0 else 0.0)
     rem_vram_for_exps = max(0.0, usable_vram_bytes - pinned_gpu_bytes)
 
@@ -1905,7 +1907,11 @@ def analyze_moe_offload_placement(
     host_exp_layers = layers - gpu_exp_layers
 
     host_required_bytes = routed_pool_bytes * f_host_exps + ngram_bytes
-    fits_host_and_vram = (pinned_gpu_bytes <= usable_vram_bytes) and (host_required_bytes <= float(host_ram_gb) * 1e9)
+    if is_unified:
+        # Unified memory holds CPU+GPU tensors in one pool; overflow swaps to disk rather than a separate DDR5 pool
+        fits_host_and_vram = (pinned_gpu_bytes + routed_pool_bytes + ngram_bytes) <= usable_vram_bytes
+    else:
+        fits_host_and_vram = (pinned_gpu_bytes <= usable_vram_bytes) and (host_required_bytes <= float(host_ram_gb) * gib)
 
     if e_tot > 0 and k_top > 0:
         act_frac_1 = float(k_top) / float(e_tot)
@@ -1915,12 +1921,16 @@ def analyze_moe_offload_placement(
         act_frac_m = 1.0
 
     bw_vram = float(device.BW)
-    bw_host = max(1e9, float(host_bw_gbs) * 1e9)
-    bw_pcie = max(1e9, float(getattr(device, "pcie_bw_gbs", 56.0) or 56.0) * 1e9)
+    bw_host = bw_vram if is_unified else max(1e9, float(host_bw_gbs) * 1e9)
+    bw_pcie = bw_vram if is_unified else max(1e9, float(getattr(device, "host_bw_gbs", 56.0) or 56.0) * 1e9)
 
     q_gpu_step = always_active_bytes + kv_step_read_bytes + (routed_pool_bytes * f_gpu_exps * act_frac_m)
     q_host_active_step = routed_pool_bytes * f_host_exps * act_frac_m
-    q_pcie_act_sync = float(host_exp_layers * 2 * m_verify * d * 2) + (float(4 * m_verify * d * 2) if ngram_bytes > 0 else 0.0)
+    q_pcie_act_sync = (
+        0.0
+        if is_unified
+        else float(host_exp_layers * 2 * m_verify * d * 2) + (float(4 * m_verify * d * 2) if ngram_bytes > 0 else 0.0)
+    )
     q_host_naive_dense_step = routed_pool_bytes * f_host_exps
 
     t_gpu_part_s = q_gpu_step / bw_vram
@@ -1979,7 +1989,7 @@ def prove_hybrid_moe_offload_bound_z3(
         vram_reserve_gib=vram_reserve_gib,
     )
     gib = float(1024**3)
-    usable_vram_b = max(0.0, float(device.vram_gb) * 1e9 - float(vram_reserve_gib) * gib)
+    usable_vram_b = device.usable_vram_bytes(reserve_gib=vram_reserve_gib)
     pinned_b = float(rep["pinned_backbone_and_kv_GiB"]) * gib
     pool_b = float(rep["routed_expert_pool_GiB"]) * gib
     act_frac_min = (float(cfg.top_k) / float(cfg.n_routed_experts)) if cfg.is_moe else 1.0
