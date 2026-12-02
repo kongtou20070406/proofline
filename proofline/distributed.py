@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import numbers
+import re
 import subprocess
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
@@ -174,15 +176,15 @@ def analyze_collective(
                     remote_volume = min(remote_volume, max(0.0, capacity - volume))
                 remote_latency, _, _ = _collective_tier(op, msg_bytes, nodes, uplink, protocol, skew)
                 latency += remote_latency
-                bandwidth += remote_volume * local / (uplink.bw_uni_gbs * 1000)
+                bandwidth += remote_volume / (uplink.bw_uni_gbs * 1000)
                 volume += remote_volume
             else:
-                # Each node stripes the remote phase across its local ranks.
+                # Each node stripes the remote phase across its local ranks (one rail per GPU).
                 remote_latency, remote_time, remote_bytes = _collective_tier(
                     op, msg_bytes, nodes, uplink, protocol, skew
                 )
                 latency += remote_latency
-                bandwidth += remote_time
+                bandwidth += remote_time / local
                 volume += remote_bytes / local
 
     return {
@@ -214,15 +216,19 @@ class ParallelStrategy:
     moe_skew_factor: float = 1.25
 
     def __post_init__(self) -> None:
-        degrees = (self.dp, self.tp, self.pp, self.cp, self.ep, self.num_microbatches)
-        if any(type(degree) is not int or degree < 1 for degree in degrees):
-            raise ValueError("parallel degrees and num_microbatches must be positive integers")
+        degree_names = ("dp", "tp", "pp", "cp", "ep", "num_microbatches")
+        for attr in degree_names:
+            val = getattr(self, attr)
+            if isinstance(val, bool) or not isinstance(val, numbers.Integral) or int(val) < 1:
+                raise ValueError("parallel degrees and num_microbatches must be positive integers")
+            object.__setattr__(self, attr, int(val))
+        if isinstance(self.zero_stage, bool) or not isinstance(self.zero_stage, numbers.Integral) or int(self.zero_stage) not in (0, 1, 2, 3):
+            raise ValueError("zero_stage must be between 0 and 3")
+        object.__setattr__(self, "zero_stage", int(self.zero_stage))
         if (self.dp * self.tp * self.cp) % self.ep:
             raise ValueError("ep must divide dp * tp * cp")
         if self.sequence_parallel and self.tp == 1:
             raise ValueError("sequence_parallel requires tp > 1")
-        if self.zero_stage not in (0, 1, 2, 3):
-            raise ValueError("zero_stage must be between 0 and 3")
         if self.comm_protocol not in _PROTOCOLS:
             raise ValueError(f"unknown communication protocol {self.comm_protocol!r}")
         if not math.isfinite(self.moe_skew_factor):
@@ -291,15 +297,19 @@ class _Communication:
                  cross_node=remote)
 
 
+def _is_pos_int(v: Any) -> bool:
+    return isinstance(v, numbers.Integral) and not isinstance(v, bool)
+
+
 def _shape_of(value: Any) -> tuple[int, ...]:
     """Recover the leading tensor shape from a supported input specification."""
     if torch.is_tensor(value):
-        return tuple(value.shape)
+        return tuple(int(d) for d in value.shape)
     if isinstance(value, dict):
         children = value.values()
     elif isinstance(value, (tuple, list)):
-        if all(type(dim) is int for dim in value):
-            return tuple(value)
+        if value and all(_is_pos_int(dim) for dim in value):
+            return tuple(int(dim) for dim in value)
         children = value
     else:
         return ()
@@ -314,6 +324,7 @@ class _ModuleProfile:
     act_payload: float
     parameters: int
     trainable: int
+    max_param_elems: int
     buffers: int
     blocks: int
     attention_blocks: int
@@ -330,12 +341,24 @@ def _module_profile(model: nn.Module, example_input: Any, gpu: GPU, dtype: Any, 
         raise RuntimeError(f"distributed meta trace failed: {dag.notes['trace_error']}")
     bounds = evaluate_dag_bounds(dag, gpu, phase="train_store" if train else "forward")
     gemms = [node for node in dag.nodes if node.kind == "gemm"]
+    compute_ops = [
+        node for node in dag.nodes
+        if node.kind in ("gemm", "conv", "deform_conv", "sdpa", "recurrent_step", "local_prop")
+    ]
     # Paired projections usually end at the hidden size and pass through a wider interior.
-    payload = min((node.attrs["out_bytes"] for node in gemms if node.attrs.get("out_bytes")), default=0.0)
+    payload = min((node.attrs["out_bytes"] for node in compute_ops if node.attrs.get("out_bytes")), default=0.0)
     attention = [node for node in dag.nodes if node.kind == "sdpa"]
     attention_work = sum(node.W_fwd + (node.W_bwd_dx + node.W_bwd_dw if train else 0.0) for node in attention)
     kv_payload = max((node.Q_fwd - 2 * node.attrs.get("out_bytes", 0.0) for node in attention), default=0.0)
     shape = _shape_of(example_input)
+    container_blocks = max(
+        (
+            len(m) for m in model.modules()
+            if (isinstance(m, nn.ModuleList) or (m is model and isinstance(m, nn.Sequential))) and len(m) >= 2
+        ),
+        default=0,
+    )
+    inferred_blocks = container_blocks or max(1, (len(gemms) // 2) if len(gemms) >= 2 else len(compute_ops))
     return _ModuleProfile(
         bounds["W_tot_GFLOP"] * 1e9,
         bounds["Q_min_io_MB"] * 1e6,
@@ -343,11 +366,11 @@ def _module_profile(model: nn.Module, example_input: Any, gpu: GPU, dtype: Any, 
         payload or max(dag.input_bytes, dag.output_bytes),
         sum(p.numel() for p in model.parameters()),
         sum(p.numel() for p in model.parameters() if p.requires_grad),
+        max((p.numel() for p in model.parameters()), default=0),
         sum(b.numel() * b.element_size() for b in model.buffers()),
-        max((len(m) for m in model.modules() if isinstance(m, nn.ModuleList) and len(m)),
-            default=max(1, len(gemms) // 2)),
+        inferred_blocks,
         len(attention), attention_work, max(0.0, kv_payload),
-        shape[0] if shape else 1, float(dtype_bytes(dag.dtype)), dag.dtype,
+        max(1, shape[0]) if shape else 1, float(dtype_bytes(dag.dtype)), dag.dtype,
     )
 
 
@@ -406,13 +429,19 @@ def _module_result(
     p_shards = dp if s.zero_stage == 3 else 1
     g_shards = dp if s.zero_stage >= 2 else 1
     o_shards = dp if s.zero_stage >= 1 else 1
-    weight_gather = param_bytes / (tp * max(1, profile.blocks)) if p_shards > 1 else 0.0
+    fsdp_unit_bytes = (
+        param_bytes / profile.blocks if profile.blocks > 1 else min(param_bytes, profile.max_param_elems * b)
+    )
+    # Local rank already holds 1/dp of the active FSDP unit; gathering peers adds (dp - 1)/dp of one unit.
+    weight_gather = ((dp - 1) / dp) * fsdp_unit_bytes / tp if p_shards > 1 else 0.0
     static = (param_bytes / p_shards + grad_bytes / g_shards + profile.trainable * opt_bytes / o_shards
               + profile.buffers) / (tp * pp) + weight_gather
     inflight = min(pp, micro) if train else 1
     act_shard = 1 / tp if s.sequence_parallel else 0.35 + 0.65 / tp
     act = profile.saved * act_shard * inflight / (pp * cp)
-    work = profile.work * micro / (tp * pp * cp) + profile.trainable * opt_work / (tp * pp * o_shards)
+    model_work = profile.work * micro / (tp * pp * cp)
+    opt_work_gpu = profile.trainable * opt_work / (tp * pp * o_shards)
+    work = model_work + opt_work_gpu
     # CP shards tokens but every CP rank reads the weights for its local queries.
     weight_io = min(profile.hbm, param_bytes * (2 if train else 1))
     hbm = (weight_io + (profile.hbm - weight_io) * act_shard / cp) * micro / pp
@@ -420,7 +449,8 @@ def _module_result(
     hbm += profile.trainable * opt_hbm / (tp * pp * o_shards)
 
     peak_flops_per_us = gpu.peak_flops(profile.dtype) / 1e6
-    compute_us = work / peak_flops_per_us
+    alu_peak_per_us = gpu.peak_flops("fp32") / 1e6
+    compute_us = model_work / peak_flops_per_us + opt_work_gpu / alu_peak_per_us
     comm = _Communication(ic, s.comm_protocol)
     comm.add_tp(profile.act_payload / cp, (4 if train else 2) * blocks * micro, s, compute_us)
     comm.add_context(
@@ -443,21 +473,24 @@ def _module_result(
 
     sm_ratio = _sm_avail_ratio(gpu, comm.sms)
     flops_per_us = peak_flops_per_us * sm_ratio
+    alu_flops_per_us = alu_peak_per_us * sm_ratio
     bw_per_us = gpu.BW / 1e6
     hbm += comm.hbm_bytes
     exposed = sum(comm.exposed.values())
     overlapped = sum(comm.overlapped.values())
-    busy = max(work / flops_per_us, hbm / bw_per_us, overlapped)
+    compute_step_us = model_work / flops_per_us + opt_work_gpu / alu_flops_per_us
+    busy = max(compute_step_us, hbm / bw_per_us, overlapped)
     bubble = (pp - 1) / (micro + pp - 1)
     step = (busy + exposed) * (micro + pp - 1) / micro
-    components = {"compute": work / flops_per_us, "hbm_memory": hbm / bw_per_us}
+    components = {"compute": compute_step_us, "hbm_memory": hbm / bw_per_us}
     components.update({f"overlapped_{name}_comm": time for name, time in comm.overlapped.items()})
     components.update({f"exposed_{name}_comm": time for name, time in comm.exposed.items()})
     components["pipeline_bubble"] = step * bubble
     global_batch = profile.batch * dp * micro
-    solo_work = profile.work * dp * micro + profile.trainable * opt_work
-    solo_hbm = (weight_io + (profile.hbm - weight_io) * dp) * micro + profile.trainable * opt_hbm
-    solo_time = max(solo_work / peak_flops_per_us, solo_hbm / bw_per_us)
+    solo_time = max(
+        (profile.work * dp * micro) / peak_flops_per_us + (profile.trainable * opt_work) / alu_peak_per_us,
+        ((weight_io + (profile.hbm - weight_io) * dp) * micro + profile.trainable * opt_hbm) / bw_per_us,
+    )
     return {
         "strategy": s.to_dict(),
         "world_size": s.world_size,
@@ -469,8 +502,11 @@ def _module_result(
         "W_per_gpu_GFLOP": work / 1e9,
         "Q_hbm_per_gpu_MB": hbm / 1e6,
         "work_flops_per_gpu": work,
+        "model_work_flops_per_gpu": model_work,
+        "opt_work_flops_per_gpu": opt_work_gpu,
         "hbm_bytes_per_gpu": hbm,
         "flops_available_per_us": flops_per_us,
+        "alu_flops_available_per_us": alu_flops_per_us,
         "hbm_bytes_per_us": bw_per_us,
         "comm_sms_used": comm.sms,
         "sm_avail_ratio": sm_ratio,
@@ -733,13 +769,14 @@ def _parallel_candidates(
                 continue
             for cp in _divisors(world // (tp * pp)) if allow_cp else (1,):
                 dp = world // (tp * pp * cp)
-                if batch % dp:
+                if dp > batch:
                     continue
+                b_dp = math.ceil(batch / dp)
                 expert_degrees = (1,)
                 if cfg and cfg.is_moe:
                     expert_degrees = _divisors(math.gcd(dp * tp * cp, cfg.n_routed_experts))
                 zeros = range(4) if train and dp > 1 else (0,)
-                micros = _divisors(batch // dp) if pp > 1 else (1,)
+                micros = _divisors(b_dp) if pp > 1 else (1,)
                 for ep in expert_degrees:
                     for zero in zeros:
                         for micro in micros:
@@ -777,8 +814,10 @@ def recommend_optimal_parallelism(
     gen_len: int = 64, objective: str = "max_throughput", allow_protocols: Sequence[str] = _PROTOCOLS,
 ) -> dict[str, Any]:
     """Rank VRAM-fitting configurations at a fixed global batch."""
-    if type(world_size) is not int or type(global_batch_size) is not int or min(world_size, global_batch_size) < 1:
+    if not _is_pos_int(world_size) or not _is_pos_int(global_batch_size) or min(int(world_size), int(global_batch_size)) < 1:
         raise ValueError("world_size and global_batch_size must be positive integers")
+    world_size = int(world_size)
+    global_batch_size = int(global_batch_size)
     if (model is None) == (llm_config is None) or (model is not None and example_input is None):
         raise ValueError("provide either llm_config or both model and example_input")
     if objective not in ("max_throughput", "min_latency", "pareto"):
@@ -808,11 +847,14 @@ def recommend_optimal_parallelism(
 
     def evaluate(s: ParallelStrategy) -> dict[str, Any]:
         if model is not None:
-            b = global_batch_size // (s.dp * s.num_microbatches)
+            b_dp = math.ceil(global_batch_size / s.dp)
+            b = max(1, math.ceil(b_dp / s.num_microbatches))
             if b not in profiles:
                 profiles[b] = _module_profile(model, _scale_batch_spec(example_input, b), gpu, dtype, train)
             result = _module_result(profiles[b], gpu, s, ic, train, "adamw", 2.0)
-            latency, throughput = result["T_step_floor_us"], result["global_samples_per_sec"]
+            latency = result["T_step_floor_us"]
+            throughput = global_batch_size * 1e6 / latency if latency else 0.0
+            result = {**result, "global_batch_size": global_batch_size, "global_samples_per_sec": throughput}
         else:
             result = analyze_distributed_llm(
                 llm_config, gpu, s, interconnect=ic, prompt_len=prompt_len, gen_len=gen_len,
@@ -835,8 +877,13 @@ def recommend_optimal_parallelism(
     fitting = [result for result in results if result["fits_vram_per_gpu"]]
     frontier = _pareto_frontier(fitting)
     if not frontier:
-        advice = [f"None of the {len(results)} valid layouts fit the per-GPU VRAM budget."]
-        if results:
+        if not results:
+            advice = [
+                f"No valid parallel factorization of world_size={world_size} matched head/layer counts and "
+                f"global_batch_size={global_batch_size} (increase global_batch_size or adjust world_size)."
+            ]
+        else:
+            advice = [f"None of the {len(results)} valid layouts fit the per-GPU VRAM budget."]
             lightest = min(results, key=lambda result: result["peak_vram_per_gpu_GiB"])
             advice.append(f"The lightest layout needs {lightest['peak_vram_per_gpu_GiB']:.2f} GiB per GPU.")
         return {"best": None, "pareto_frontier": [], "advice": advice, "world_size": world_size,
@@ -896,7 +943,8 @@ def recommend_optimal_parallelism(
         advice.append(f"Sequence parallelism frees {saved:.3f} GiB per GPU here. "
                       f"With SP {'disabled' if s.sequence_parallel else 'enabled'}, the estimate is {toggled['latency_us']:.2f} us.")
     if s.pp > 1:
-        next_micro = next((m for m in _divisors(global_batch_size // s.dp) if m > s.num_microbatches), None)
+        b_dp_cur = math.ceil(global_batch_size / s.dp)
+        next_micro = next((m for m in _divisors(b_dp_cur) if m > s.num_microbatches), None)
         if next_micro is not None:
             larger = evaluate(replace(s, num_microbatches=next_micro))
             advice.append(f"Using {next_micro} microbatches at the same global batch gives "
@@ -925,31 +973,39 @@ def prove_distributed_step_z3(
     report = analyze_distributed_module(model, example_input, gpu, strategy,
                                         interconnect=interconnect, dtype=dtype, phase=phase)
 
-    def real(key: str) -> Any:
-        return z3.RealVal(str(report[key]))
+    def qval(val: float) -> Any:
+        frac = Fraction(max(0.0, float(val)))
+        return z3.Q(frac.numerator, frac.denominator)
 
     exposed, overlap, step = z3.Reals("T_exposed T_overlapped T_step")
     s = report["strategy"]
     micro, pp = s["num_microbatches"], s["pp"]
     solver = z3.Solver()
     solver.set(unsat_core=True)
+    tc_us = qval(report["model_work_flops_per_gpu"]) / qval(max(1e-9, report["flops_available_per_us"]))
+    alu_us = qval(report["opt_work_flops_per_gpu"]) / qval(max(1e-9, report["alu_flops_available_per_us"]))
     constraints = {
-        "exposed_collectives": exposed >= real("comm_exposed_us"),
-        "compute_capacity": overlap * real("flops_available_per_us") >= real("work_flops_per_gpu"),
-        "hbm_capacity": overlap * real("hbm_bytes_per_us") >= real("hbm_bytes_per_gpu"),
-        "overlapped_collectives": overlap >= real("comm_overlapped_us"),
+        "nonnegative_step": step >= 0,
+        "exposed_collectives": exposed >= qval(report["comm_exposed_us"]),
+        "compute_capacity": overlap >= tc_us + alu_us,
+        "hbm_capacity": overlap * qval(max(1e-9, report["hbm_bytes_per_us"])) >= qval(report["hbm_bytes_per_gpu"]),
+        "overlapped_collectives": overlap >= qval(report["comm_overlapped_us"]),
         "pipeline_schedule": micro * step >= (micro + pp - 1) * (overlap + exposed),
     }
     for label, constraint in constraints.items():
         solver.assert_and_track(constraint, label)
 
-    bound = real("T_step_floor_us")
+    bound = qval(report["T_step_floor_us"])
+    eps_q = qval(eps_rel)
     solver.push()
-    solver.assert_and_track(step < bound * (1 - z3.RealVal(str(eps_rel))), "faster_step")
+    if float(report["T_step_floor_us"]) > 0.0:
+        solver.assert_and_track(step < bound * (1 - eps_q), "faster_step")
+    else:
+        solver.assert_and_track(step < 0, "faster_step")
     lower_status = solver.check()
     core = [str(label) for label in solver.unsat_core()] if lower_status == z3.unsat else []
     solver.pop()
-    solver.add(step <= bound * z3.RealVal("1.00001") + z3.RealVal("0.000001"))
+    solver.add(step <= bound * z3.Q(100001, 100000) + z3.Q(1, 1000000))
     witness_status = solver.check()
     return {
         "proven": lower_status == z3.unsat and witness_status == z3.sat,
@@ -961,27 +1017,39 @@ def prove_distributed_step_z3(
     }
 
 
-def _lean_certificate_source(report: dict[str, Any]) -> tuple[str, int]:
-    flops_rate = math.ceil(report["flops_available_per_us"])
-    hbm_rate = math.ceil(report["hbm_bytes_per_us"])
-    flops = math.floor(report["work_flops_per_gpu"])
-    hbm = math.floor(report["hbm_bytes_per_gpu"])
-    exposed = math.floor(Fraction(str(report["comm_exposed_us"])) * 1000)
-    comm = math.floor(Fraction(str(report["comm_overlapped_us"])) * 1000)
+def _safe_lean_ns(text: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", text)
+    return ("M_" + cleaned) if (not cleaned or cleaned[0].isdigit()) else cleaned
+
+
+def _lean_certificate_source(report: dict[str, Any], model_name: str = "Model") -> tuple[str, int]:
+    flops_rate = max(1, math.ceil(report["flops_available_per_us"]))
+    alu_rate = max(1, math.ceil(report["alu_flops_available_per_us"]))
+    hbm_rate = max(1, math.ceil(report["hbm_bytes_per_us"]))
+    model_flops = max(0, math.floor(report["model_work_flops_per_gpu"]))
+    opt_flops = max(0, math.floor(report["opt_work_flops_per_gpu"]))
+    hbm = max(0, math.floor(report["hbm_bytes_per_gpu"]))
+    exposed = max(0, math.floor(Fraction(max(0.0, float(report["comm_exposed_us"]))) * 1000))
+    comm = max(0, math.floor(Fraction(max(0.0, float(report["comm_overlapped_us"]))) * 1000))
     s = report["strategy"]
-    micro = s["num_microbatches"]
-    slots = micro + s["pp"] - 1
-    compute_ns = (1000 * flops) // flops_rate
+    micro = max(1, int(s["num_microbatches"]))
+    slots = micro + int(s["pp"]) - 1
+    tc_ns = (1000 * model_flops) // flops_rate
+    alu_ns = (1000 * opt_flops) // alu_rate
+    compute_ns = tc_ns + alu_ns
     hbm_ns = (1000 * hbm) // hbm_rate
     busy_ns = max(compute_ns, hbm_ns, comm)
     certified_ns = slots * (exposed + busy_ns) // micro
+    ns = _safe_lean_ns(f"DistStep_{model_name}_dp{s['dp']}_tp{s['tp']}_pp{s['pp']}")
     source = f"""import Std
 
-namespace Proofline.DistributedStep
+namespace {ns}
 
 def flopsPerUs : Nat := {flops_rate}
+def aluFlopsPerUs : Nat := {alu_rate}
 def hbmBytesPerUs : Nat := {hbm_rate}
-def workFlops : Nat := {flops}
+def modelWorkFlops : Nat := {model_flops}
+def optWorkFlops : Nat := {opt_flops}
 def hbmBytes : Nat := {hbm}
 def exposedNs : Nat := {exposed}
 def collectiveOverlapNs : Nat := {comm}
@@ -993,17 +1061,26 @@ def certifiedNs : Nat := {certified_ns}
 structure ValidSchedule where
   stepNs : Nat
   exposedTimeNs : Nat
+  tcTimeNs : Nat
+  aluTimeNs : Nat
   overlappedTimeNs : Nat
   exposed_ok : exposedNs ≤ exposedTimeNs
-  compute_ok : 1000 * workFlops ≤ flopsPerUs * overlappedTimeNs
+  tc_ok : 1000 * modelWorkFlops ≤ flopsPerUs * tcTimeNs
+  alu_ok : 1000 * optWorkFlops ≤ aluFlopsPerUs * aluTimeNs
+  compute_split_ok : tcTimeNs + aluTimeNs ≤ overlappedTimeNs
   hbm_ok : 1000 * hbmBytes ≤ hbmBytesPerUs * overlappedTimeNs
   comm_ok : collectiveOverlapNs ≤ overlappedTimeNs
   pipeline_ok : pipelineSlots * (exposedTimeNs + overlappedTimeNs) ≤ microbatches * stepNs
 
 theorem distributed_step_lower_bound (s : ValidSchedule) : certifiedNs ≤ s.stepNs := by
+  have htc : {tc_ns} ≤ s.tcTimeNs :=
+    Nat.le_of_mul_le_mul_left (Nat.le_trans (by decide : flopsPerUs * {tc_ns} ≤ 1000 * modelWorkFlops)
+      s.tc_ok) (by decide)
+  have halu : {alu_ns} ≤ s.aluTimeNs :=
+    Nat.le_of_mul_le_mul_left (Nat.le_trans (by decide : aluFlopsPerUs * {alu_ns} ≤ 1000 * optWorkFlops)
+      s.alu_ok) (by decide)
   have compute : {compute_ns} ≤ s.overlappedTimeNs :=
-    Nat.le_of_mul_le_mul_left (Nat.le_trans (by decide : flopsPerUs * {compute_ns} ≤ 1000 * workFlops)
-      s.compute_ok) (by decide)
+    Nat.le_trans (Nat.add_le_add htc halu) s.compute_split_ok
   have hbm : {hbm_ns} ≤ s.overlappedTimeNs :=
     Nat.le_of_mul_le_mul_left (Nat.le_trans (by decide : hbmBytesPerUs * {hbm_ns} ≤ 1000 * hbmBytes)
       s.hbm_ok) (by decide)
@@ -1022,7 +1099,7 @@ theorem distributed_step_lower_bound (s : ValidSchedule) : certifiedNs ≤ s.ste
 
 #print axioms distributed_step_lower_bound
 
-end Proofline.DistributedStep
+end {ns}
 """
     return source, certified_ns
 
@@ -1035,7 +1112,7 @@ def emit_distributed_lean4_certificate(
     """Write a standalone Lean certificate with conservatively rounded inputs."""
     report = analyze_distributed_module(model, example_input, gpu, strategy,
                                         interconnect=interconnect, dtype=dtype, phase=phase)
-    source, certified_ns = _lean_certificate_source(report)
+    source, certified_ns = _lean_certificate_source(report, model.__class__.__name__)
     path = Path(out_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(source, encoding="utf-8")
@@ -1055,7 +1132,8 @@ def emit_distributed_lean4_certificate(
             result["stdout"] = "lean binary not found in PATH"
         else:
             proc = subprocess.run(
-                [lean, "-DwarningAsError=true", str(path)], capture_output=True, encoding="utf-8", timeout=60,
+                [lean, "-DwarningAsError=true", str(path)],
+                capture_output=True, encoding="utf-8", errors="replace", timeout=60,
             )
             result.update(verified=proc.returncode == 0, exit_code=proc.returncode,
                           stdout=(proc.stdout + "\n" + proc.stderr).strip())

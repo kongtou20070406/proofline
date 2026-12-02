@@ -48,16 +48,6 @@ from .distributed import (
     prove_distributed_step_z3,
     recommend_optimal_parallelism,
 )
-from .formal_prover import (
-    derive_symbolic_bounds,
-    emit_canonical_lean4_certificate,
-    emit_lean4_certificate,
-    emit_rewrite_lean4_certificate,
-    prove_canonical_bound_z3,
-    prove_lower_bound_z3,
-    prove_microarch_bound_z3,
-    prove_rewrite_family_z3,
-)
 from .graph_rewrites import RewriteGroup, RewriteVariant, enumerate_rewrite_candidates
 from .latency_bounds import phase_report, print_phase_report, trace_stages
 from .llm_moe import (
@@ -201,12 +191,31 @@ __all__ = [
     "dag_from_op",
     "dag_from_torch_module",
     "evaluate_dag_bounds",
-    "prove_lower_bound_z3",
-    "prove_canonical_bound_z3",
-    "prove_microarch_bound_z3",
-    "prove_rewrite_family_z3",
-    "derive_symbolic_bounds",
-    "emit_lean4_certificate",
-    "emit_canonical_lean4_certificate",
-    "emit_rewrite_lean4_certificate",
 ]
+
+try:
+    from .formal_prover import (
+        derive_symbolic_bounds,
+        emit_canonical_lean4_certificate,
+        emit_lean4_certificate,
+        emit_rewrite_lean4_certificate,
+        prove_canonical_bound_z3,
+        prove_lower_bound_z3,
+        prove_microarch_bound_z3,
+        prove_rewrite_family_z3,
+    )
+
+    __all__.extend(
+        [
+            "prove_lower_bound_z3",
+            "prove_canonical_bound_z3",
+            "prove_microarch_bound_z3",
+            "prove_rewrite_family_z3",
+            "derive_symbolic_bounds",
+            "emit_lean4_certificate",
+            "emit_canonical_lean4_certificate",
+            "emit_rewrite_lean4_certificate",
+        ]
+    )
+except ImportError:
+    pass

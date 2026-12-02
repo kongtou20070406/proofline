@@ -14,6 +14,7 @@ import contextvars
 import copy
 import functools
 import inspect
+import numbers
 import sys
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Mapping, Sequence
@@ -253,7 +254,9 @@ def _dedup_tensor_bytes(tensors: Sequence[torch.Tensor]) -> int:
 
 
 def _is_int_shape(obj: Any) -> bool:
-    return isinstance(obj, (tuple, list)) and len(obj) > 0 and all(type(x) is int or isinstance(x, int) and not isinstance(x, bool) for x in obj)
+    return isinstance(obj, (tuple, list)) and len(obj) > 0 and all(
+        isinstance(x, numbers.Integral) and not isinstance(x, bool) for x in obj
+    )
 
 
 def _materialize_one_meta(item: Any, target_dtype: torch.dtype, complex_target: torch.dtype) -> Any:
@@ -266,7 +269,7 @@ def _materialize_one_meta(item: Any, target_dtype: torch.dtype, complex_target: 
             dt = item.dtype
         return torch.empty(item.shape, device="meta", dtype=dt)
     if _is_int_shape(item):
-        return torch.empty(*item, device="meta", dtype=target_dtype)
+        return torch.empty(*(int(d) for d in item), device="meta", dtype=target_dtype)
     if isinstance(item, tuple):
         return tuple(_materialize_one_meta(v, target_dtype, complex_target) for v in item)
     if isinstance(item, list):

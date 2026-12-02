@@ -250,7 +250,7 @@ def main() -> None:
             if a.recommend_parallel:
                 report = recommend_optimal_parallelism(
                     world_size=a.recommend_parallel, gpu=gpu, model=model, example_input=shape,
-                    global_batch_size=shape[0], **options,
+                    global_batch_size=max(1, shape[0]) if shape else 1, **options,
                 )
             else:
                 report = analyze_distributed_module(model, shape, gpu, a.dist, **options)

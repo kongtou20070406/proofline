@@ -25,6 +25,7 @@ Designed for three practical workflows:
 from __future__ import annotations
 
 import json
+import numbers
 import os
 import pathlib
 import subprocess
@@ -45,9 +46,9 @@ def _scale_batch_spec(input_spec: Any, batch_size: int) -> Any:
     if torch.is_tensor(input_spec):
         if input_spec.dim() == 0:
             return input_spec
-        return torch.empty((batch_size, *input_spec.shape[1:]), device="meta", dtype=input_spec.dtype)
-    if isinstance(input_spec, (tuple, list)) and input_spec and all(isinstance(x, int) and not isinstance(x, bool) for x in input_spec):
-        return (batch_size, *input_spec[1:])
+        return torch.empty((int(batch_size), *input_spec.shape[1:]), device="meta", dtype=input_spec.dtype)
+    if isinstance(input_spec, (tuple, list)) and input_spec and all(isinstance(x, numbers.Integral) and not isinstance(x, bool) for x in input_spec):
+        return (int(batch_size), *(int(d) for d in input_spec[1:]))
     if isinstance(input_spec, tuple):
         if len(input_spec) == 2 and isinstance(input_spec[0], (tuple, list)) and isinstance(input_spec[1], dict):
             return (

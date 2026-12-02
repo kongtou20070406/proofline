@@ -229,3 +229,65 @@ def test_optimal_parallelism_recommender_and_formal_proofs(tmp_path: Path) -> No
         assert lean_cert["verified"] is True
 
     assert (ROOT / "proofs" / "DistributedCollectivesBounds.lean").is_file()
+
+
+def test_adversarial_edge_cases_and_core_only_imports(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+    import numpy as np
+
+    gpu_5090 = GPU_PRESETS["rtx5090_measured"]
+
+    # 1. Single nn.Linear (blocks == 1, no ModuleList): ZeRO-3 static VRAM MUST still be strictly < ZeRO-2 < ZeRO-1 < DDP!
+    one_lin = nn.Linear(512, 512)
+    v_ddp = analyze_distributed_module(one_lin, (8, 512), gpu_5090, ParallelStrategy(dp=4, zero_stage=0))["vram_static_per_gpu_GiB"]
+    v_z1 = analyze_distributed_module(one_lin, (8, 512), gpu_5090, ParallelStrategy(dp=4, zero_stage=1))["vram_static_per_gpu_GiB"]
+    v_z2 = analyze_distributed_module(one_lin, (8, 512), gpu_5090, ParallelStrategy(dp=4, zero_stage=2))["vram_static_per_gpu_GiB"]
+    v_z3 = analyze_distributed_module(one_lin, (8, 512), gpu_5090, ParallelStrategy(dp=4, zero_stage=3))["vram_static_per_gpu_GiB"]
+    assert v_z3 < v_z2 < v_z1 < v_ddp
+
+    # 2. nn.Sequential ConvNet (no GEMM, no ModuleList): supports PP=4 & non-divisible global_batch_size=6 & np.int64!
+    cnn = nn.Sequential(
+        nn.Conv2d(32, 32, 3, padding=1),
+        nn.Conv2d(32, 32, 3, padding=1),
+        nn.Conv2d(32, 32, 3, padding=1),
+        nn.Conv2d(32, 32, 3, padding=1),
+    )
+    rec_cnn = recommend_optimal_parallelism(
+        world_size=np.int64(4),
+        gpu=gpu_5090,
+        model=cnn,
+        example_input=(np.int64(6), 32, 32, 32),
+        global_batch_size=np.int64(6),
+        phase="train",
+    )
+    assert rec_cnn["best"] is not None
+    assert any(c["strategy"]["pp"] > 1 for c in rec_cnn["pareto_frontier"]) or rec_cnn["num_candidates"] >= 4
+
+    # 3. Multi-node 16-GPU (2 nodes x 8 H100, 50 GB/s IB NDR per GPU) rail-striped bandwidth consistency
+    c16_ar = analyze_collective("all_reduce", 160_000_000, 16, "nvswitch_nvlink4")
+    # Intra-node 280 MB / 450 GB/s (622.22 us) + inter-node rail-striped 20 MB / 50 GB/s (400.00 us) = 1022.22 us (not 3822 us!)
+    assert abs(c16_ar["T_bandwidth_us"] - (280_000_000 / 450_000 + 20_000_000 / 50_000)) < 1e-6
+    c16_a2a = analyze_collective("all_to_all", 80_000_000, 16, "nvswitch_nvlink4")
+    # Remote AllToAll per GPU is 40 MB over 50 GB/s = 800 us + intra-node 35 MB over 450 GB/s = 78 us (~878 us, NOT 6400 us!)
+    assert c16_a2a["T_bandwidth_us"] < 1200.0
+
+    # 4. Zero-FLOP / zero-parameter nn.Identity() in Z3 + Lean 4
+    pytest.importorskip("z3")
+    id_mod = nn.Identity()
+    z3_id = prove_distributed_step_z3(id_mod, (4, 64), gpu_5090, ParallelStrategy(dp=2), phase="forward")
+    assert z3_id["proven"] is True
+    lean_bin = _find_lean_bin()
+    cert_id = emit_distributed_lean4_certificate(
+        id_mod, (4, 64), gpu_5090, ParallelStrategy(dp=2), tmp_path / "IdCert.lean", phase="forward", verify=bool(lean_bin)
+    )
+    if lean_bin:
+        assert cert_id["verified"] is True
+
+    # 5. Core-only `import proofline` (with z3 & sympy blocked) MUST succeed cleanly
+    code = (
+        "import sys; sys.modules['z3'] = None; sys.modules['sympy'] = None; "
+        "import proofline; assert hasattr(proofline, 'recommend_optimal_parallelism')"
+    )
+    proc = subprocess.run([sys.executable, "-E", "-s", "-X", "utf8", "-B", "-c", code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr

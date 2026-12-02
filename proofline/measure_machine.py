@@ -143,9 +143,9 @@ def _measure_sfu_peak(dev_or_str: torch.device | str, it_bw: int) -> tuple[float
         except Exception:
             pass
 
-    if hasattr(torch, "compile"):
+    if dev_type != "cpu" and hasattr(torch, "compile"):
         try:
-            sfu_n = 1024 * 1024 if dev_type != "cpu" else 65536
+            sfu_n = 1024 * 1024
             s_in = torch.rand(sfu_n, device=dev_obj, dtype=torch.float32) * 0.8 + 0.1
             compiled_fn = torch.compile(_sfu_chain_32)
             _ = compiled_fn(s_in)
@@ -155,7 +155,7 @@ def _measure_sfu_peak(dev_or_str: torch.device | str, it_bw: int) -> tuple[float
         except Exception:
             pass
 
-    sfu_n = 262144 if dev_type != "cpu" else 65536
+    sfu_n = 262144 if dev_type != "cpu" else 16384
     s_in = torch.rand(sfu_n, device=dev_obj, dtype=torch.float32) * 0.8 + 0.1
     if dev_type == "cuda":
         with torch.cuda.device(dev_obj):
@@ -330,8 +330,8 @@ def measure(dev: str | None = None, n: int | None = None) -> dict:
         "F_bf16": f_low16 if low16_dtype_name == "bf16" else None,
         "F_fp16": f_low16 if low16_dtype_name == "fp16" else None,
         "F_fp32": f_fp32,
-        "F_sfu": f_sfu_val if sfu_fused else None,
-        "F_sfu_unfused_fallback": None if sfu_fused else f_sfu_val,
+        "F_sfu": f_sfu_val if (sfu_fused or dev_type == "cpu") else None,
+        "F_sfu_unfused_fallback": None if (sfu_fused or dev_type == "cpu") else f_sfu_val,
         "sfu_is_register_fused": sfu_fused,
         "sfu_method": sfu_method,
         "BW": bw,

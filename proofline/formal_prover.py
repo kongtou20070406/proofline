@@ -21,8 +21,15 @@ import shutil
 import subprocess
 from typing import Any
 
-import sympy as sp
-import z3
+try:
+    import sympy as sp
+except ImportError:  # pragma: no cover - optional [formal] dependency
+    sp = None  # type: ignore[assignment]
+
+try:
+    import z3
+except ImportError:  # pragma: no cover - optional [formal] dependency
+    z3 = None  # type: ignore[assignment]
 
 from .autodiff_bounds import ComputeDAG, evaluate_dag_bounds
 from .canonical import canonicalize_dag, evaluate_canonical_bounds
@@ -35,8 +42,10 @@ def _find_lean_bin() -> str | None:
     return os.environ.get("PROOFLINE_LEAN_BIN") or shutil.which("lean")
 
 
-def _r(val: float, scale: float = 1.0) -> z3.RatNumRef:
+def _r(val: float, scale: float = 1.0) -> Any:
     """Convert non-negative float precisely into scaled rational for Z3."""
+    if z3 is None:
+        raise ImportError("z3-solver is required for Z3 proofs; install `proofline[formal]`.")
     return z3.Q(int(round(max(val, 0.0) * scale)), 1) if scale != 1.0 else z3.RealVal(f"{float(val):.12g}")
 
 
