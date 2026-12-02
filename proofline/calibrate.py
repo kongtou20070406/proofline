@@ -94,11 +94,98 @@ def predict_category(analysis, costs, a0, gpu):
     return _base(analysis,gpu) + a0 + sum(costs[c]*cnt[c] for c in CATEGORIES)
 
 def save_profile(gpu, a0, path, costs=None):
-    d={"name":gpu.name,"F":gpu.F,"BW":gpu.BW,"t":gpu.t,"a0":a0}
-    if costs: d["costs"]=costs
-    with open(path,"w") as f: json.dump(d,f,indent=2)
+    d = {
+        "name": gpu.name,
+        "F": gpu.F,
+        "F_fp32": gpu.F_fp32,
+        "F_sfu": gpu.F_sfu,
+        "BW": gpu.BW,
+        "t": gpu.t,
+        "tau_eager": gpu.eager_tau,
+        "tau_graph": gpu.tau_graph,
+        "vram_gb": gpu.vram_gb,
+        "host_bw_gbs": gpu.host_bw_gbs,
+        "interconnect_bw_gbs": gpu.interconnect_bw_gbs,
+        "unified_memory": gpu.unified_memory,
+        "sram_bytes": gpu.sram_bytes,
+        "l2_bw_gbs": gpu.l2_bw_gbs,
+        "vendor": gpu.vendor,
+        "arch": gpu.arch,
+        "sm_count": gpu.sm_count,
+        "supports_bf16": gpu.supports_bf16,
+        "supports_fp8": gpu.supports_fp8,
+        "supports_fp4": gpu.supports_fp4,
+        "a0": a0,
+    }
+    if costs:
+        d["costs"] = costs
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(d, f, indent=2)
     return path
 
+
 def load_profile(path):
-    with open(path) as f: d=json.load(f)
-    return GPU(d["name"],d["F"],d["BW"],d["t"]), float(d.get("a0",0.0)), d.get("costs")
+    with open(path, encoding="utf-8") as f:
+        d = json.load(f)
+    name = str(d.get("name") or d.get("device_name") or d.get("device") or "Custom-Device")
+    backend = str(d.get("backend") or "").lower()
+    low_name = name.lower()
+
+    if d.get("vendor"):
+        vendor = str(d["vendor"])
+    elif backend.startswith("mps") or "apple" in low_name:
+        vendor = "apple"
+    elif any(k in low_name for k in ("mi3", "mi2", "radeon", "amd", "instinct")):
+        vendor = "amd"
+    elif backend == "cpu" or "cpu" in low_name:
+        vendor = "cpu"
+    else:
+        vendor = "nvidia"
+
+    if d.get("arch"):
+        arch = str(d["arch"])
+    elif vendor == "apple":
+        for tag in ("m4", "m3", "m2", "m1"):
+            if tag in low_name:
+                arch = f"apple_{tag}"
+                break
+        else:
+            arch = "apple_mps"
+    else:
+        arch = "generic"
+
+    t_val = float(d.get("t") if d.get("t") is not None else d["tau_eager"])
+    tau_e = float(d["tau_eager"]) if d.get("tau_eager") is not None else t_val
+    tau_g = float(d["tau_graph"]) if d.get("tau_graph") is not None else max(0.2e-6, tau_e * 0.25)
+    bw_val = float(d["BW"])
+    unified = bool(d["unified_memory"]) if d.get("unified_memory") is not None else (vendor == "apple")
+    host_bw = float(d["host_bw_gbs"]) if d.get("host_bw_gbs") is not None else ((bw_val / 1e9) if unified else 56.0)
+    ic_bw = float(d["interconnect_bw_gbs"]) if d.get("interconnect_bw_gbs") is not None else (host_bw if unified else 0.0)
+    vram = float(d["vram_gb"]) if (d.get("vram_gb") is not None and float(d["vram_gb"]) > 0.0) else 80.0
+    f_sfu = float(d["F_sfu"]) if d.get("F_sfu") is not None else None
+    f_fp32 = float(d["F_fp32"]) if d.get("F_fp32") is not None else None
+    gemm_dt = str(d.get("tensor_gemm_dtype") or "bf16").lower()
+
+    gpu = GPU(
+        name=name,
+        F=float(d["F"]),
+        BW=bw_val,
+        t=t_val,
+        F_fp32=f_fp32,
+        F_sfu=f_sfu,
+        tau_graph=tau_g,
+        tau_eager=tau_e,
+        sram_bytes=float(d["sram_bytes"]) if d.get("sram_bytes") is not None else 0.0,
+        l2_bw_gbs=float(d["l2_bw_gbs"]) if d.get("l2_bw_gbs") is not None else None,
+        arch=arch,
+        sm_count=int(d.get("sm_count") or 1),
+        supports_bf16=bool(d["supports_bf16"]) if d.get("supports_bf16") is not None else (gemm_dt == "bf16"),
+        supports_fp8=bool(d["supports_fp8"]) if d.get("supports_fp8") is not None else (vendor == "nvidia"),
+        supports_fp4=bool(d["supports_fp4"]) if d.get("supports_fp4") is not None else False,
+        vendor=vendor,
+        vram_gb=vram,
+        host_bw_gbs=host_bw,
+        interconnect_bw_gbs=ic_bw,
+        unified_memory=unified,
+    )
+    return gpu, float(d.get("a0", 0.0)), d.get("costs")

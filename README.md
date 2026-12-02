@@ -97,18 +97,22 @@ For local Lean 4 verification, install [Lean 4](https://leanprover.github.io/) (
 
 ## Built-in Hardware Presets & Calibration
 
-| Preset | Vendor / Arch | SMs/CUs/MXUs | VRAM | L2 / Cache | BF16 Peak | HBM / Mem BW | Status |
+| Preset | Vendor / Arch | SMs/CUs/MXUs | VRAM | L2 / Cache | BF16 / FP32 Peak | HBM / Mem BW | Status |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `rtx5090_measured` | NVIDIA `sm120` | 170 | 32 GB | 96 MB | 195.7 TF | 1,508 GB/s | **Measured** |
-| `b200` | NVIDIA `sm100` | 148 | 192 GB | 128 MB | 2,250.0 TF | 8,000 GB/s | Spec (uncalibrated) |
-| `h100` | NVIDIA `sm90` | 132 | 80 GB | 50 MB | 989.4 TF | 3,350 GB/s | Spec (uncalibrated) |
-| `a100` | NVIDIA `sm80` | 108 | 80 GB | 40 MB | 312.0 TF | 2,039 GB/s | Spec (uncalibrated) |
-| `l4` / `t4` | NVIDIA `sm89` / `sm75` | 58 / 40 | 24 / 16 GB | 48 / 4 MB | 121 / 65 TF | 300 / 320 GB/s | Spec (uncalibrated) |
-| `mi300x` / `mi325x` | AMD `cdna3` | 304 | 192 / 256 GB | 256 MB | 1,307.4 TF | 5,300 / 6,000 GB/s | Spec (uncalibrated) |
-| `tpu_v6e` / `tpu_v5p` | Google TPU | 2 / 8 MXUs | 31.25 / 95 GB | 64 / 128 MB | 918 / 459 TF | 1,638 / 2,765 GB/s | Spec (uncalibrated) |
-| `m3_ultra` / `m4_max` | Apple Silicon | 80 / 40 | 512 / 128 GB | 96 / 48 MB | 64 / 34 TF | 819 / 546 GB/s | Spec (uncalibrated) |
+| `rtx5090_measured` | NVIDIA `sm120` | 170 | 32 GB | 96 MB | 195.7 / 95.0 TF | 1,508 GB/s | **Measured** |
+| `rtx5090` | NVIDIA `sm120` | 170 | 32 GB | 96 MB | 209.5\* / 104.8 TF | 1,792 GB/s | Spec (datasheet) |
+| `apple_m3_measured` | Apple `apple_m3` | 10 | 17.2 GB | 8 MB | 2.53 / 2.32 TF | 85.8 GB/s | **Measured** ([`profiles/apple-m3.json`](profiles/apple-m3.json)) |
+| `b200` | NVIDIA `sm100` | 148 | 192 GB | 128 MB | 2,250.0 / 80.0 TF | 8,000 GB/s | Spec (uncalibrated) |
+| `h100` | NVIDIA `sm90` | 132 | 80 GB | 50 MB | 989.4 / 67.0 TF | 3,350 GB/s | Spec (uncalibrated) |
+| `a100` | NVIDIA `sm80` | 108 | 80 GB | 40 MB | 312.0 / 19.5 TF | 2,039 GB/s | Spec (uncalibrated) |
+| `l4` / `t4` | NVIDIA `sm89` / `sm75` | 58 / 40 | 24 / 16 GB | 48 / 4 MB | 121 / 65 TF (BF16/FP16) | 300 / 320 GB/s | Spec (uncalibrated) |
+| `mi300x` / `mi325x` | AMD `cdna3` | 304 | 192 / 256 GB | 256 MB | 1,307.4 / 163.4 TF | 5,300 / 6,000 GB/s | Spec (uncalibrated) |
+| `tpu_v6e` / `tpu_v5p` | Google TPU | 2 / 8 MXUs | 31.25 / 95 GB | 64 / 128 MB | 918 / 459 TF (BF16) | 1,638 / 2,765 GB/s | Spec (uncalibrated) |
+| `m3_ultra` / `m4_max` | Apple Silicon | 80 / 40 | 512 / 128 GB | 96 / 48 MB | 64 / 34 TF (BF16) | 819 / 546 GB/s | Spec (uncalibrated) |
 
-> **Calibration status:** Only `rtx5090_measured` has been empirically calibrated on hardware; all other presets use published vendor specifications and await hardware verification. If you have access to H100, B200, MI300X, or Apple Silicon, run the 15-second `--json` calibration and share the output:
+> *\*RTX 5090 theoretical datasheet peaks (`sm120`, 170 SMs @ 2.41 GHz, 512-bit 28 Gbps GDDR7 = 1,792 GB/s): dense BF16/FP16 Tensor Core is **209.5 TF** with FP32 accumulation (PyTorch/cuBLAS default; `rtx5090_measured` reaches 195.7 TF = 93.4%, FP32 95.0/104.8 TF = 90.6%, GDDR7 1,508/1,792 GB/s = 84.2%) and **419.0 TF** with FP16 accumulation or dense FP8 (`838.0 TF` dense NVFP4 / 2:4 sparse FP8).*
+>
+> **Calibration status:** `rtx5090_measured` and `apple_m3_measured` ([`profiles/apple-m3.json`](profiles/apple-m3.json)) have been empirically calibrated on hardware; all other presets use published vendor specifications and await hardware verification. If you have access to H100, B200, MI300X, or Apple Silicon, run the 15-second `--json` calibration and share the output:
 
 ```bash
 python -m proofline.measure_machine --json

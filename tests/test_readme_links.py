@@ -64,3 +64,29 @@ def test_docs_links_and_translation_parity() -> None:
         low = content.lower()
         for bad in banned_overclaims:
             assert bad not in low, f"Overclaiming phrase {bad!r} found in {fp}"
+
+
+def test_profile_loader_and_rtx5090_readme_spec() -> None:
+    from proofline.calibrate import load_profile
+    from proofline.devices import GPU_PRESETS
+
+    m3_path = ROOT / "profiles" / "apple-m3.json"
+    assert m3_path.is_file()
+    gpu_m3, a0, _ = load_profile(str(m3_path))
+    assert gpu_m3.vendor == "apple"
+    assert gpu_m3.arch == "apple_m3"
+    assert gpu_m3.unified_memory is True
+    assert abs(gpu_m3.vram_gb - 17.18) < 1e-6
+    assert abs(gpu_m3.peak_flops("fp32") - 2.3210602820752075e12) < 1e6
+    assert abs(gpu_m3.sfu_flops() - 80344338275.22643) < 1e3
+    assert abs(gpu_m3.tau_graph - 1.764646003721282e-6) < 1e-10
+    assert a0 == 0.0
+
+    assert "apple_m3_measured" in GPU_PRESETS
+    assert GPU_PRESETS["rtx5090_measured"].F < GPU_PRESETS["rtx5090"].F
+    assert GPU_PRESETS["rtx5090_measured"].BW < GPU_PRESETS["rtx5090"].BW
+
+    for fname in ("README.md", "README.zh-CN.md"):
+        txt = (ROOT / fname).read_text(encoding="utf-8")
+        for token in ("`rtx5090`", "209.5", "419.0", "1,792", "`apple_m3_measured`"):
+            assert token in txt, f"Missing {token} in {fname}"
