@@ -2,255 +2,207 @@
 
 # Proofline
 
-**零 GPU PyTorch 性能预算器：在显式理想化 Roofline / 调度模型下输出 Z3 + Lean 4 机器核验时延下界证书。**
+**零 GPU 的 PyTorch / HuggingFace 大模型 / GGUF / ONNX Roofline 性能分析工具——几秒内算清显存与多卡选型、对比 `$/1M tok` 成本、在免费 CPU CI 上拦截延迟退化，并可选输出 Z3 + Lean 4 机检下界证书。**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
 [![CI](https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml/badge.svg)](https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml)
 
-在花几天重写 Triton/CUDA kernel 或上卡反复压测之前，**Proofline** 只在纯 CPU 上通过 `FakeTensorMode` 与 `meta` 张量追踪任意 `torch.nn.Module`（**零显存占用、绝不修改原模型设备与权重**），算清三档硬件速度下限，并输出 **Z3 SMT 不可满足证明** 与 **Lean 4 机器证明证书**，先帮你摸清还剩多少优化空间、瓶颈在算力、显存带宽还是串行深度。
+在花几天手写 Triton/CUDA 核或上卡烧预算之前，**Proofline** 完全在 CPU 上解析 PyTorch `nn.Module`（`FakeTensorMode` + 零显存 `meta` 张量）、HuggingFace `config.json` / `safetensors` 头部、`.gguf` 头部与 `.onnx` 计算图，直接给出瓶颈归因、SLO 吞吐与硬件成本横评、可复制运行的 `vLLM`/`SGLang`/`llama.cpp` 启动命令、离线交互式 HTML 报告、PR 回归对比表，以及显式理想化 Roofline/调度模型下的 Z3 与 Lean 4 机检下界证书。
 
 ## 快速上手
 
-不用占用任何 GPU，直接对比多个模型并输出 Z3 下界证明：
+**1. 零权重下载完成多卡选型、`$/1M tok` 排序，并生成直接可跑的部署命令：**
 
 ```bash
-python -m proofline.cli \
-  --model examples/quickstart_models.py:mlp_block examples/quickstart_models.py:transformer_block \
-  --input 1,256,512 \
-  --gpu rtx5090_measured \
-  --dtype bf16 \
-  --formal-z3
+proofline fit deepseek-v3 --gpu 8xb200 --quant fp8 --compare-gpus 8xh200,8xb200,8xmi355x
 ```
 
-实测输出：
+实际输出（精确建模 MLA `kv_lora_rank=512+64` 与前 3 层 Dense + 58 层 MoE）：
 
 ```text
-RTX5090-measured: 195.7 TF(bf16) / 95.0 TF(fp32), 1508 GB/s, L2 96 MB, 0.93 us graph / 10.32 us eager
-input (1, 256, 512) | dtype=bfloat16 | ranked by T_stage_fwd (lower = faster floor)
+[Fit] DeepSeek-V3-671B on 8xB200 (FP8/KV-FP8, L0=4096, gen=512, SLO: TTFT<=1000ms, TPOT<=50ms)
+  VRAM weights=624.94 GiB | KV/seq=154.41 MiB | TP=8 DP=1 | fits=True | mode=colocated
+  Goodput=152649.7 out tok/s | Cost=$0.0801/1M out tok (fleet $44.00/hr)
 
-model              T_fwd(us)  T_trn(us)  T_eag(us)  vsBest  stages    W(GF)   Q_f(MB)  binding
--------------------------------------------------------------------------------------------------
-mlp_block                6.4       18.4       58.0   1.00x       3    1.077      7.60  compute
-transformer_block       21.2       58.0      289.5   3.30x      13    1.752     23.86   memory
-[Z3] mlp_block        T_abs=33.43us binding=memory proven=True core=['global_hbm_and_sram_io_ceiling', 'claim_beating_lower_bound']
-[Z3] transformer_block T_abs=86.13us binding=memory proven=True core=['claim_beating_lower_bound', 'global_hbm_and_sram_io_ceiling']
+[Serving Economics Ranking]
+Device               GPUs   SLO?       Mode   Out(tok/s)     $/1M out
+----------------------------------------------------------------------
+MI355X                  8    yes  colocated   149150.4       0.0670
+B200                    8    yes  colocated   152649.7       0.0801
+H200                    8    yes  colocated    63492.8       0.1190
+
+[Ready-to-Run Commands]
+  vLLM     : vllm serve deepseek-v3 --tensor-parallel-size 8 --max-model-len 4608 --max-num-seqs 4446 --gpu-memory-utilization 0.90 --enable-prefix-caching --enable-chunked-prefill --quantization fp8 --kv-cache-dtype fp8 --enable-expert-parallel
+  SGLang   : python -m sglang.launch_server --model-path deepseek-v3 --tp 8 --context-length 4608 --mem-fraction-static 0.88 --chunked-prefill-size 8192 --quantization fp8 --kv-cache-dtype fp8_e5m2 --ep-size 8
+  llama.cpp: llama-server -m deepseek-v3-FP8.gguf -c 4608 --parallel 16 -fa on -ngl 999 -ctk q8_0 -ctv q8_0
 ```
 
-命令行同时支持带参零内存模型实例化（`--model "torch.nn:Linear(512, 2048)"`）、多输入与整数索引张量（`--input "1,512:long"` 或 `--input "obs=1,40;act=1,24,6"`）、大模型与 MoE 分层卸载预设（`--llm qwen3.8-flash-next --moe-offload`）以及全局 `--json` 机器输出；Python 侧也提供了一键诊断入口 `proofline.diagnose(model, example_input, gpu="auto")`。
+**2. 一键体检 PyTorch 模块、HuggingFace `config.json`、`.gguf` 或 `.onnx`（支持 HTML 报告与 Z3 证明）：**
 
-Python 调用：
+```bash
+proofline check examples/quickstart_models.py:transformer_block --input 1,256,512 --gpu rtx5090_measured --advise --formal-z3 --html report.html
+proofline check ./my-model/config.json --gpu h200 --quant fp8
+proofline check ./model.onnx --gpu rtx5090_measured
+```
+
+**3. 在免费 CPU CI 上做架构/算子 PR 性能门禁（延迟退化超 5% 自动 `exit 1`）：**
+
+```bash
+proofline diff examples/quickstart_models.py:mlp_block examples/quickstart_models.py:transformer_block \
+  --input 1,256,512 --gpu rtx5090_measured --markdown --fail-on-regression 5
+```
+
+**Python API：**
 
 ```python
 from proofline import (
     GPU_PRESETS,
     analyze,
+    compare_serving_economics,
     dag_from_torch_module,
-    emit_lean4_certificate,
+    deepseek_v3_config,
+    emit_launch_configs,
     prove_lower_bound_z3,
 )
 from examples.quickstart_models import transformer_block
 
 gpu = GPU_PRESETS["rtx5090_measured"]
-model = transformer_block()
-
-# 1. 计算阶段融合与持久核理论下界（零显存占用）
-report = analyze(model, (1, 256, 512), gpu, dtype="bf16")
-print(report["T_stage_fwd_us"], report["T_stage_train_us"], report["binding"])
-
-# 2. 生成 Z3 UNSAT+SAT 证明与独立 Lean 4 证书
-dag = dag_from_torch_module(model, (1, 256, 512), dtype="bf16", gpu=gpu)
-z3_cert = prove_lower_bound_z3(dag, gpu, phase="train_store")
-lean_cert = emit_lean4_certificate(dag, gpu, "TransformerCert.lean", phase="train_store", verify=False)
+rep = analyze(transformer_block(), (1, 256, 512), gpu, dtype="bf16")
+z3_cert = prove_lower_bound_z3(dag_from_torch_module(transformer_block(), (1, 256, 512), dtype="bf16", gpu=gpu), gpu)
+econ = compare_serving_economics(deepseek_v3_config(), ["8xh200", "8xb200", "8xmi355x"], quant="fp8")
+cmds = emit_launch_configs(deepseek_v3_config(), "8xh200", quant="fp8")
 ```
 
-## 三档下界与瓶颈诊断
+## 命令入口与多格式前端
 
-在不改数学定义、不降数值精度的前提下，Proofline 同时给出三档时延地板：
+Proofline 提供 8 个面向任务的动词子命令（同时 100% 向下兼容全部历史 `--model` / `--llm` 扁平参数）：
 
-| 指标 | 定义公式 | 对应的工程优化极限 |
+| 子命令 | 用途 | 支持对象 |
 | --- | --- | --- |
-| `T_abs_floor` | $\max(W_{\text{tot}}/F_{\text{eff}},\, Q_{\min}/B,\, S_{\text{crit}}\tau_{\text{graph}})$ | **跨层持久核下界**：在显式 `(F_eff, B, tau)` 屋顶/调度公理与固定 `(W, Q)` 下，假设全网片上 SRAM 融合（含 Hong–Kung 缓存下界）的一致性时延下界（代数等价改写见 `--canonical` 与 `--rewrite-opt`）。 |
-| `T_stage_fwd` / `T_stage_train` | $\sum_{\ell} \max(W_\ell/F_{\text{eff}},\, Q_\ell/B,\, \tau_{\text{graph}})$ | **阶段融合优化极限**：对应高质量 Triton / `torch.compile` + CUDA Graph 融合逐元素与残差链路后的真实工程上限。 |
-| `T_eager` | 阶段时延 $+ N_{\text{kernels}} \cdot \tau_{\text{eager}}$ | **未融合 Eager 参考线**：和前两档对比即可直接看出继续卷算子融合最多还能快几倍。 |
+| `proofline check <target>` | 一键诊断延迟下界、显存、瓶颈、`--advise`、`--formal-z3` 与 `--html` | PyTorch `file.py:Class(k=v)`、HF `config.json`/目录/仓库（`--online`）、LLM 预设、`.gguf`、`.onnx` |
+| `proofline fit <target>` | 算卡数（如 `4xh200`）、量化扫描、MoE 卸载、SLO 吞吐、`$/1M tok`、PD 分离与启动命令 | LLM 预设、HF `config.json`/目录/仓库、`.gguf` |
+| `proofline diff <A> <B>` | 双模型或双硬件（`--gpu-b`）并排对比、PR Markdown 表格、`--fail-on-regression PCT` | 任意 `check` 对象 |
+| `proofline gap [target]` | 实测校准记分卡（`--scorecard`）、TorchInductor `output_code.py` 融合断层对比（`--inductor-code`）、Chrome Trace 四桶归因（`--from-trace`） | PyTorch 模型 / profiler JSON / Inductor 目录 |
+| `proofline plan <target>` | `--mode lora`（LoRA/QLoRA）、`grpo`（RLVR 后训练）、`diffusion`（多步去噪/CFG）、`train`（6 阶段训练饱和）、`parallel`（6D 并行推荐） | PyTorch 模块、LLM 预设、HF `config.json` |
+| `proofline lint-triton <fn>` | 上卡前静态审计 `@triton.jit` 核的 Roofline、SM 波次填充、SMEM 上限、2 的幂、原子操作与掩码 | `@triton.jit` 核函数（`file.py:kernel`） |
+| `proofline calibrate` | `--measure` 15 秒实机标定、`--inspect <json>` 核验、`--submit <json>` 生成社区脱敏提交片段 | 本地 CUDA / MPS / CPU |
+| `proofline mcp` | 零外部依赖的 JSON-RPC 2.0 stdio MCP 服务，向编码代理暴露 6 个零显存工具 | Claude Code、Codex、Cursor、Antigravity |
 
-零拷贝视图算子（`view`、`reshape`、`permute`、`transpose`、`slice`、`unfold`、`chunk`）一律计为 `0 FLOP`、`0 B`、`0` 次 kernel 发射；会触发物理重排的非连续形状变换则会被自动识别计入。
+纯标准库多格式前端无需额外依赖包：
+- **HuggingFace `config.json` 与 `safetensors`**（`load_hf_config`、`inspect_safetensors_header`）：零权重加载读取本地 `config.json`、模型目录、本地 HF 缓存或远程仓库（`--online`），以及 `.safetensors` / `.index.json` 头信息，覆盖 Dense/GQA、**MLA**（DeepSeek-V2/V3/R1、Kimi-K2）、**混合 Dense+MoE**（`first_k_dense_replace`、`moe_layer_freq`）、**滑窗注意力**（Gemma 2/3、Mistral）、混合 SSM/DeltaNet 与 **多模态 VLM**（`vision_config` + `text_config`）。
+- **纯 Python ONNX 读取器**（`inspect_onnx_file`、`analyze_onnx_file`）：零 `onnx` 依赖直接解码 ONNX 二进制 protobuf，投影到统一 `ComputeDAG` 并计算 Roofline 与微架构五项约束。
+- **GGUF 读取器**（`inspect_gguf_header`、`analyze_gguf_generation`、`advise_gguf_graph`）：零显存读取 `.gguf` 头与逐张量 GGML 量化格式。
 
-三种瓶颈标签直接对应优化方向：
-- **`compute`（算力受限）**：需砍 FLOPs 或换用更高算力卡/张量核；
-- **`memory`（显存带宽受限）**：优先做算子融合与 SRAM 分块复用，单纯减 MACs 收益极小；
-- **`serial`（串行深度受限）**：需缩短串行步数或跨步融合，盲目升级算力几乎不提速。
+## 核心下界与瓶颈诊断
+
+在保持数学定义与数值精度不变的前提下，Proofline 输出三档硬件延迟下界：
+
+| 下界 | 公式 / 模型 | 对应的优化目标 |
+| --- | --- | --- |
+| `T_abs_floor` | $\max(W_{\text{tot}}/F_{\text{eff}},\, Q_{\min}/B,\, S_{\text{crit}}\tau_{\text{graph}})$ | 跨层持久核 / SRAM 驻留理论下界（Hong–Kung I/O + 关键路径），基于显式 `(F_eff, B, tau)` 屋顶线/调度公理与固定 `(W, Q)`（代数等价重写见 `--canonical` 与 `--rewrite-opt`）。 |
+| `T_stage_fwd` / `T_stage_train` | $\sum_{\ell} \max(W_\ell/F_{\text{eff}},\, Q_\ell/B,\, \tau_{\text{graph}})$ | 良好调优的 Triton / `torch.compile` + CUDA Graph 执行，融合逐元素/残差链并尊重张量依赖。 |
+| `T_eager` | 阶段时间 $+ N_{\text{kernels}} \cdot \tau_{\text{eager}}$ | 未融合的 Eager PyTorch 调度参考线；与 `T_stage` 的差值即算子融合的剩余空间。 |
+
+纯元数据视图算子（`view`、`reshape`、`permute`、`transpose`、`slice`、`unfold`、`chunk`）计为 `0 FLOP`、`0 B`、`0` 次启动，非连续内存拷贝会自动识别。
+
+每个瓶颈标签直接对应明确的工程抓手：
+- **`compute`**：减少 FLOPs 或提高算术强度；升级 Tensor Core / 切 FP8 直接见效。
+- **`memory`**：融合算子并在 SRAM 内分块；单纯删减 MAC 几乎不降耗时。
+- **`serial`**：缩短串行深度或跨循环步融合；单纯堆 TFLOP/s 收益极小。
 
 ## 安装方式
 
-安装核心 PyTorch 分析器（支持纯 CPU 环境，无需 GPU）：
+核心分析引擎（纯 CPU 可运行，无需 GPU 或 NumPy）：
 
 ```bash
 pip install git+https://github.com/kongtou20070406/proofline.git
 ```
 
-安装 Z3 SMT 与 SymPy 形式化验证扩展：
+安装 Z3 SMT + SymPy 符号证明扩展：
 
 ```bash
 pip install "proofline[formal] @ git+https://github.com/kongtou20070406/proofline.git"
 ```
 
-如需在本地用 Lean 4 编译证书，请安装 [Lean 4](https://leanprover.github.io/)（`>= v4.34.1`，并确保 `lean` 在 `PATH` 中或设置 `PROOFLINE_LEAN_BIN`）。
+如需本地跑 Lean 4 校验，安装 [Lean 4](https://leanprover.github.io/)（`>= v4.34.1`，配置 `lean` 在 `PATH` 或环境变量 `PROOFLINE_LEAN_BIN`）。
 
-## 内置硬件预设与实机标定
+## 内置硬件预设与实测校准记分卡
 
-| 预设名 | 厂商 / 架构 | 核心单元数 | 显存 / 统一内存 | L2 / 缓存 | BF16 / FP32 峰值 | 显存带宽 | 校准状态 |
+内置 **34 档主流硬件预设**（支持 `4xh200`、`8xb200`、`2xrtx5090_measured` 多卡写法及任意校准 `.json` 路径）：
+
+| 预设名 | 厂商 / 架构 | SMs/核数 | 显存/统一内存 | L2 / 缓存 | BF16 / FP32 峰值 | 显存带宽 | 状态 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `rtx5090_measured` | NVIDIA `sm120` | 170 | 32 GB | 96 MB | 195.7 / 95.0 TF | 1,508 GB/s | **已实测** |
-| `rtx5090` | NVIDIA `sm120` | 170 | 32 GB | 96 MB | 209.5\* / 104.8 TF | 1,792 GB/s | 官方理论峰值 |
-| `apple_m4_pro_measured` | Apple `apple_m4` | 16 | 24 GiB | 24 MB | 5.99 / 5.26 TF | 213.5 GB/s | **已实测**（[`profiles/apple-m4-pro.json`](profiles/apple-m4-pro.json)） |
-| `apple_m3_measured` | Apple `apple_m3` | 10 | 16 GiB | 8 MB | 2.53 / 2.32 TF | 85.8 GB/s | **已实测**（[`profiles/apple-m3.json`](profiles/apple-m3.json)） |
-| `b200` | NVIDIA `sm100` | 148 | 192 GB | 128 MB | 2,250.0 / 80.0 TF | 8,000 GB/s | 官方参数·未实测待验证 |
-| `h100` | NVIDIA `sm90` | 132 | 80 GB | 50 MB | 989.4 / 67.0 TF | 3,350 GB/s | 官方参数·未实测待验证 |
-| `a100` | NVIDIA `sm80` | 108 | 80 GB | 40 MB | 312.0 / 19.5 TF | 2,039 GB/s | 官方参数·未实测待验证 |
-| `l4` / `t4` | NVIDIA `sm89` / `sm75` | 58 / 40 | 24 / 16 GB | 48 / 4 MB | 121 / 65 TF (BF16/FP16) | 300 / 320 GB/s | 官方参数·未实测待验证 |
-| `mi300x` / `mi325x` | AMD `cdna3` | 304 | 192 / 256 GB | 256 MB | 1,307.4 / 163.4 TF | 5,300 / 6,000 GB/s | 官方参数·未实测待验证 |
-| `tpu_v6e` / `tpu_v5p` | Google TPU | 2 / 8 MXUs | 31.25 / 95 GB | 64 / 128 MB | 918 / 459 TF (BF16) | 1,638 / 2,765 GB/s | 官方参数·未实测待验证 |
-| `m3_ultra` / `m4_max` | Apple Silicon | 80 / 40 | 512 / 128 GB | 96 / 48 MB | 28.3 / 16.6 TF (1:1 BF16/FP32) | 819 / 546 GB/s | 官方参数·未实测待验证 |
+| `rtx5090_measured` | NVIDIA `sm120` | 170 | 32 GiB | 96 MB | 195.7 / 95.0 TF | 1,508 GB/s | **实测** |
+| `rtx5090` | NVIDIA `sm120` | 170 | 32 GiB | 96 MB | 209.5\* / 104.8 TF | 1,792 GB/s | 规格书 |
+| `rtx_pro_6000` / `rtx5080` | NVIDIA `sm120` | 188 / 84 | 96 / 16 GiB | 128 / 64 MB | 252.0 / 112.5 TF | 1,792 / 960 GB/s | 规格书 |
+| `h200` / `h100` | NVIDIA `sm90` | 132 | 141 / 80 GiB | 50 MB | 989.4 / 67.0 TF | 4,800 / 3,350 GB/s | 规格书 |
+| `b300` / `gb200` / `b200` | NVIDIA `sm100` | 160 / 148 | 288 / 192 GiB | 128 MB | 2,500 / 2,250 TF | 8,000 GB/s | 规格书 |
+| `l40s` / `a100` / `l4` / `a10g` / `t4` | NVIDIA | 142–40 | 48–16 GiB | 96–4 MB | 362–65 TF | 2,039–300 GB/s | 规格书 |
+| `mi355x` / `mi325x` / `mi300x` | AMD `cdna4`/`3` | 256 / 304 | 288 / 256 / 192 GiB | 256 MB | 2,500 / 1,307 TF | 8,000 / 6,000 / 5,300 GB/s | 规格书 |
+| `ascend_910c` / `ascend_910b` | 华为达芬奇 | 48 / 24 | 128 / 64 GiB | 64 / 32 MB | 800 / 320 TF | 3,200 / 1,200 GB/s | 规格书 |
+| `tpu_v6e` / `tpu_v5p` | Google TPU | 2 / 8 MXUs | 31.25 / 95 GiB | 64 / 128 MB | 918 / 459 TF | 1,638 / 2,765 GB/s | 规格书 |
+| `apple_m4_pro_measured` | Apple `apple_m4` | 16 | 24 GiB | 24 MB | 5.99 / 5.26 TF | 213.5 GB/s | **实测**（[`profiles/apple-m4-pro.json`](profiles/apple-m4-pro.json)） |
+| `apple_m3_measured` | Apple `apple_m3` | 10 | 16 GiB | 8 MB | 2.53 / 2.32 TF | 85.8 GB/s | **实测**（[`profiles/apple-m3.json`](profiles/apple-m3.json)） |
+| `m4_ultra` / `m3_ultra` / `m4_max` / `apple_m4` | Apple Silicon | 80 / 40 / 10 | 256–16 GiB | 96–12 MB | 33.2–4.1 TF | 819–120 GB/s | 规格书 |
+| `cpu_epyc_9654` / `cpu_xeon_8592` | x86 AVX-512/AMX | 96 / 64 | 512 GiB | 384 / 320 MB | 5.5 / 4.8 TF | 460 / 307 GB/s | 规格书 |
 
-> *\*RTX 5090 官方白皮书理论峰值（`sm120`，170 SM @ 2.41 GHz，512-bit 28 Gbps GDDR7 = 1,792 GB/s）：稠密 BF16/FP16 Tensor Core 在 FP32 累加下（PyTorch/cuBLAS 默认模式）为 **209.5 TF**（`rtx5090_measured` 实测达 195.7 TF = 93.4%，FP32 实测 95.0/104.8 TF = 90.6%，GDDR7 实测 1,508/1,792 GB/s = 84.2%）；在 FP16 累加或稠密 FP8 下为 **419.0 TF**（稠密 NVFP4 / 2:4 稀疏 FP8 为 `838.0 TF`）。*
->
-> **实测状态说明：** 当前 `rtx5090_measured`、`apple_m4_pro_measured`（[`profiles/apple-m4-pro.json`](profiles/apple-m4-pro.json)）与 `apple_m3_measured`（[`profiles/apple-m3.json`](profiles/apple-m3.json)）已完成真实硬件标定，其余芯片均基于官方公开白皮书参数建模（**未实测，待实机验证**）。如果你手头有 H100、B200、MI300X 或 Apple Silicon 设备，跑一条 15 秒命令即可生成实测 JSON 档：
+> *\*RTX 5090 理论规格书峰值（`sm120`，170 SM @ 2.41 GHz，512-bit 28 Gbps GDDR7 = 1,792 GB/s）：FP32 累加下稠密 BF16/FP16 Tensor Core 为 **209.5 TF**（PyTorch/cuBLAS 默认路径；`rtx5090_measured` 实测 195.7 TF 达成 93.4%，FP32 95.0/104.8 TF 达成 90.6%，GDDR7 1,508/1,792 GB/s 达成 84.2%），FP16 累加或稠密 FP8 为 **419.0 TF**（稠密 NVFP4 / 2:4 稀疏 FP8 为 `838.0 TF`）。*
 
-```bash
-python -m proofline.measure_machine --json --out profiles/your-device.json
-```
+**规格书屋顶线 vs. 实机测量达成率记分卡**（`proofline gap --scorecard`，规格书平均达成率 **85.1%**，跑一次 15 秒 `proofline calibrate --measure` 即可消除其余 14.9% 规格书偏差）：
 
-## v4 微架构五项约束与跨芯片横评（`--compare-gpus --microarch`）
+| 负载 | 设备 | 规格书下界 (us) | 标定后 (us) | 实测 (us) | 达成率 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| GEMM（`4096^3`, bf16） | RTX5090 | 656.0 | 702.3 | 702.3 | 93.4% |
+| GEMM（`4096^3`, fp32） | RTX5090 | 1,311.4 | 1,446.7 | 1,446.7 | 90.7% |
+| GDDR7 STREAM 拷贝（512 MB） | RTX5090 | 571.4 | 679.0 | 679.0 | 84.2% |
+| GEMM（`4096^3`, bf16） | Apple-M4-Pro | 21,144.5 | 22,956.2 | 22,956.0 | 92.1% |
+| 统一内存拷贝（256 MB） | Apple-M4-Pro | 1,875.5 | 2,398.3 | 2,398.3 | 78.2% |
+| GEMM（`4096^3`, bf16） | Apple-M3 | 38,715.2 | 54,216.6 | 54,217.0 | 71.4% |
+| 统一内存拷贝（256 MB） | Apple-M3 | 5,120.0 | 5,967.4 | 5,967.4 | 85.8% |
 
-Proofline v4 在显式 Roofline + Z3 + Lean 4 调度模型中加入了**五项微架构约束**：
-1. **SM 波次量化 / TPU 脉动阵列填充**：当 CTA 数不足或不是 $N_{\text{SM}}$ 整数倍时计入空转惩罚（TPU 上按 $128\times 128$ / $256\times 256$ MXU 对齐率计算）。
-2. **三单元执行上限**：把 FLOPs 拆进 **Tensor Core**、**FP32 ALU** 与 **SFU（`exp`/`rsqrt`/`softmax`/`gelu`）** 三条独立屋顶。
-3. **三级存储与片上分块**：纳入 `SMEM + TMEM` 分块容量、L2 / Infinity Cache / SLC 驻留与 HBM 带宽。
-4. **跨 SM 全局栅栏 vs. Cluster DSM**：工作集超出单 CTA / Cluster DSM 容量时强制计入跨 SM 同步延迟。
-5. **大模型显存溢出与主机内存搬运（`--kv-cache-gb`）**：支持零内存 `meta` 张量追踪大模型，超出可用显存时自动算出 PCIe offload 搬运下界与最小不溢出卡数（Apple 统一内存免除 PCIe 搬运）。
-
-`transformer_block`（`(1, 256, 512)`，`bf16`）跨芯片 `--compare-gpus` 实测输出：
-
-```text
-[Microarch Hardware Compare] transformer_block (input=(1, 256, 512), dtype=bf16, phase=fwd)
-Device            Arch     SMs   VRAM Fit? Offload(ms) T_uArch(us) T_wave(us)  T_mem(us) WaveEff  L2? Chips DominantWall 
-------------------------------------------------------------------------------------------------------------------------
-B200              sm100    148   192G yes         0.00       7.75       7.75       0.85   13.5% yes      1 wave_compute 
-H100              sm90     132    80G yes         0.00      15.74      15.74       2.04   15.2% yes      1 wave_compute 
-RTX5090-measured  sm120    170    32G yes         0.00     102.36     102.36       4.52   11.8% yes      1 wave_compute 
-MI300X            cdna3    304   192G yes         0.00      27.36      27.36       1.29    6.6% yes      1 wave_compute 
-TPU-v6e           tpu_v6e    2    31G yes         0.00       4.16       1.83       4.16  100.0% yes      1 memory       
-M3-Ultra          apple_m3   80   512G yes         0.00     109.08     109.08       8.33   58.3% yes      1 wave_compute 
-```
-
-## 适用边界与 v3 扩展（多精度、L2 驻留与等价改图）
-
-`T_abs_floor` 仅在**计算图与精度不变**时构成硬下限。Proofline v3 对三种突破朴素基准下限的路径给出了显式建模：
-1. **多精度与 2:4 结构化稀疏（`--precision-sweep`）**：切到 `FP8`/`INT8`/`INT4` 或开启 2:4 硬件稀疏会更新 `F_eff` 与字节流量 `b`（含分组量化 scale 元数据开销），同时强制 `LayerNorm`、`RMSNorm`、`Softmax` 与残差累加保留高精度（`>= bf16/fp32`）。
-2. **L2 Cache 稳态驻留**：当权重与活跃激活总量小于芯片 L2 容量（例如 RTX 5090 的 96 MB）时，`phase_report` 会在冷启动 HBM 下界之外同步给出 `T_l2_resident_us`。
-3. **严格等价改写族与改图处方（`--rewrite-opt`）**：通过 Z3 `Optimize` + `UNSAT` 在严格代数等价改写族 $\mathcal{R}_{\text{exact}}$（矩阵链结合律、同输入 QKV/SwiGLU 融合、`Conv3x3` Direct/Winograd/FFT 切换、激活重计算权衡）内求得最低时延下界并输出改图处方；稀疏/线性注意力等近似算法会改变输出函数，归为近似对照，不混入严格等价证明。
-
-`transformer_block` 在 `RTX5090-measured`（`(1, 256, 512)`）下的 `--precision-sweep --rewrite-opt` 实测输出：
-
-```text
-[Precision Sweep] transformer_block on RTX5090-measured (shape=(1, 256, 512))
-Format         2:4      T_fwd(us)  T_abs(us)     Q(MB)  vs_FP32 Binding  HighPrecOps
-----------------------------------------------------------------------------------
-FP32           no           41.03      19.53    49.033    1.00x memory   6 (norm=fp32)
-BF16           no           25.98      19.53    24.517    1.58x serial   6 (norm=bf16)
-FP8(g128)+2:4  yes          20.54      19.53    14.604    2.00x serial   6 (norm=bf16)
-
-[RewriteOpt] transformer_block T_base=30.69us -> T_rewrite=30.69us (1.00x) proven=True groups=16
-```
-
-## 复数/频域算子与零配置自定义 CUDA/Triton 自动推断
-
-Proofline v0.9 原生支持复数/FFT 网络，并对任意未注册的第三方 `@triton.jit`、`torch.autograd.Function` 与 `TORCH_LIBRARY` C++/CUDA 算子实现**零手动注册自动推断**：
-- **零注册自定义算子自动发现与代价合成（`proofline/auto_custom.py`）**：
-  1. **`@triton.jit` / `@triton.autotune` 自动解析**：拦截 `KernelInterface.__getitem__`，静态解析 Triton Python AST（`tl.load`、`tl.store`、`tl.dot` 与循环次数）及 `grid(META)` 启动维度，自动绑定预分配的 `meta` 输出张量并精确计入必选 HBM 读写与 Tensor Core / ALU / SFU 计算量。
-  2. **未注册 `torch.autograd.Function` 与底层 CUDA 包装函数**：优先尝试原生执行；当未编译或仅限 CUDA 的扩展在 `meta` 上报错时，自动在同模块检索纯 PyTorch 参考实现（`*_ref`、`*_pytorch`、`*_core_pytorch`、`*_naive`）以提取精确输出形状与数学 FLOPs（同时按融合单核计边界 HBM 流量），或依据 `forward` 卷积/张量缩并签名自动合成形状与代价。
-  3. **未注册 `torch.ops.<ns>.<op>`（`TORCH_LIBRARY`）**：当算子缺失 `Meta` 实现时自动解析 `func._schema` 合成 `meta` 输出与融合代价，保证整网追踪不断裂。
-- **内置精确规则与动态控制流防护**：内置 `DCNv4Function`、`DCNv3Function`、`MSDeformAttnFunction` / `FlashDeformAttnFunction`、`torchvision.ops.deform_conv2d`、`selective_scan_fn`、`mamba_chunk_scan_combined`、`cross_scan_fn`、`cross_merge_fn`、`flash_attn_func` 与 `F.scaled_dot_product_attention` 规则，并在 `meta` 上安全兜底 `torch.autocast`、`torch.cuda.device`、`.item()`、`torch.nonzero` 与布尔掩码索引。如需手工覆盖特定解析代价，仍可调用 `register_custom_op`：
-
-```python
-import torch
-from proofline import CustomOpCost, register_custom_op
-
-register_custom_op(
-    "my_fused_cuda_op",
-    meta_fn=lambda x, w: torch.empty_like(x),
-    cost_fn=lambda x, w, out=None: CustomOpCost(
-        name="my_fused_cuda_op",
-        kind="conv",
-        flops_fwd=float(36 * x.numel()),
-        kernels=1,
-    ),
-)
-```
-
-## 实现无关的最优规范计算图与统一下界（`--canonical`）
-
-未优化的朴素 PyTorch 实现常常混入全零状态空转（`0 + x`、`Linear(0, W)`）、循环内不变量重复求值、未合并的同输入投影（`[W_q(x), W_k(x), W_v(x)]`）、手写分步注意力（`softmax(Q @ K^T * scale) @ V`）、推理态未折叠的 `Conv/Linear + BatchNorm` 或次优矩阵链括号顺序 `(X @ W1) @ W2`。Proofline v0.8 支持多位置/字典参数模型（Diffusion/DiT/世界模型）、稀疏词表 `nn.Embedding` 按实际索引行计访存以及 `ConvTranspose` 精确计数，通过零元消去、视图归并哈希公共子表达式消除（CSE/LICM）、手写注意力归并 FlashAttention、推理 BN 仿射折叠、矩阵链结合律动态规划与同源投影合并，自动构建**最优规范计算图 $G^*$**（`trace_canonical_dag`、`canonical_report`、`--canonical`），并输出**实现无关的 Z3 + Lean 4 下界证书**（`prove_canonical_bound_z3`、`emit_canonical_lean4_certificate`、[`proofs/CanonicalEquiv.lean`](proofs/CanonicalEquiv.lean)），保证同一算子的朴素写法与极限优化写法证明出**完全一致的硬件时延下界**；对静态图还可调用 `optimize_fx_module(model, example_input)` 直接产出可执行、数值等价的加速后 `torch.fx.GraphModule`。
-
-## 自回归大模型两阶段解码轨迹与 MoE 负载倾斜双界建模
-
-单次静态形状前向无法刻画自回归生成的动态 KV 缓存增长与专家路由倾斜。Proofline v0.9（`proofline/llm_moe.py` 与 [`proofs/MoEAndDecodeBounds.lean`](proofs/MoEAndDecodeBounds.lean)）对两类场景给出了精确建模与形式化证明：
-- **两阶段 `Prefill + 多步 KV-Cache Decode` 与权重量化拐点平移（`analyze_llm_generation`、`llm_quantization_sweep`、`prove_llm_trajectory_z3`、`emit_llm_trajectory_lean4_certificate`）**：联合建模算力受限的 Prefill `(B, L_0, D)` 与 $T_{\text{gen}}$ 步显存带宽受限的逐词元 Decode（每步重读模型权重并读取线性增长的 GQA/MQA/MHA KV 缓存 $2 L B H_{kv} (L_0 + t) D_h b_{\text{kv}}$），原生支持 `W4A16` / `W8A16` 权重量化（权重按 `0.5` / `1.0` 字节读 HBM、寄存器反量化后按 `bf16` 上 Tensor Core，将解码算术强度拐点平移 `4x` / `2x`）。
-- **数据依赖控制流、超稀疏混合 MoE（`Qwen3.8-Flash-Next` / `Qwen3.5-122B-A10B`）与显存 + 主机内存分层卸载（`analyze_moe_routing_bounds`、`analyze_moe_offload_placement`、`prove_moe_routing_bounds_z3`、`prove_hybrid_moe_offload_bound_z3`）**：在全体合法路由分配 $\sum_{e=1}^E n_e = K N, \, 0 \le n_e \le N$ 上证明激活专家包络 $K \le A(\mathbf{n}) \le \min(E, K N)$ 与多卡 EP 鸽巢下界，原生支持 3:1 Gated-DeltaNet + QSA 稀疏注意力预算（`qwen3_8_flash_next_config`、`qwen3_5_122b_a10b_config`）与外挂 51.2B N-gram 查表，并形式化证明单卡显存容量约束下 GPU 驻留主干 + 主机 DDR5 稀疏激活专家分层执行下界。
-
-## 计算图瓶颈定位与改图收益排序器（`--advise` / `--advise-gguf`）
-
-光知道理论地板是多少，往往还看不出“下一步该改计算图的哪几个节点才能提速”。Proofline v1.0（`proofline/advisor.py`、`advise_torch_graph`、`advise_gguf_graph`、`--advise`、`--advise-gguf`）直接扫描任意 PyTorch `nn.Module` 或本地 `.gguf` 权重张量图，按预计可省下的微秒数从高到低输出**计算图改写瀑布处方单**：
-- **同源投影横向合并与混合量化阻断诊断**：自动揪出共享同一输入激活的兄弟矩阵乘（`Q+K+V`、`ffn_gate+ffn_up`、混合线性注意力的 `attn_gate+ssm_alpha+ssm_beta`），计入合并前后的 SM 波次尾数收益，并明确标出阻断合并的混合量化格式（例如 `Q5_K` 与 `IQ4_XS` 混排）。
-- **窄矩阵 SM 波次空转与投机批验 `M=1+K` 分派退化**：定位输出行数不足 `0.5 * N_SM` 的极窄投影（如 `N=48` 在 170 SM 卡上的空转），量化非线性查表量化（`IQ4_XS` 等）在小批量投机验证时的 `MMVQ/MMQ` 分派损耗，并在 `MMVQ_MAX_BATCH_SIZE=8` 边界内自动扫描最优 `spec_tokens` 与置信度门限。
-- **尾声融合、手写注意力折叠、SSM 持久核与代数冗余清理**：逐项核算消除中间张量 HBM 落盘、合并细碎状态递推算子与清除死分支/零元冗余的真实收益。
-- **权共享循环 L2 驻留与免费规划批大小（`--recurrent-rollout`）、矩阵分解/点云散射诊断与离线 Trace 四段式归因（`--from-trace` / `--profile-gap`）**：Proofline v1.1 自动识别展开循环中的共享权重，计算 L2 驻留态时延与不显著增加单步延迟的**免费并行候选轨迹数 $B_{\text{free}}$**；补齐 `torch.linalg.{qr,svd,cholesky,solve_triangular}` 的逐列串行步数与主机同步屏障识别，以及 `cdist`、`index_add`、`scatter_reduce` 高扇入原子写冲突与二维相图扫描（`sweep_2d_phase_surface`）；并支持直接读取 Colab/本地导出的 `torch.profiler` JSON 将实测时延拆解为调度空转、未融合读写、算子核效率差距与规范图下界四部分。
-
-## 训练饱和规划与多路程序并发下界（`--train-saturate` / `--pack-jobs`）
-
-仅看单模型前反向会漏掉优化器状态读写、梯度裁剪同步以及同卡多任务争抢。Proofline v1.3（`proofline/training_and_concurrency.py` 与 [`proofs/ConcurrencyAndTrainingBounds.lean`](proofs/ConcurrencyAndTrainingBounds.lean)）统一建模并证明这两块边界：
-- **完整训练步六段式饱和规划（`analyze_training_saturation`、`--train-saturate`）**：将一步训练拆解为 `前向 + 反向 + 激活保存/重计算 + 梯度裁剪 + 优化器更新（AdamW 未融合 vs fused=True）+ 锁页 H2D 喂数`，精确给出避开共享内存换页的最大微批大小 `B_max_vram_store` / `B_max_vram_remat`、吃满算力的饱和批大小 `B_saturation`、激活重计算净吞吐判据、梯度累加步数与最低 DataLoader 吞吐要求。
-- **多路程序与锁死超参多种子并发下界（`analyze_concurrent_workloads`、`sweep_optimal_job_packing`、`residual_gpu_envelope`、`prove_concurrent_makespan_z3`、`emit_concurrent_lean4_certificate`）**：对共享同一张芯片 Tensor Core、FP32 ALU、SFU、HBM 带宽、L2 容量、显存容量与 PCIe 通道的 $P$ 个同构/异构任务联合求守恒下界，定量区分异构互补重叠（$T_{\text{conc}} < \sum T_p$）、同构撞墙、L2 互踢悬崖与总显存越界导致的并发慢于串行排队，并在科学实验锁死 `batch_size` 时给出最优同卡并跑路数 $P^*$（对比多进程与单进程 `vmap` 合包）。
-
-## v1.4 多卡集合通信与并行策略
-
-Proofline v1.4 按卡估算 AllReduce、ReduceScatter、AllGather、AllToAll 和点对点传输的链路字节数与时延。标准 Ring/Tree 按通信步计入同步开销。支持对称内存与硬件组播的拓扑可以按设备侧路径建模。NCCL 2.27 引入对称内存注册和专用通信内核，NCCL 2.28 提供设备侧 LSA 和 Multimem 接口。跨节点时另计上联带宽和时延。[Every Microsecond Matters (arXiv:2607.16100)](https://arxiv.org/abs/2607.16100) · [NCCL 2.28 设备接口](https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2287/user-guide/docs/usage/deviceapi.html)
-
-`analyze_distributed_module` 用 meta 张量追踪模型，给出 DP/ZeRO/FSDP、TP+SP、CP 和 PP 下的单卡显存、暴露与重叠通信以及 1F1B 步时下界。`analyze_distributed_llm` 面向稠密与 MoE 大模型推理，可估算预填充、逐词元解码、KV 缓存分片和 EP 路由倾斜。EP 与其他并行轴共享 rank。显存和吞吐估算依赖所给的设备、拓扑和调度假设。
+两行命令标定并贡献你的设备档案：
 
 ```bash
-python -m proofline.cli --model examples/quickstart_models.py:transformer_block \
-  --input 8,256,512 --dtype bf16 --phase train --gpu b200 \
-  --dist tp=2,dp=2,zero=1,sp=1,protocol=symmetric_sol --formal-z3
-
-python -m proofline.cli --model examples/quickstart_models.py:transformer_block \
-  --input 64,256,512 --dtype bf16 --phase train \
-  --recommend-parallel 4 --interconnect pcie5_p2p
+proofline calibrate --measure --out profiles/my-gpu.json
+proofline calibrate --submit profiles/my-gpu.json
 ```
 
-`--dist` 将输入首维用作每个 DP 副本的微批大小。`--recommend-parallel` 将首维固定为全局批大小，输出显存可容纳的最优方案、支持时切换通信协议的预计收益，以及时延、吞吐、显存的 Pareto 前沿。Z3 核验调度模型下的步时下界。Lean 证明覆盖组播流量、同步开销、计算通信重叠、SM 分配以及流水线耗时。[proofs/DistributedCollectivesBounds.lean](proofs/DistributedCollectivesBounds.lean)
+## 大模型推理、MLA/MoE、SLO 成本与后训练规划
+
+- **自回归 Prefill + Decode、MLA、滑窗与混合 MoE**（`proofline/llm_moe.py`）：支持常规 GQA/MQA/MHA、**MLA**（`kv_lora_rank + qk_rope_head_dim` 潜空间压缩，DeepSeek-V3 KV 显存较朴素 MHA 降低约 57 倍）、**滑窗注意力**（`Gemma-3` 交替全局/局部 KV 上限）、**混合 Dense+MoE 层**（`first_k_dense_replace`、`moe_layer_freq`）、3:1 Gated-DeltaNet + QSA 稀疏注意力（`Qwen3.8-Flash-Next`、`Qwen3.5-122B-A10B`）、多模态 VLM（`num_images`），以及 Top-$K$ 专家路由倾斜与 GPU+DDR5 分级卸载（`-ot ".ffn_.*_exps.=CPU"`）。
+- **连续批处理、Prefix Cache、PD 分离与 `$/1M tok` 成本对比**（`analyze_serving_slo`、`compare_serving_economics`）：在 `(TTFT, TPOT)` SLO 约束和 KV 池利用率下搜索最优 `(TP, DP)` 与最大并发，计入前缀缓存命中率，对比混部与 Prefill/Decode 分离部署，按 `$/1M output tokens` 排硬件集群，并直接产出 `vllm`、`sglang`、`llama-server`、`torchrun` 启动命令（`emit_launch_configs`）。
+- **LoRA / QLoRA、GRPO 后训练与多步扩散生成**（`proofline/training_and_concurrency.py`）：建模冻结量化基座（`nf4`/`fp8`/`bf16`）+ 低秩适配器的显存节省与步耗时（`analyze_lora_training`）、GRPO/RLVR 三阶段（`Rollout 采样 + Ref 前向 + 策略更新`，`analyze_grpo_step`），以及多步 CFG 扩散/视频生成（`analyze_diffusion_generation`）。
+
+## CI 性能门禁、交互式 HTML 报告与 MCP 服务
+
+- **零 GPU GitHub Actions PR 性能回归门禁**（[`.github/actions/proofline-gate/action.yml`](.github/actions/proofline-gate/action.yml)）：在免费 CPU runner 上几秒跑完基线与候选分支对比，自动输出 Markdown 表格至 `$GITHUB_STEP_SUMMARY`，延迟下界退化超过 `max-regression-pct` 即返回非零退出码。
+- **单文件离线交互式 HTML 报告（`--html report.html`）**：零外部 CDN 依赖，内嵌对数坐标 Roofline 散点图（悬停/点击算子查看 FLOPs、访存与算术强度）、优化瀑布图、启动命令块与硬件/对比表。
+- **内置编码代理 MCP Server（`proofline mcp`）**：零依赖 JSON-RPC 2.0 stdio 服务，向编码代理暴露 `proofline_check`、`proofline_fit`、`proofline_diff`、`proofline_advise`、`proofline_plan`、`proofline_lint_triton` 6 个工具。
+- **TorchInductor 融合断层对比与 `@triton.jit` 静态体检**：`analyze_inductor_gap` 解析 TorchInductor `output_code.py` 与规范最优图 $G^*$ 对拍额外核启动与中间 HBM 溢写；`proofline lint-triton` 在上卡前静态检查 SM 波次填充率、SMEM 超限、非 2 次幂 `BLOCK_*`、全局原子操作与缺掩码加载。
+
+## 微架构约束、多精度改图、优化瀑布与多卡并行
+
+- **五项微架构约束与跨芯片横评（`--compare-gpus --microarch`）**：建模 SM 波次量化 / TPU MXU 填充、三单元执行屋顶（`Tensor Core` / `FP32 ALU` / `SFU`）、三级存储层级（`SMEM+TMEM` / `L2` / `HBM`）、Grid/Cluster 同步开销与显存溢出 PCIe 卸载（`--kv-cache-gb`）。
+- **多精度扫描、L2 驻留与等价改图（`--precision-sweep`、`--rewrite-opt`、`--canonical`）**：扫描 `FP32`/`BF16`/`FP8`/`INT8`/`INT4` 与 2:4 稀疏并保持归一化/Softmax 高精度；将计算图规范化为实现无关的最优图 $G^*$（零/恒等消除、CSE、矩阵链结合律 DP、同源投影合并、FlashAttention 折叠、`Conv+BN` 吸收），并通过 `optimize_fx_module` 输出可执行 `torch.fx.GraphModule`。
+- **零配置自定义 CUDA/Triton 自动推断（`proofline/auto_custom.py`）**：无需手动注册即可静态解析未见过的 `@triton.jit` 核（Python AST + grid 推导）、`torch.autograd.Function`（自动搜寻同模块纯 PyTorch 参考实现或按签名综合）及 `TORCH_LIBRARY` 算子。
+- **改图优化瀑布与训练/多卡规划（`--advise`、`--train-saturate`、`--pack-jobs`、`--dist`、`--recommend-parallel`）**：按节省微秒数排序图优化建议，检测循环权重 L2 复用（`B_free`），将离线 `torch.profiler` Chrome Trace 拆解为 4 个归因桶，规划 6 阶段训练饱和与多作业混部，并建模 6D 分布式并行（`DP`/`ZeRO`/`FSDP`、`TP+SP`、`CP`、`PP`、`EP`）与 Ring/Tree 及 NCCL 2.27/2.28 对称内存集合通信（[Every Microsecond Matters, arXiv:2607.16100](https://arxiv.org/abs/2607.16100)）。
 
 ## 机器核验下界证书与三层显式假设（Z3 + SymPy + Lean 4）
 
-Proofline 将纯 CPU 图追踪与**显式理想化 Roofline / 调度模型**下的机器核验绑定在一起。Z3 与 Lean 4 证明的是“在该组显式调度与硬件公理内部不存在更快的合法调度”，而不是对真实芯片微码、驱动或编译器实现做端到端语义验证。每份证书都显式依赖三层假设：
-1. **计算图追踪保真度**：`FakeTensorMode` / FX 追踪是否完整捕获了真实运行时的全部算子、张量形状与依赖关系（未被追踪的动态控制流或外部副作用不在覆盖范围内）。
-2. **必做计算与访存量（$W, Q$）的不可回避性**：所统计的 FLOPs 与访存流量在固定算法、精度或声明的严格等价改写族 $\mathcal{R}_{\text{exact}}$ 下是否确实无法绕开。
-3. **理想化硬件与调度模型边界**：抽象硬件参数（$F_{\text{eff}}, B, \text{L2}, N_{\text{SM}}, \tau$）及缓存/融合/同步公理是否贴合目标芯片与编译器实际行为。
+Proofline 将 CPU 侧追踪与**显式理想化屋顶线与调度模型**内的机检证书结合。这些证书验证模型公理下的算术与逻辑一致性，并不独立验证真实芯片微码、驱动行为或编译器通道。每条下界都建立在三层显式假设之上：
+1. **DAG 追踪保真度**：`FakeTensorMode` / FX / ONNX / HF 配置解析准确捕获了运行时算子、张量形状与依赖关系（未追踪的 Python 副作用或数据相关动态控制流不在此列）。
+2. **强制计算与访存量（$W, Q$）**：所统计的 FLOPs 与内存流量在固定算法、精度或声明的等价重写族 $\mathcal{R}_{\text{exact}}$ 下确实不可省略。
+3. **理想化硬件模型**：抽象硬件常数（$F_{\text{eff}}, B, \text{L2}, N_{\text{SM}}, \tau$）及调度/缓存/融合公理与目标硬件及编译态一致。
 
-> **关于 FlashAttention、编译器改写与稀疏/近似算法的边界说明：** Proofline 始终给出**显式理想化 Roofline / 调度模型下的数学一致性下界**，从不宣称脱离模型假设去“证明真实硅片跑不到更快”。手写注意力切到 `FlashAttention` 以及精确代数改写（结合律 `(AB)C -> A(BC)`、同源投影合并、推理 `Conv+BN` 折叠、`Conv3x3` Winograd/FFT、激活重计算）均已纳入 `--canonical`（$G^*$）与 `--rewrite-opt`（$\mathcal{R}_{\text{exact}}$）边界内统一求下界；而稀疏/线性注意力、降精度（`FP8`/`W4A16`）或投机解码改变了原函数映射 $f(x)$、数值精度或单步生成协议，应在各自对应的显式模型（`--precision-sweep`、`analyze_llm_generation`、`analyze_gguf_generation`）下重新评估。
-
-在此显式模型内：
-- **Z3 SMT（`prove_lower_bound_z3`、`prove_microarch_bound_z3`、`prove_rewrite_family_z3`）**：显式编码逐算子/逐单元资源守恒（$w_i \ge W_i$、$\sum w_i \le F_{\text{eff}} T$）、DAG 因果依赖与鸽笼显存溢出约束，以 `UNSAT` 与最小冲突核检验不存在更低合法时延，并给出可达 `SAT` 见证。
-- **SymPy（`derive_symbolic_bounds`）**：自动推导 `W_fwd`、`W_train`、Hong–Kung 分块 I/O 及算力/访存临界算术强度（`F / BW`）。
-- **Lean 4（纯 `import Std`、零 `sorry`、`lean -DwarningAsError=true` 零警告）**：
-  - [`proofs/OperationalBounds.lean`](proofs/OperationalBounds.lean)：从离散时间步的局部硬件容量轨迹出发，通过 Fubini 双重求和交换直接推导出算力、访存、三单元（`TC`/`ALU`/`SFU`）与关键路径下界（不再把全局不等式假设为结构字段）。
-  - [`proofs/PebbleIOBounds.lean`](proofs/PebbleIOBounds.lean)：在显式缓存状态机（`CacheState` + `ValidRun`）上按结构归纳证明冷启动未命中、鸽笼显存溢出（`|req| - V <= loadCount`）与 Hong–Kung 时间片访问上界（`<= M + loadCount`）。
-  - [`proofs/PerfRulerBounds.lean`](proofs/PerfRulerBounds.lean) 与 [`proofs/MoEAndDecodeBounds.lean`](proofs/MoEAndDecodeBounds.lean)：通用调度下界定理、KV-Cache 二次累积流量恒等式、Top-$K$ MoE 激活专家显存流量上下包络定理与逐模型自动证书（参考样例 [`proofs/examples/RecurrentWM_RTX5090_Cert.lean`](proofs/examples/RecurrentWM_RTX5090_Cert.lean)）。
-  - [`proofs/ConcurrencyAndTrainingBounds.lean`](proofs/ConcurrencyAndTrainingBounds.lean) 与 [`proofs/DistributedCollectivesBounds.lean`](proofs/DistributedCollectivesBounds.lean)：同卡多流资源守恒、计算访存正交重叠见证、总显存溢出劣于串行判据、硬件组播相对 Ring 流量下界、去栅栏逐层延迟节省、计算通信重叠、通信占 SM 折损及 `1F1B` 流水线气泡下界定理。
+在此显式模型下：
+- **Z3 SMT（`prove_lower_bound_z3`、`prove_microarch_bound_z3`、`prove_rewrite_family_z3`、`prove_distributed_step_z3`、`prove_concurrent_makespan_z3`）**：编码分单元资源守恒、DAG 偏序依赖与显存鸽巢溢写约束，同时校验低于下界的 `UNSAT`（含最小 `unsat_core`）与可达的 `SAT` 见证。
+- **SymPy（`derive_symbolic_bounds`）**：输出闭式 `W_fwd`、`W_train`、Hong–Kung 分块 `Q_hk` 与算术强度拐点（`F / BW`）。
+- **Lean 4（纯 `import Std`，零 `sorry`，`lean -DwarningAsError=true`）**：
+  - [`proofs/OperationalBounds.lean`](proofs/OperationalBounds.lean) 与 [`proofs/PebbleIOBounds.lean`](proofs/PebbleIOBounds.lean)：基于逐拍容量迹 Fubini 双重求和与缓存状态机结构归纳证明显存溢写及 Hong–Kung I/O 下界。
+  - [`proofs/PerfRulerBounds.lean`](proofs/PerfRulerBounds.lean)、[`proofs/CanonicalEquiv.lean`](proofs/CanonicalEquiv.lean) 与 [`proofs/MoEAndDecodeBounds.lean`](proofs/MoEAndDecodeBounds.lean)：通用 DAG 完工时间、实现无关规范图下界、二次增长 KV-Cache 解码轨迹与 Top-$K$ MoE 活跃专家包络（示例证书：[`proofs/examples/RecurrentWM_RTX5090_Cert.lean`](proofs/examples/RecurrentWM_RTX5090_Cert.lean)）。
+  - [`proofs/ConcurrencyAndTrainingBounds.lean`](proofs/ConcurrencyAndTrainingBounds.lean) 与 [`proofs/DistributedCollectivesBounds.lean`](proofs/DistributedCollectivesBounds.lean)：多流共享单元守恒、互补重叠见证、NVLS 组播与 Ring 通信量、无屏障集合通信收益、SM 抢占及 `1F1B` 流水线完工时间定理。
 
 ## 参与贡献与开源协议
 
-欢迎提交新算子支持、自定义芯片档案或问题反馈，请阅读 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
-
-本项目基于 [MIT License](LICENSE) 开源。
+欢迎提交 Issue、PR 或实机硬件标定档案（`proofline calibrate --measure --out profiles/<device>.json`），详见 [CONTRIBUTING.md](CONTRIBUTING.md)。本项目基于 [MIT License](LICENSE) 开源。

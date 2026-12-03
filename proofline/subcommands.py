@@ -1,0 +1,715 @@
+"""
+subcommands -- Task-oriented verb CLI subcommands for Proofline (`check`, `fit`, `diff`,
+               `gap`, `plan`, `calibrate`, `lint-triton`, `mcp`).
+
+Dispatched seamlessly from `proofline.cli:main` whenever argv[0] is a known verb while
+preserving 100% backwards compatibility with all legacy flat `--flag` invocations.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from typing import Any
+
+KNOWN_SUBCOMMANDS = frozenset(
+    {"check", "fit", "diff", "gap", "plan", "calibrate", "lint-triton", "mcp"}
+)
+
+
+def _is_llm_like(target: str) -> bool:
+    low = target.strip().lower()
+    if low.endswith(".json"):
+        return True
+    if os.path.isdir(target) and os.path.isfile(os.path.join(target, "config.json")):
+        return True
+    if low in (
+        "qwen3.8-flash-next",
+        "qwen3.5-122b-a10b",
+        "qwen3-235b-a22b",
+        "llama3-8b",
+        "llama3-70b",
+        "deepseek-v3",
+        "gemma3-27b",
+    ):
+        return True
+    if "=" in target and ":" not in target:
+        return True
+    if "/" in target and ":" not in target and not target.endswith((".py", ".onnx", ".gguf")):
+        return True
+    return False
+
+
+def _evaluate_any_target(
+    target: str,
+    *,
+    gpu_spec: str,
+    input_spec: str | None,
+    dtype: str,
+    prompt_len: int,
+    gen_len: int,
+    batch_size: int,
+    quant: str,
+    online: bool = False,
+    meta_init: bool = True,
+) -> tuple[dict[str, Any], str]:
+    """Auto-detect target format (ONNX / GGUF / HF config or LLM preset / PyTorch module) and evaluate."""
+    from .cli import _instantiate_model, _resolve_llm_config, parse_input_spec
+    from .devices import parse_device_spec
+    from .ecosystem import analyze_onnx_file
+    from .llm_moe import analyze_gguf_generation, analyze_llm_generation
+    from .meter import analyze
+
+    gpu, _n_gpu = parse_device_spec(gpu_spec)
+    low = target.strip().lower()
+
+    if low.endswith(".onnx"):
+        rep = analyze_onnx_file(target, gpu=gpu, dtype=dtype)
+        rep.pop("dag", None)
+        return rep, "onnx"
+
+    if low.endswith(".gguf"):
+        rep = analyze_gguf_generation(
+            target, gpu=gpu, prompt_len=prompt_len, gen_len=gen_len, batch_size=batch_size
+        )
+        return rep, "gguf"
+
+    if _is_llm_like(target):
+        cfg = _resolve_llm_config(target, allow_hub=online)
+        rep = analyze_llm_generation(
+            cfg,
+            gpu=gpu,
+            prompt_len=prompt_len,
+            gen_len=gen_len,
+            batch_size=batch_size,
+            quant=quant,
+        )
+        return rep, "llm"
+
+    if not input_spec:
+        raise SystemExit(
+            f"target {target!r} looks like a PyTorch module; pass --input (e.g. --input 1,256,512)"
+        )
+    _lbl, mod = _instantiate_model(target, meta_init=meta_init)
+    inp = parse_input_spec(input_spec, default_dtype=dtype)
+    rep = analyze(mod, inp, gpu, dtype=dtype, quiet=True)
+    return rep, "torch"
+
+
+def _cmd_check(argv: list[str]) -> None:
+    from .advisor import advise_gguf_graph, advise_torch_graph, print_graph_advice
+    from .cli import _instantiate_model, _print_llm_summary, parse_input_spec
+    from .devices import parse_device_spec
+    from .reporting import render_html_report
+
+    p = argparse.ArgumentParser(prog="proofline check", description="One-shot zero-GPU bottleneck check.")
+    p.add_argument("target", help="PyTorch spec ('file.py:Model'), HF config.json/repo, LLM preset, .gguf, or .onnx")
+    p.add_argument("--input", default=None, help="Input shape/spec for PyTorch models (e.g. '1,256,512')")
+    p.add_argument("--gpu", default="rtx5090_measured", help="GPU preset, NxGPU ('4xh200'), or profile .json")
+    p.add_argument("--dtype", default="bf16")
+    p.add_argument("--prompt-len", type=int, default=4096)
+    p.add_argument("--gen-len", type=int, default=256)
+    p.add_argument("--batch-size", type=int, default=1)
+    p.add_argument("--quant", default="w4a16")
+    p.add_argument("--advise", action="store_true", help="include ranked optimization waterfall")
+    p.add_argument("--formal-z3", action="store_true", help="verify lower bound with Z3 SMT")
+    p.add_argument("--online", action="store_true", help="allow fetching config.json from HuggingFace Hub")
+    p.add_argument("--html", default=None, help="write standalone interactive HTML report to path")
+    p.add_argument("--json", action="store_true")
+    a = p.parse_args(argv)
+
+    gpu, _ = parse_device_spec(a.gpu)
+    rep, kind = _evaluate_any_target(
+        a.target,
+        gpu_spec=a.gpu,
+        input_spec=a.input,
+        dtype=a.dtype,
+        prompt_len=a.prompt_len,
+        gen_len=a.gen_len,
+        batch_size=a.batch_size,
+        quant=a.quant,
+        online=a.online,
+    )
+
+    advice_rep = None
+    if a.advise:
+        if kind == "torch":
+            _lbl, mod = _instantiate_model(a.target, meta_init=True)
+            inp = parse_input_spec(a.input, default_dtype=a.dtype)
+            advice_rep = advise_torch_graph(mod, inp, gpu=gpu, dtype=a.dtype)
+        elif kind == "gguf":
+            advice_rep = advise_gguf_graph(a.target, gpu=gpu)
+
+    z3_rep = None
+    if a.formal_z3 and kind == "torch":
+        from .autodiff_bounds import dag_from_torch_module
+        from .formal_prover import prove_lower_bound_z3
+
+        _lbl, mod = _instantiate_model(a.target, meta_init=True)
+        inp = parse_input_spec(a.input, default_dtype=a.dtype)
+        dag = dag_from_torch_module(mod, inp, dtype=a.dtype, gpu=gpu)
+        z3_rep = prove_lower_bound_z3(dag, gpu, phase="fwd")
+
+    payload = {k: v for k, v in rep.items() if k not in ("rec",)}
+    if advice_rep is not None:
+        payload["prescriptions"] = advice_rep.get("prescriptions", [])
+    if z3_rep is not None:
+        payload["z3_certificate"] = z3_rep
+
+    if a.html:
+        render_html_report(
+            payload,
+            out_path=a.html,
+            peak_tflops=float(gpu.peak_flops(a.dtype)) / 1e12,
+            bw_gbs=float(gpu.BW) / 1e9,
+        )
+
+    if a.json:
+        out_json = {k: v for k, v in payload.items() if k != "stages"}
+        print(json.dumps(out_json, indent=2, ensure_ascii=False, default=str))
+        return
+
+    if kind in ("llm", "gguf"):
+        _print_llm_summary(rep)
+    elif kind == "onnx":
+        print(
+            f"[ONNX] {rep['model']} on {rep['device']} ({rep['dtype']}): "
+            f"nodes={rep['n_compute_nodes']} (+{rep['n_view_nodes']} views) | params={rep['total_params']/1e6:.2f}M"
+        )
+        print(
+            f"  W={rep['W_GFLOP']:.3f} GF | Q_min={rep['Q_min_MB']:.2f} MB | "
+            f"T_abs={rep['T_abs_floor_us']:.2f} us | T_uArch={rep['T_microarch_us']:.2f} us | "
+            f"WaveEff={rep['wave_efficiency']*100:.1f}% | wall={rep['dominant_wall']}"
+        )
+    else:
+        print(
+            f"[Check] {a.target} on {gpu.name} ({a.dtype}): "
+            f"T_fwd={rep['T_stage_fwd_us']:.2f} us | T_trn={rep['T_stage_train_us']:.2f} us | "
+            f"T_abs={rep['T_abs_floor_fwd_us']:.2f} us | T_eag={rep['T_eager_us']:.2f} us | "
+            f"binding={rep['binding']}"
+        )
+        print(
+            f"  W={rep['W_GFLOP']:.3f} GF | Q_fused={rep['Q_fused_MB']:.2f} MB | "
+            f"AI={rep['arithmetic_intensity']:.1f} FLOP/B | stages={rep['n_stages']}"
+        )
+    if advice_rep is not None:
+        print_graph_advice(advice_rep)
+    if z3_rep is not None:
+        print(f"[Z3] proven={z3_rep['proven']} T_abs={z3_rep['T_abs_floor_us']:.2f} us core={z3_rep['unsat_core']}")
+    if a.html:
+        print(f"[HTML] wrote interactive report to {a.html}")
+
+
+def _cmd_fit(argv: list[str]) -> None:
+    from .cli import _resolve_llm_config
+    from .devices import parse_device_spec
+    from .ecosystem import emit_launch_configs
+    from .llm_moe import (
+        analyze_moe_offload_placement,
+        analyze_serving_slo,
+        compare_serving_economics,
+        llm_quantization_sweep,
+    )
+    from .reporting import render_html_report
+
+    p = argparse.ArgumentParser(
+        prog="proofline fit",
+        description="Size GPUs, quantizations, MoE offload, SLO Goodput, $/1M tok, and emit vLLM/SGLang/llama.cpp commands.",
+    )
+    p.add_argument("target", help="LLM preset, HF config.json/dir, repo ID (with --online), or key=val spec")
+    p.add_argument("--gpu", default="rtx5090_measured", help="Single or Nx GPU spec, e.g. 'rtx5090_measured', '8xh200'")
+    p.add_argument("--compare-gpus", default=None, help="Comma-separated device/cluster specs to rank by $/1M tok")
+    p.add_argument("--prompt-len", type=int, default=4096)
+    p.add_argument("--gen-len", type=int, default=512)
+    p.add_argument("--quant", default="w4a16")
+    p.add_argument("--ttft-slo-ms", type=float, default=1000.0)
+    p.add_argument("--tpot-slo-ms", type=float, default=50.0)
+    p.add_argument("--prefix-hit", type=float, default=0.0, help="Prefix/Radix cache hit rate 0.0..0.99")
+    p.add_argument("--host-ram-gb", type=float, default=128.0)
+    p.add_argument("--host-bw-gbs", type=float, default=90.0)
+    p.add_argument("--online", action="store_true")
+    p.add_argument("--html", default=None)
+    p.add_argument("--json", action="store_true")
+    a = p.parse_args(argv)
+
+    cfg = _resolve_llm_config(a.target, allow_hub=a.online)
+    gpu, n_gpu = parse_device_spec(a.gpu)
+    slo = analyze_serving_slo(
+        cfg,
+        gpu,
+        num_gpus=n_gpu,
+        prompt_len=a.prompt_len,
+        gen_len=a.gen_len,
+        quant=a.quant,
+        ttft_slo_ms=a.ttft_slo_ms,
+        tpot_slo_ms=a.tpot_slo_ms,
+        prefix_cache_hit_rate=a.prefix_hit,
+    )
+    sweep = llm_quantization_sweep(cfg, gpu, prompt_len=a.prompt_len, gen_len=a.gen_len)
+    offload = (
+        analyze_moe_offload_placement(
+            cfg,
+            gpu,
+            quant=a.quant,
+            prompt_len=a.prompt_len,
+            gen_len=a.gen_len,
+            host_ram_gb=a.host_ram_gb,
+            host_bw_gbs=a.host_bw_gbs,
+        )
+        if (cfg.is_moe and n_gpu == 1 and not slo["fits_vram"])
+        else None
+    )
+    launch = emit_launch_configs(
+        cfg,
+        gpu,
+        num_gpus=n_gpu,
+        quant=a.quant,
+        prompt_len=a.prompt_len,
+        gen_len=a.gen_len,
+        slo_report=slo,
+        offload_report=offload,
+        model_ref=a.target,
+        host_ram_gb=a.host_ram_gb,
+        host_bw_gbs=a.host_bw_gbs,
+    )
+    econ = None
+    if a.compare_gpus:
+        specs = [s.strip() for s in a.compare_gpus.split(",") if s.strip()]
+        econ = compare_serving_economics(
+            cfg,
+            specs,
+            prompt_len=a.prompt_len,
+            gen_len=a.gen_len,
+            quant=a.quant,
+            ttft_slo_ms=a.ttft_slo_ms,
+            tpot_slo_ms=a.tpot_slo_ms,
+            prefix_cache_hit_rate=a.prefix_hit,
+        )
+
+    bundle: dict[str, Any] = {
+        **slo,
+        "sweep": sweep,
+        "moe_offload": offload,
+        "launch_configs": launch,
+    }
+    if econ is not None:
+        bundle["economics"] = econ
+
+    if a.html:
+        render_html_report(
+            bundle,
+            out_path=a.html,
+            title=f"Proofline Fit — {cfg.name} on {n_gpu}x{gpu.name}",
+            peak_tflops=float(gpu.peak_flops("bf16")) * n_gpu / 1e12,
+            bw_gbs=float(gpu.BW) * n_gpu / 1e9,
+        )
+
+    if a.json:
+        print(json.dumps(bundle, indent=2, ensure_ascii=False, default=str))
+        return
+
+    print(
+        f"[Fit] {cfg.name} on {n_gpu}x{gpu.name} ({slo['quant_label']}, "
+        f"L0={a.prompt_len}, gen={a.gen_len}, SLO: TTFT<={a.ttft_slo_ms:.0f}ms, TPOT<={a.tpot_slo_ms:.0f}ms)"
+    )
+    print(
+        f"  VRAM weights={slo['vram_weights_GiB']:.2f} GiB | KV/seq={slo['kv_per_seq_MiB']:.2f} MiB | "
+        f"TP={slo['tp_degree']} DP={slo['dp_replicas']} | fits={slo['fits_vram']} | mode={slo['recommended_mode']}"
+    )
+    if slo["meets_slo"]:
+        print(
+            f"  Goodput={slo['best_output_tok_per_s']:.1f} out tok/s | "
+            f"Cost=${slo['best_usd_per_1m_output_tokens']:.4f}/1M out tok "
+            f"(fleet ${slo['fleet_hourly_usd']:.2f}/hr)"
+        )
+    if slo.get("pd_disaggregated_best"):
+        pd = slo["pd_disaggregated_best"]
+        print(
+            f"  PD Split: {pd['prefill_gpus']}P + {pd['decode_gpus']}D -> "
+            f"{pd['output_tok_per_s']:.1f} out tok/s (${pd['usd_per_1m_output_tokens']:.4f}/1M out tok)"
+        )
+    if offload is not None:
+        print(
+            f"  MoE Offload: pinned={offload['pinned_backbone_and_kv_GiB']:.1f} GiB | "
+            f"experts={offload['routed_expert_pool_GiB']:.1f} GiB | "
+            f"DDR5 ceiling={offload['ceiling_cpu_expert_hybrid_tok_per_s']:.1f} tok/s"
+        )
+    if econ is not None:
+        print("\n[Serving Economics Ranking]")
+        print("%-20s %4s %6s %10s %12s %12s" % ("Device", "GPUs", "SLO?", "Mode", "Out(tok/s)", "$/1M out"))
+        print("-" * 70)
+        for row in econ:
+            print(
+                "%-20s %4d %6s %10s %10.1f %12.4f"
+                % (
+                    row["device"][:20],
+                    row["num_gpus"],
+                    "yes" if row["meets_slo"] else "NO",
+                    row["recommended_mode"][:10],
+                    row["best_output_tok_per_s"],
+                    row["best_usd_per_1m_output_tokens"],
+                )
+            )
+    print("\n[Ready-to-Run Commands]")
+    print(f"  vLLM     : {launch['vllm']}")
+    print(f"  SGLang   : {launch['sglang']}")
+    print(f"  llama.cpp: {launch['llama_cpp']}")
+    if a.html:
+        print(f"\n[HTML] wrote interactive report to {a.html}")
+
+
+def _cmd_diff(argv: list[str]) -> None:
+    from .devices import parse_device_spec
+    from .reporting import diff_reports, format_diff_markdown, render_html_report
+
+    p = argparse.ArgumentParser(
+        prog="proofline diff",
+        description="Compare two models or GPUs and optionally fail CI on latency regressions.",
+    )
+    p.add_argument("target_a", help="Baseline target")
+    p.add_argument("target_b", help="Candidate target")
+    p.add_argument("--input", default=None)
+    p.add_argument("--gpu", default="rtx5090_measured")
+    p.add_argument("--gpu-b", default=None, help="Optional second GPU to compare hardware A vs B")
+    p.add_argument("--dtype", default="bf16")
+    p.add_argument("--prompt-len", type=int, default=4096)
+    p.add_argument("--gen-len", type=int, default=256)
+    p.add_argument("--quant", default="w4a16")
+    p.add_argument("--fail-on-regression", type=float, default=None, metavar="PCT")
+    p.add_argument("--markdown", action="store_true")
+    p.add_argument("--online", action="store_true")
+    p.add_argument("--html", default=None)
+    p.add_argument("--json", action="store_true")
+    a = p.parse_args(argv)
+
+    gpu_b_spec = a.gpu_b or a.gpu
+    rep_a, _ = _evaluate_any_target(
+        a.target_a,
+        gpu_spec=a.gpu,
+        input_spec=a.input,
+        dtype=a.dtype,
+        prompt_len=a.prompt_len,
+        gen_len=a.gen_len,
+        batch_size=1,
+        quant=a.quant,
+        online=a.online,
+    )
+    rep_b, _ = _evaluate_any_target(
+        a.target_b,
+        gpu_spec=gpu_b_spec,
+        input_spec=a.input,
+        dtype=a.dtype,
+        prompt_len=a.prompt_len,
+        gen_len=a.gen_len,
+        batch_size=1,
+        quant=a.quant,
+        online=a.online,
+    )
+    la = f"{a.target_a}@{a.gpu}" if a.gpu_b else a.target_a
+    lb = f"{a.target_b}@{gpu_b_spec}" if a.gpu_b else a.target_b
+    d = diff_reports(rep_a, rep_b, label_a=la, label_b=lb, max_regression_pct=a.fail_on_regression)
+
+    if a.html:
+        gpu_obj, _ = parse_device_spec(gpu_b_spec)
+        render_html_report(
+            {**rep_b, "metrics": d["metrics"]},
+            out_path=a.html,
+            title=f"Proofline Diff — {la} vs {lb}",
+            peak_tflops=float(gpu_obj.peak_flops(a.dtype)) / 1e12,
+            bw_gbs=float(gpu_obj.BW) / 1e9,
+        )
+
+    if a.json:
+        print(json.dumps(d, indent=2, ensure_ascii=False))
+    elif a.markdown:
+        print(format_diff_markdown(d), end="")
+    else:
+        print(f"[Diff] {la} vs {lb} | gate={'PASS' if d['gate_passed'] else 'FAIL'}")
+        print("%-24s %12s %12s %10s" % ("Metric", "Baseline", "Candidate", "Delta"))
+        print("-" * 62)
+        for r in d["metrics"]:
+            print("%-24s %12.3g %12.3g %+9.2f%%" % (f"{r['metric']} ({r['unit']})", r["baseline"], r["candidate"], r["delta_pct"]))
+
+    if not d["gate_passed"]:
+        raise SystemExit(1)
+
+
+def _cmd_gap(argv: list[str]) -> None:
+    from .cli import _instantiate_model, parse_input_spec
+    from .devices import parse_device_spec
+    from .ecosystem import analyze_inductor_gap, get_validation_scorecard
+    from .recurrent_and_gap import attribute_from_profiler_trace
+
+    p = argparse.ArgumentParser(
+        prog="proofline gap",
+        description="Measured-vs-Roofline attribution, TorchInductor fusion diff, or calibration scorecard.",
+    )
+    p.add_argument("target", nargs="?", default=None, help="Optional PyTorch model spec for Inductor/trace diff")
+    p.add_argument("--input", default=None)
+    p.add_argument("--gpu", default="rtx5090_measured")
+    p.add_argument("--dtype", default="bf16")
+    p.add_argument("--from-trace", default=None, help="Offline torch.profiler Chrome trace JSON")
+    p.add_argument("--inductor-code", default=None, help="Path to TorchInductor output_code.py or debug dir")
+    p.add_argument("--scorecard", action="store_true", help="Print calibrated Predicted-vs-Measured validation scorecard")
+    p.add_argument("--json", action="store_true")
+    a = p.parse_args(argv)
+
+    gpu, _ = parse_device_spec(a.gpu)
+    if a.scorecard or (not a.from_trace and not a.inductor_code):
+        sc = get_validation_scorecard()
+        if a.json:
+            print(json.dumps(sc, indent=2, ensure_ascii=False))
+            return
+        print(
+            f"[Calibration Validation Scorecard] n={sc['n_benchmarks']} | "
+            f"mean datasheet attainment={sc['mean_datasheet_attainment_pct']:.1f}% "
+            f"(datasheet gap={sc['mean_datasheet_gap_pct']:.1f}%, closed by 15s calibrate)"
+        )
+        print("%-30s %-14s %10s %10s %10s %8s" % ("Workload", "Device", "Spec(us)", "Cal(us)", "Meas(us)", "Attain"))
+        print("-" * 88)
+        for r in sc["rows"]:
+            print(
+                "%-30s %-14s %10.1f %10.1f %10.1f %7.1f%%"
+                % (
+                    r["workload"][:30],
+                    r["device"][:14],
+                    r["T_spec_floor_us"],
+                    r["T_cal_floor_us"],
+                    r["T_measured_us"],
+                    r["roofline_attainment_pct"],
+                )
+            )
+        return
+
+    if a.inductor_code:
+        if not a.target or not a.input:
+            raise SystemExit("proofline gap --inductor-code requires <target> and --input")
+        _lbl, mod = _instantiate_model(a.target, meta_init=True)
+        inp = parse_input_spec(a.input, default_dtype=a.dtype)
+        rep = analyze_inductor_gap(mod, inp, a.inductor_code, gpu=gpu, dtype=a.dtype)
+        if a.json:
+            print(json.dumps(rep, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"[Inductor Gap] {rep['model']} on {rep['device']}: "
+                f"Inductor kernels={rep['inductor_kernels']} vs Canonical G*={rep['canonical_optimal_nodes']} "
+                f"(fusion breaks={rep['n_fusion_breaks']}, est gap=+{rep['est_inductor_fusion_gap_us']:.2f} us)"
+            )
+        return
+
+    if a.from_trace:
+        rep = attribute_from_profiler_trace(a.from_trace, gpu=gpu)
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+
+
+def _cmd_plan(argv: list[str]) -> None:
+    from .cli import _instantiate_model, _print_distributed_summary, _print_train_saturation_summary, _resolve_llm_config, parse_input_spec
+    from .devices import parse_device_spec
+    from .distributed import recommend_optimal_parallelism
+    from .training_and_concurrency import (
+        analyze_diffusion_generation,
+        analyze_grpo_step,
+        analyze_lora_training,
+        analyze_training_saturation,
+    )
+
+    p = argparse.ArgumentParser(
+        prog="proofline plan",
+        description="Plan full training saturation, LoRA/QLoRA, GRPO post-training, Diffusion, or multi-GPU parallelism.",
+    )
+    p.add_argument("target", help="Model spec or LLM preset / HF config.json")
+    p.add_argument("--mode", choices=("lora", "grpo", "train", "diffusion", "parallel"), default="lora")
+    p.add_argument("--input", default=None)
+    p.add_argument("--gpu", default="rtx5090_measured")
+    p.add_argument("--dtype", default="bf16")
+    p.add_argument("--base-quant", default="nf4")
+    p.add_argument("--lora-rank", type=int, default=16)
+    p.add_argument("--batch-size", type=int, default=4)
+    p.add_argument("--seq-len", type=int, default=2048)
+    p.add_argument("--group-size", type=int, default=8)
+    p.add_argument("--steps", type=int, default=28, help="Denoising steps for --mode diffusion")
+    p.add_argument("--world-size", type=int, default=0)
+    p.add_argument("--online", action="store_true")
+    p.add_argument("--json", action="store_true")
+    a = p.parse_args(argv)
+
+    gpu, n_gpu = parse_device_spec(a.gpu)
+    if a.mode == "lora":
+        if _is_llm_like(a.target):
+            cfg = _resolve_llm_config(a.target, allow_hub=a.online)
+            rep = analyze_lora_training(
+                cfg, gpu, dtype=a.dtype, base_quant=a.base_quant, rank=a.lora_rank, batch_size=a.batch_size, seq_len=a.seq_len
+            )
+        else:
+            if not a.input:
+                raise SystemExit("--input required for PyTorch module LoRA planning")
+            _lbl, mod = _instantiate_model(a.target, meta_init=True)
+            inp = parse_input_spec(a.input, default_dtype=a.dtype)
+            rep = analyze_lora_training(
+                mod, gpu, example_input=inp, dtype=a.dtype, base_quant=a.base_quant, rank=a.lora_rank, batch_size=a.batch_size, seq_len=a.seq_len
+            )
+        if a.json:
+            print(json.dumps(rep, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"[{rep['mode']}] {rep['model']} on {rep['device']} (rank={rep['lora_rank']}, base={rep['base_quant']}): "
+                f"trainable={rep['trainable_params_M']:.2f}M ({rep['trainable_ratio_pct']:.3f}%)"
+            )
+            print(
+                f"  VRAM={rep['vram_total_GiB']:.2f} GiB vs Full-FT={rep['vram_full_ft_GiB']:.1f} GiB "
+                f"({rep['vram_savings_vs_full_ft_x']:.1f}x smaller) | fits={rep['fits_vram']} | "
+                f"step={rep['T_step_ms']:.2f} ms ({rep['tokens_per_sec_ceiling']:.0f} tok/s, {rep['binding']})"
+            )
+        return
+
+    if a.mode == "grpo":
+        cfg = _resolve_llm_config(a.target, allow_hub=a.online)
+        rep = analyze_grpo_step(
+            cfg,
+            gpu,
+            num_gpus=max(1, a.world_size or n_gpu),
+            group_size=a.group_size,
+            prompts_per_batch=a.batch_size,
+            lora_rank=a.lora_rank if a.lora_rank != 16 else 0,
+        )
+        if a.json:
+            print(json.dumps(rep, indent=2, ensure_ascii=False))
+        else:
+            pb = rep["phase_breakdown_ms"]
+            print(
+                f"[GRPO] {rep['model']} on {rep['num_gpus']}x{rep['device']} (B={rep['prompts_per_batch']}xG={rep['group_size']}): "
+                f"step={rep['T_step_total_ms']:.1f} ms | rollout={pb['rollout_gen_ms']:.1f}ms ({rep['rollout_share_pct']:.1f}%) | "
+                f"ref={pb['ref_logprob_fwd_ms']:.1f}ms | train={pb['policy_train_ms']:.1f}ms"
+            )
+            print(f"  Peak VRAM={rep['vram_peak_cluster_GiB']:.1f}/{rep['usable_vram_cluster_GiB']:.1f} GiB | fits={rep['fits_vram']}")
+            for tip in rep["advice"]:
+                print(f"  -> {tip}")
+        return
+
+    if a.mode == "diffusion":
+        if not a.input:
+            raise SystemExit("--input required for --mode diffusion")
+        _lbl, mod = _instantiate_model(a.target, meta_init=True)
+        inp = parse_input_spec(a.input, default_dtype=a.dtype)
+        rep = analyze_diffusion_generation(mod, inp, gpu=gpu, num_steps=a.steps, dtype=a.dtype)
+        if a.json:
+            print(json.dumps(rep, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"[Diffusion] {rep['model']} on {rep['device']} ({rep['num_steps']} steps x CFG={rep['cfg_multiplier']}): "
+                f"E2E={rep['T_e2e_stage_ms']:.2f} ms (abs={rep['T_e2e_abs_ms']:.2f} ms) | "
+                f"per_step={rep['T_per_step_stage_ms']:.2f} ms | binding={rep['step_binding']}"
+            )
+        return
+
+    if a.mode == "parallel":
+        ws = max(1, a.world_size or (n_gpu if n_gpu > 1 else 4))
+        if _is_llm_like(a.target):
+            cfg = _resolve_llm_config(a.target, allow_hub=a.online)
+            rep = recommend_optimal_parallelism(cfg, gpu=gpu, world_size=ws, dtype=a.dtype, phase="train")
+        else:
+            if not a.input:
+                raise SystemExit("--input required for PyTorch module parallel recommendation")
+            _lbl, mod = _instantiate_model(a.target, meta_init=True)
+            inp = parse_input_spec(a.input, default_dtype=a.dtype)
+            rep = recommend_optimal_parallelism(mod, inp, gpu=gpu, world_size=ws, dtype=a.dtype, phase="train")
+        if a.json:
+            print(json.dumps(rep, indent=2, ensure_ascii=False))
+        else:
+            _print_distributed_summary(a.target, rep, is_recommend=True)
+        return
+
+    if not a.input:
+        raise SystemExit("--input required for --mode train")
+    _lbl, mod = _instantiate_model(a.target, meta_init=True)
+    inp = parse_input_spec(a.input, default_dtype=a.dtype)
+    rep = analyze_training_saturation(mod, inp, gpu=gpu, dtype=a.dtype)
+    if a.json:
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+    else:
+        _print_train_saturation_summary(a.target, rep)
+
+
+def _cmd_calibrate(argv: list[str]) -> None:
+    from .calibrate import main as cal_main
+    from .ecosystem import format_profile_submission
+
+    if "--submit" in argv:
+        p = argparse.ArgumentParser(prog="proofline calibrate", description="Format hardware profile for community submission.")
+        p.add_argument("--submit", required=True, metavar="PROFILE_JSON")
+        p.add_argument("--json", action="store_true")
+        a = p.parse_args(argv)
+        sub = format_profile_submission(a.submit)
+        if a.json:
+            print(json.dumps(sub, indent=2, ensure_ascii=False))
+        else:
+            print(sub["github_markdown"])
+            print(f"Submit URL: {sub['submit_url']}")
+        return
+    cal_main(argv)
+
+
+def _cmd_lint_triton(argv: list[str]) -> None:
+    from .cli import load_target
+    from .devices import parse_device_spec
+    from .ecosystem import lint_triton_kernel
+
+    p = argparse.ArgumentParser(prog="proofline lint-triton", description="Static pre-GPU audit for a @triton.jit kernel.")
+    p.add_argument("target", help="'file.py:kernel_fn' or 'module:kernel_fn'")
+    p.add_argument("--grid", default="128", help="Comma-separated launch grid dims, e.g. '256' or '16,16'")
+    p.add_argument("--block", default="", help="Comma-separated BLOCK overrides, e.g. 'BLOCK_M=128,BLOCK_N=128,BLOCK_K=32'")
+    p.add_argument("--gpu", default="rtx5090_measured")
+    p.add_argument("--dtype", default="bf16")
+    p.add_argument("--json", action="store_true")
+    a = p.parse_args(argv)
+
+    fn = load_target(a.target)
+    gpu, _ = parse_device_spec(a.gpu)
+    grid_t = tuple(max(1, int(x.strip())) for x in a.grid.split(",") if x.strip())
+    blocks: dict[str, int] = {}
+    if a.block.strip():
+        for part in a.block.split(","):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                blocks[k.strip()] = int(v.strip())
+    rep = lint_triton_kernel(fn, grid=grid_t, block_sizes=blocks or None, dtype=a.dtype, gpu=gpu)
+    if a.json:
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        return
+    print(
+        f"[Triton Lint] {rep['kernel']} on {rep['device']} ({rep['dtype']}): "
+        f"grid={rep['n_programs']} ({rep['waves']} waves, fill={rep['wave_efficiency']*100:.1f}%) | "
+        f"SMEM={rep['est_smem_kb']:.1f}/{rep['smem_limit_kb']:.0f} KB | "
+        f"AI={rep['arithmetic_intensity']:.1f} vs ridge={rep['device_ridge_ai']:.1f} | "
+        f"floor={rep['T_floor_us']:.2f} us ({rep['binding']})"
+    )
+    for w in rep["warnings"]:
+        print(f"  [{w['severity'].upper()} {w['code']}] {w['message']}")
+
+
+def run_subcommand(argv: list[str]) -> bool:
+    """Dispatch `argv` if `argv[0]` is a known verb subcommand. Returns True if handled."""
+    if not argv or argv[0] not in KNOWN_SUBCOMMANDS:
+        return False
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "check":
+        _cmd_check(rest)
+    elif cmd == "fit":
+        _cmd_fit(rest)
+    elif cmd == "diff":
+        _cmd_diff(rest)
+    elif cmd == "gap":
+        _cmd_gap(rest)
+    elif cmd == "plan":
+        _cmd_plan(rest)
+    elif cmd == "calibrate":
+        _cmd_calibrate(rest)
+    elif cmd == "lint-triton":
+        _cmd_lint_triton(rest)
+    elif cmd == "mcp":
+        from .mcp_server import serve_mcp_stdio
+
+        serve_mcp_stdio()
+    return True

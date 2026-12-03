@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 from .advisor import (
     GraphPrescription,
@@ -38,7 +38,17 @@ from .custom_ops import (
     unregister_custom_module,
     unregister_custom_op,
 )
-from .devices import GPU, GPU_PRESETS, Cost, DeviceSpec, bound_by, dtype_bytes, score
+from .devices import GPU, GPU_PRESETS, Cost, DeviceSpec, bound_by, dtype_bytes, parse_device_spec, score
+from .ecosystem import (
+    analyze_inductor_gap,
+    analyze_onnx_file,
+    emit_launch_configs,
+    format_profile_submission,
+    get_validation_scorecard,
+    inspect_onnx_file,
+    lint_triton_kernel,
+    parse_inductor_code,
+)
 from .distributed import (
     INTERCONNECT_PRESETS,
     InterconnectSpec,
@@ -61,10 +71,15 @@ from .llm_moe import (
     analyze_llm_generation,
     analyze_moe_offload_placement,
     analyze_moe_routing_bounds,
+    analyze_serving_slo,
+    compare_serving_economics,
+    deepseek_v3_config,
     emit_llm_trajectory_lean4_certificate,
     inspect_gguf_header,
+    inspect_safetensors_header,
     llm_config_from_module,
     llm_quantization_sweep,
+    load_hf_config,
     prove_hybrid_moe_offload_bound_z3,
     prove_llm_trajectory_z3,
     prove_moe_routing_bounds_z3,
@@ -88,9 +103,13 @@ from .recurrent_and_gap import (
     profile_live_gap,
     sweep_2d_phase_surface,
 )
+from .reporting import diff_reports, format_diff_markdown, render_html_report
 from .training_and_concurrency import (
     ConcurrentWorkloadSpec,
     analyze_concurrent_workloads,
+    analyze_diffusion_generation,
+    analyze_grpo_step,
+    analyze_lora_training,
     analyze_training_saturation,
     emit_concurrent_lean4_certificate,
     prove_concurrent_makespan_z3,
@@ -100,14 +119,32 @@ from .training_and_concurrency import (
     workload_from_module,
 )
 
-__version__ = "1.4.0"
-
 __all__ = [
     "__version__",
     "GPU",
     "DeviceSpec",
     "GPU_PRESETS",
+    "parse_device_spec",
     "Cost",
+    "emit_launch_configs",
+    "inspect_onnx_file",
+    "analyze_onnx_file",
+    "parse_inductor_code",
+    "analyze_inductor_gap",
+    "lint_triton_kernel",
+    "get_validation_scorecard",
+    "format_profile_submission",
+    "render_html_report",
+    "diff_reports",
+    "format_diff_markdown",
+    "deepseek_v3_config",
+    "load_hf_config",
+    "inspect_safetensors_header",
+    "analyze_serving_slo",
+    "compare_serving_economics",
+    "analyze_lora_training",
+    "analyze_grpo_step",
+    "analyze_diffusion_generation",
     "InterconnectSpec",
     "INTERCONNECT_PRESETS",
     "ParallelStrategy",

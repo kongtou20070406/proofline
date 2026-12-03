@@ -132,6 +132,20 @@ class LLMConfig:
     top_k: int = 0
     n_shared_experts: int = 0
     d_expert: int | None = None
+    first_k_dense_replace: int = 0
+    moe_layer_freq: int = 1
+    # Multi-Head Latent Attention (MLA: DeepSeek-V2/V3/R1, Kimi-K2)
+    kv_lora_rank: int = 0
+    q_lora_rank: int = 0
+    qk_nope_head_dim: int = 0
+    qk_rope_head_dim: int = 0
+    # Sliding-window attention (Mistral, Gemma 2/3)
+    sliding_window: int = 0
+    sliding_window_pattern: int = 0
+    # Optional VLM Vision Encoder (when loaded from multimodal HF configs)
+    vision_tokens_per_image: int = 0
+    vision_params: int = 0
+    vision_flops_per_image: float = 0.0
     # Hybrid Linear-Attention / Gated-DeltaNet + Sparse Attention (QSA) + N-gram / MTP extensions
     d_head_v: int | None = None
     full_attention_interval: int = 1
@@ -149,7 +163,11 @@ class LLMConfig:
 
     @property
     def head_dim(self) -> int:
-        return int(self.d_head) if self.d_head is not None else max(1, int(self.d_model) // max(1, int(self.n_q_heads)))
+        if self.d_head is not None:
+            return int(self.d_head)
+        if self.is_mla and (self.qk_nope_head_dim + self.qk_rope_head_dim) > 0:
+            return int(self.qk_nope_head_dim + self.qk_rope_head_dim)
+        return max(1, int(self.d_model) // max(1, int(self.n_q_heads)))
 
     @property
     def value_head_dim(self) -> int:
@@ -166,6 +184,55 @@ class LLMConfig:
     @property
     def is_moe(self) -> bool:
         return self.n_routed_experts > 0 and self.top_k > 0
+
+    @property
+    def is_mla(self) -> bool:
+        return int(self.kv_lora_rank) > 0
+
+    def effective_moe_layers(self) -> int:
+        if not self.is_moe:
+            return 0
+        layers = max(1, int(self.n_layers))
+        start = min(layers, max(0, int(self.first_k_dense_replace)))
+        freq = max(1, int(self.moe_layer_freq))
+        if start == 0 and freq == 1:
+            return layers
+        return sum(1 for i in range(start, layers) if ((i - start) % freq) == 0)
+
+    def kv_elements_per_token_per_layer(self) -> int:
+        if self.is_mla:
+            rope_d = int(self.qk_rope_head_dim) if self.qk_rope_head_dim > 0 else 64
+            return int(self.kv_lora_rank) + rope_d
+        return int(self.kv_heads) * (int(self.head_dim) + int(self.value_head_dim))
+
+    def full_attn_param_count(self) -> int:
+        d = int(self.d_model)
+        hq = int(self.n_q_heads)
+        if self.is_mla:
+            kv_r = int(self.kv_lora_rank)
+            q_r = int(self.q_lora_rank)
+            qk_nope = int(self.qk_nope_head_dim) if self.qk_nope_head_dim > 0 else int(self.head_dim)
+            qk_rope = int(self.qk_rope_head_dim) if self.qk_rope_head_dim > 0 else 64
+            v_d = int(self.value_head_dim)
+            p_q = (d * q_r + q_r * hq * (qk_nope + qk_rope)) if q_r > 0 else (d * hq * (qk_nope + qk_rope))
+            p_kv = d * (kv_r + qk_rope) + kv_r * hq * (qk_nope + v_d)
+            p_o = (hq * v_d) * d
+            return int(p_q + p_kv + p_o)
+        hkv = int(self.kv_heads)
+        dh_k = int(self.head_dim)
+        dh_v = int(self.value_head_dim)
+        return int(d * (hq * dh_k) + d * (hkv * dh_k) + d * (hkv * dh_v) + (hq * dh_v) * d)
+
+    def sliding_layer_split(self, n_full: int) -> tuple[int, int]:
+        """Return `(n_global_attn_layers, n_sliding_attn_layers)` summing to `n_full`."""
+        sw = int(self.sliding_window)
+        if sw <= 0 or n_full <= 0:
+            return int(n_full), 0
+        pat = int(self.sliding_window_pattern)
+        if pat >= 2:
+            n_global = max(1, n_full // pat)
+            return n_global, max(0, n_full - n_global)
+        return 0, int(n_full)
 
 
 def llm_config_from_module(
@@ -289,16 +356,40 @@ def qwen3_5_122b_a10b_config() -> LLMConfig:
     )
 
 
-def _layer_param_breakdown(cfg: LLMConfig, n_tokens: int, moe_mode: str) -> tuple[int, float, int, int]:
-    """Return `(active_compute_params_per_layer, active_read_params_per_layer, stored_params_per_layer, active_ff_dim)`."""
-    d = int(cfg.d_model)
-    hq = int(cfg.n_q_heads)
-    hkv = int(cfg.kv_heads)
-    dh_k = int(cfg.head_dim)
-    dh_v = int(cfg.value_head_dim)
-    m_cnt = int(cfg.mlp_matrix_count)
+def deepseek_v3_config() -> LLMConfig:
+    """Preset for `DeepSeek-V3 / R1` (671B total, ~37B active/tok, MLA kv_lora_rank=512+64,
+    3 leading dense layers + 58 MoE layers with 256 routed Top-8 + 1 shared expert).
+    """
+    return LLMConfig(
+        name="DeepSeek-V3-671B",
+        n_layers=61,
+        d_model=7168,
+        n_q_heads=128,
+        n_kv_heads=128,
+        d_head=192,
+        d_head_v=128,
+        d_ff=18432,
+        mlp_type="swiglu",
+        vocab_size=129280,
+        n_routed_experts=256,
+        top_k=8,
+        n_shared_experts=1,
+        d_expert=2048,
+        first_k_dense_replace=3,
+        kv_lora_rank=512,
+        q_lora_rank=1536,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+    )
 
-    p_full_attn = d * (hq * dh_k) + d * (hkv * dh_k) + d * (hkv * dh_v) + (hq * dh_v) * d
+
+def _layer_param_breakdown(cfg: LLMConfig, n_tokens: int, moe_mode: str) -> tuple[int, float, int, int]:
+    """Return average per-layer `(active_compute_params, active_read_params, stored_params, active_ff_dim)`."""
+    d = int(cfg.d_model)
+    m_cnt = int(cfg.mlp_matrix_count)
+    layers = max(1, int(cfg.n_layers))
+
+    p_full_attn = cfg.full_attn_param_count()
     fa_int = max(1, int(cfg.full_attention_interval))
     if fa_int > 1 and int(cfg.ssm_inner_size) > 0:
         # Hybrid average mixer params per layer across (1/fa_int) Attention and (1 - 1/fa_int) Gated-DeltaNet layers
@@ -307,15 +398,16 @@ def _layer_param_breakdown(cfg: LLMConfig, n_tokens: int, moe_mode: str) -> tupl
     else:
         p_attn = p_full_attn
 
+    p_dense_mlp = m_cnt * d * int(cfg.d_ff)
     if not cfg.is_moe:
-        p_mlp = m_cnt * d * int(cfg.d_ff)
-        return p_attn + p_mlp, float(p_attn + p_mlp), p_attn + p_mlp, int(cfg.d_ff)
+        return p_attn + p_dense_mlp, float(p_attn + p_dense_mlp), p_attn + p_dense_mlp, int(cfg.d_ff)
 
     e_tot = int(cfg.n_routed_experts)
     k_top = min(e_tot, max(1, int(cfg.top_k)))
     e_sh = int(cfg.n_shared_experts)
     d_exp = int(cfg.d_expert) if cfg.d_expert is not None else int(cfg.d_ff)
-    d_sh = int(cfg.d_ff) if cfg.d_expert is not None else d_exp
+    # DeepSeek-V3 sets `d_ff=18432` for leading dense layers while shared experts have width `d_expert`
+    d_sh = d_exp if (int(cfg.first_k_dense_replace) > 0 and cfg.d_expert is not None) else (int(cfg.d_ff) if cfg.d_expert is not None else d_exp)
     p_one_exp = m_cnt * d * d_exp
     p_shared = e_sh * m_cnt * d * d_sh
     p_gate = d * e_tot
@@ -328,10 +420,20 @@ def _layer_param_breakdown(cfg: LLMConfig, n_tokens: int, moe_mode: str) -> tupl
     else:
         a_read = float(min(e_tot, k_top * m_tok))
 
-    p_comp = p_attn + p_gate + p_shared + k_top * p_one_exp
-    p_read = float(p_attn + p_gate + p_shared) + a_read * float(p_one_exp)
-    p_stored = p_attn + p_gate + p_shared + e_tot * p_one_exp
-    return p_comp, p_read, p_stored, k_top * d_exp + e_sh * d_sh
+    p_comp_moe = p_attn + p_gate + p_shared + k_top * p_one_exp
+    p_read_moe = float(p_attn + p_gate + p_shared) + a_read * float(p_one_exp)
+    p_stored_moe = p_attn + p_gate + p_shared + e_tot * p_one_exp
+    d_ff_moe = k_top * d_exp + e_sh * d_sh
+
+    n_moe = cfg.effective_moe_layers()
+    if n_moe == layers:
+        return p_comp_moe, p_read_moe, p_stored_moe, d_ff_moe
+    n_dense = layers - n_moe
+    p_comp_avg = int(round((n_moe * p_comp_moe + n_dense * (p_attn + p_dense_mlp)) / float(layers)))
+    p_read_avg = (n_moe * p_read_moe + n_dense * float(p_attn + p_dense_mlp)) / float(layers)
+    p_stored_avg = int(round((n_moe * p_stored_moe + n_dense * (p_attn + p_dense_mlp)) / float(layers)))
+    d_ff_avg = int(round((n_moe * d_ff_moe + n_dense * int(cfg.d_ff)) / float(layers)))
+    return p_comp_avg, p_read_avg, p_stored_avg, d_ff_avg
 
 
 def analyze_llm_generation(
@@ -343,21 +445,29 @@ def analyze_llm_generation(
     batch_size: int = 1,
     quant: LLMQuantSpec | str = "bf16",
     moe_mode: str = "balanced_uniform",
+    num_images: int = 0,
+    prefix_cache_hit_rate: float = 0.0,
 ) -> dict[str, Any]:
     """Compute exact two-phase `Prefill + Multi-Step KV-Cache Decode` hardware Roofline lower bounds.
 
     Models:
-      - Phase 1 (Prefill): `(B, L_0)` prompt tokens, causal GQA/MQA/MHA FlashAttention,
-        initial KV-cache write `2 * L * B * H_kv * L_0 * D_h * b_kv`.
+      - Phase 1 (Prefill): `(B, L_0)` prompt tokens (minus prefix-cached tokens if `prefix_cache_hit_rate > 0`),
+        causal MHA/GQA/MQA/MLA/Sliding-Window FlashAttention + optional VLM vision encoder,
+        initial KV-cache write.
       - Phase 2 (Decode): `T_gen` causal steps `t = 0 .. T_gen - 1`, streaming quantized weights
-        (`b_w` bytes/elem) + reading growing KV cache `2 * L * B * H_kv * (L_0 + t) * D_h * b_kv`
-        + writing new KV slot `2 * L * B * H_kv * D_h * b_kv` at every step.
+        (`b_w` bytes/elem) + reading growing KV cache (compressed `kv_lora_rank + qk_rope_head_dim` for MLA,
+        window-capped for sliding-window layers) + writing new KV slot at every step.
     """
     device = gpu or GPU_PRESETS["rtx5090_measured"]
     qspec = _coerce_quant_spec(quant)
 
     b_sz = max(1, int(batch_size))
-    l0 = max(1, int(prompt_len))
+    n_img = max(0, int(num_images))
+    vis_toks = n_img * max(0, int(cfg.vision_tokens_per_image))
+    l0 = max(1, int(prompt_len) + vis_toks)
+    hit_rate = min(0.99, max(0.0, float(prefix_cache_hit_rate)))
+    l0_cached = int(round(l0 * hit_rate)) if hit_rate > 0.0 else 0
+    l0_compute = max(1, l0 - l0_cached)
     t_gen = max(0, int(gen_len))
     layers = max(1, int(cfg.n_layers))
     d = int(cfg.d_model)
@@ -370,7 +480,11 @@ def analyze_llm_generation(
     fa_int = max(1, int(cfg.full_attention_interval))
     n_full = layers // fa_int if fa_int > 1 else layers
     n_ssm = layers - n_full
+    n_global, n_sliding = cfg.sliding_layer_split(n_full)
+    sw = max(0, int(cfg.sliding_window))
     qsa_budget = max(0, int(cfg.sparse_attn_kv_budget))
+    kv_elems_per_layer = cfg.kv_elements_per_token_per_layer()
+    mla_decode_width = (2 * int(cfg.kv_lora_rank) + (int(cfg.qk_rope_head_dim) or 64)) if cfg.is_mla else dh_kv_sum
 
     b_w = qspec.weight_bytes_per_elem()
     b_a = qspec.act_bytes_per_elem()
@@ -387,27 +501,40 @@ def analyze_llm_generation(
     q_ssm_state_one_way = float(b_sz * n_ssm * int(cfg.ssm_heads) * ssm_dv * int(cfg.ssm_state_size) * 4)
     q_ngram_per_tok = float(int(cfg.ngram_lookup_rows_per_tok) * d * b_a) if cfg.ngram_params > 0 else 0.0
 
-    # ---------------- Phase 1: Prefill (B, L_0) ----------------
-    p_comp_pre, p_read_pre, p_stored_layer, d_ff_active = _layer_param_breakdown(cfg, b_sz * l0, moe_mode)
-    l_logits = l0 if cfg.prefill_full_logits else 1
-    l0_att_eff = min(l0, qsa_budget) if qsa_budget > 0 else l0
+    # ---------------- Phase 1: Prefill (B, L_0_compute attending to L_0) ----------------
+    p_comp_pre, p_read_pre, p_stored_layer, d_ff_active = _layer_param_breakdown(cfg, b_sz * l0_compute, moe_mode)
+    l_logits = l0_compute if cfg.prefill_full_logits else 1
+    l0_att_global = min(l0, qsa_budget) if qsa_budget > 0 else l0
+    l0_att_slide = min(l0_att_global, sw) if sw > 0 else l0_att_global
 
-    w_pre_lin_tc = float(2 * b_sz * l0 * layers * p_comp_pre + 2 * b_sz * l_logits * p_head)
-    w_pre_attn_tc = float(n_full * b_sz * hq * l0 * l0_att_eff * dh_kv_sum)
-    w_pre_ssm_scan = float(n_ssm * 6 * b_sz * int(cfg.ssm_heads) * l0 * ssm_dv * int(cfg.ssm_state_size))
-    w_pre_attn_sm = float(n_full * 3 * b_sz * hq * l0 * l0_att_eff) + w_pre_ssm_scan
+    w_vision_tc = float(b_sz * n_img) * float(cfg.vision_flops_per_image) if (n_img > 0 and cfg.vision_flops_per_image > 0) else 0.0
+    q_vision_weights = float(cfg.vision_params) * b_w if (n_img > 0 and cfg.vision_params > 0) else 0.0
+
+    w_pre_lin_tc = float(2 * b_sz * l0_compute * layers * p_comp_pre + 2 * b_sz * l_logits * p_head) + w_vision_tc
+    w_pre_attn_tc = float(
+        b_sz * hq * l0_compute * (n_global * l0_att_global + n_sliding * l0_att_slide) * dh_kv_sum
+    )
+    w_pre_ssm_scan = float(n_ssm * 6 * b_sz * int(cfg.ssm_heads) * l0_compute * ssm_dv * int(cfg.ssm_state_size))
+    w_pre_attn_sm = float(b_sz * 3 * hq * l0_compute * (n_global * l0_att_global + n_sliding * l0_att_slide)) + w_pre_ssm_scan
     w_pre_elem = float(
-        (2 * layers + 1) * 6 * b_sz * l0 * d
-        + n_full * 6 * b_sz * l0 * (hq + hkv) * dh
-        + layers * act_mult * b_sz * l0 * d_ff_active
+        (2 * layers + 1) * 6 * b_sz * l0_compute * d
+        + n_full * 6 * b_sz * l0_compute * (hq + hkv) * dh
+        + layers * act_mult * b_sz * l0_compute * d_ff_active
     )
     w_prefill_total = w_pre_lin_tc + w_pre_attn_tc + w_pre_attn_sm + w_pre_elem
 
-    q_pre_weights = float((layers * p_read_pre + p_head) * b_w)
-    q_pre_emb = float(min(v_sz * d, b_sz * l0 * d) * b_a) + q_ngram_per_tok * float(b_sz * l0)
-    q_pre_kv_write = float(n_full * b_sz * hkv * l0 * dh_kv_sum * b_kv) + q_ssm_state_one_way
+    kv_bytes_per_layer_pos = float(b_sz * kv_elems_per_layer * b_kv)
+    kv_bytes_per_seq_pos = kv_bytes_per_layer_pos * float(n_full)
+    q_pre_weights = float((layers * p_read_pre + p_head) * b_w) + q_vision_weights
+    q_pre_emb = float(min(v_sz * d, b_sz * l0_compute * d) * b_a) + q_ngram_per_tok * float(b_sz * l0_compute)
+    q_pre_kv_write = kv_bytes_per_seq_pos * float(l0_compute) + q_ssm_state_one_way
+    q_pre_kv_cached_read = (
+        kv_bytes_per_layer_pos * float(n_global * l0_cached + n_sliding * min(l0_cached, sw if sw > 0 else l0_cached))
+        if l0_cached > 0
+        else 0.0
+    )
     q_pre_logits_write = float(b_sz * l_logits * v_sz * b_a)
-    q_prefill_compulsory = q_pre_weights + q_pre_emb + q_pre_kv_write + q_pre_logits_write
+    q_prefill_compulsory = q_pre_weights + q_pre_emb + q_pre_kv_write + q_pre_kv_cached_read + q_pre_logits_write
 
     s_prefill_stages = float(2 * layers + 1)
     t_pre_comp = (w_pre_lin_tc + w_pre_attn_tc) / f_tc
@@ -425,7 +552,6 @@ def analyze_llm_generation(
     q_dec_weights_step = float((layers * p_read_dec + p_head) * b_w)
     q_dec_emb_step = float(min(v_sz * d, b_sz * d) * b_a) + q_ngram_per_tok * float(b_sz) + 2.0 * q_ssm_state_one_way
     q_dec_logits_step = float(b_sz * v_sz * b_a)
-    kv_bytes_per_seq_pos = float(n_full * b_sz * hkv * dh_kv_sum * b_kv)
     q_dec_kv_write_step = kv_bytes_per_seq_pos
 
     w_dec_lin_tc_step = float(2 * b_sz * (layers * p_comp_dec + p_head))
@@ -449,14 +575,17 @@ def analyze_llm_generation(
 
     for t in range(t_gen):
         raw_cached = l0 + t
-        eff_cached = min(raw_cached, qsa_budget) + (raw_cached // 32) if qsa_budget > 0 else raw_cached
-        s_attend = min(raw_cached + 1, qsa_budget) if qsa_budget > 0 else (raw_cached + 1)
-        q_kv_read_t = kv_bytes_per_seq_pos * float(eff_cached)
+        eff_global = min(raw_cached, qsa_budget) + (raw_cached // 32) if qsa_budget > 0 else raw_cached
+        eff_slide = min(eff_global, sw) if sw > 0 else eff_global
+        s_att_global = min(raw_cached + 1, qsa_budget) if qsa_budget > 0 else (raw_cached + 1)
+        s_att_slide = min(s_att_global, sw) if sw > 0 else s_att_global
+
+        q_kv_read_t = kv_bytes_per_layer_pos * float(n_global * eff_global + n_sliding * eff_slide)
         q_kv_read_accum += q_kv_read_t
         q_step = q_dec_weights_step + q_dec_emb_step + q_kv_read_t + q_dec_kv_write_step + q_dec_logits_step
 
-        w_attn_tc_t = float(n_full * 2 * b_sz * hq * s_attend * dh_kv_sum)
-        w_attn_sm_t = float(n_full * 6 * b_sz * hq * s_attend)
+        w_attn_tc_t = float(2 * b_sz * hq * (n_global * s_att_global + n_sliding * s_att_slide) * mla_decode_width)
+        w_attn_sm_t = float(6 * b_sz * hq * (n_global * s_att_global + n_sliding * s_att_slide))
         w_step = w_dec_lin_tc_step + w_attn_tc_t + w_attn_sm_t + w_dec_elem_step
 
         tc_t = (w_dec_lin_tc_step + w_attn_tc_t) / f_tc
@@ -478,7 +607,7 @@ def analyze_llm_generation(
         q_decode_total += q_step
 
     kv_steps_sum = t_gen * l0 + (t_gen * (t_gen - 1)) // 2
-    q_kv_read_total_exact = q_kv_read_accum if qsa_budget > 0 else (kv_bytes_per_seq_pos * float(kv_steps_sum))
+    q_kv_read_total_exact = q_kv_read_accum if (qsa_budget > 0 or sw > 0) else (kv_bytes_per_seq_pos * float(kv_steps_sum))
     q_kv_write_total_exact = q_pre_kv_write + kv_bytes_per_seq_pos * float(t_gen)
 
     decode_bound_by = (
@@ -492,12 +621,16 @@ def analyze_llm_generation(
     critical_batch_decode = ridge_ai * (b_w / 2.0)
     kv_eq_weight_seq_len = q_dec_weights_step / max(kv_bytes_per_seq_pos, 1e-12)
 
-    p_stored_backbone = layers * p_stored_layer + p_head + (0 if cfg.tie_word_embeddings else v_sz * d)
+    p_stored_backbone = layers * p_stored_layer + p_head + (0 if cfg.tie_word_embeddings else v_sz * d) + int(cfg.vision_params)
     p_active_per_tok = layers * p_comp_dec + p_head
     vram_weights_gb = (p_stored_backbone * b_w) / 1e9
     host_ngram_gb = (int(cfg.ngram_params) * b_w) / 1e9
     mtp_weights_gb = (int(cfg.mtp_params) * b_w) / 1e9
-    vram_kv_end_gb = (kv_bytes_per_seq_pos * float(l0 + t_gen) + q_ssm_state_one_way) / 1e9
+    end_global_len = l0 + t_gen
+    end_slide_len = min(end_global_len, sw) if sw > 0 else end_global_len
+    vram_kv_end_gb = (
+        kv_bytes_per_layer_pos * float(n_global * end_global_len + n_sliding * end_slide_len) + q_ssm_state_one_way
+    ) / 1e9
 
     t_e2e_s = t_prefill_s + t_decode_total_s
     tpot_mean_ms = (t_decode_total_s * 1e3 / t_gen) if t_gen > 0 else 0.0
@@ -513,9 +646,15 @@ def analyze_llm_generation(
         "prompt_len": l0,
         "gen_len": t_gen,
         "gqa_group_size": cfg.gqa_group_size,
+        "attention_mechanism": "MLA" if cfg.is_mla else ("Sliding+GQA" if sw > 0 else "GQA/MHA"),
+        "kv_bytes_per_token_total": float(n_full * kv_elems_per_layer * b_kv),
         "n_full_attn_layers": n_full,
+        "n_global_attn_layers": n_global,
+        "n_sliding_attn_layers": n_sliding,
         "n_ssm_layers": n_ssm,
+        "n_moe_layers": cfg.effective_moe_layers(),
         "sparse_attn_kv_budget": qsa_budget,
+        "prefix_cache_hit_rate": hit_rate,
         "active_params_B": p_active_per_tok / 1e9,
         "backbone_params_B": p_stored_backbone / 1e9,
         "ngram_params_B": int(cfg.ngram_params) / 1e9,
@@ -1835,28 +1974,40 @@ def analyze_moe_offload_placement(
         e_sh = max(0, int(cfg.n_shared_experts))
         d_exp = int(cfg.d_expert) if cfg.d_expert is not None else int(cfg.d_ff)
 
-        p_full_attn = d * (hq * dh_k) + d * (hkv * dh_k) + d * (hkv * dh_v) + (hq * dh_v) * d
+        p_full_attn = cfg.full_attn_param_count()
         if fa_int > 1 and int(cfg.ssm_inner_size) > 0:
             p_gdn_proj = 4 * d * int(cfg.ssm_inner_size)
             p_attn_layer = int(round((p_full_attn + (fa_int - 1) * p_gdn_proj) / float(fa_int)))
         else:
             p_attn_layer = p_full_attn
-        d_sh = int(cfg.d_ff) if cfg.d_expert is not None else d_exp
-        p_shared_layer = (d * e_tot + e_sh * m_cnt * d * d_sh) if e_tot > 0 else (m_cnt * d * int(cfg.d_ff))
+        n_moe_layers = cfg.effective_moe_layers() if e_tot > 0 else 0
+        n_dense_layers = layers - n_moe_layers
+        d_sh = d_exp if (int(cfg.first_k_dense_replace) > 0 and cfg.d_expert is not None) else (int(cfg.d_ff) if cfg.d_expert is not None else d_exp)
+        p_shared_moe_layer = (d * e_tot + e_sh * m_cnt * d * d_sh) if e_tot > 0 else 0
+        p_dense_mlp_layer = m_cnt * d * int(cfg.d_ff)
         p_routed_layer = e_tot * m_cnt * d * d_exp
-        p_emb_head = int(cfg.vocab_size) * d * (1 if cfg.tie_word_embeddings else 2)
+        p_emb_head = int(cfg.vocab_size) * d * (1 if cfg.tie_word_embeddings else 2) + int(cfg.vision_params)
 
-        always_active_bytes = float(layers * (p_attn_layer + p_shared_layer) + p_emb_head) * b_w
-        routed_pool_bytes = float(layers * p_routed_layer) * b_w
+        always_active_bytes = float(
+            layers * p_attn_layer + n_moe_layers * p_shared_moe_layer + n_dense_layers * p_dense_mlp_layer + p_emb_head
+        ) * b_w
+        routed_pool_bytes = float(n_moe_layers * p_routed_layer) * b_w
         ngram_bytes = float(int(cfg.ngram_params)) * b_w
         mtp_bytes = float(int(cfg.mtp_params)) * b_w
-        kv_alloc_bytes = float(n_full * b_sz * hkv * (dh_k + dh_v) * (prompt_len + gen_len)) * b_kv
+        kv_el = cfg.kv_elements_per_token_per_layer()
+        n_glob, n_slid = cfg.sliding_layer_split(n_full)
+        sw = max(0, int(cfg.sliding_window))
+        end_seq = prompt_len + gen_len
+        kv_alloc_bytes = float(
+            b_sz * kv_el * (n_glob * end_seq + n_slid * (min(end_seq, sw) if sw > 0 else end_seq))
+        ) * b_kv
         ssm_dv = int(cfg.ssm_inner_size) // max(1, int(cfg.ssm_heads)) if cfg.ssm_heads > 0 else 0
         ssm_bytes = float(b_sz * n_ssm * int(cfg.ssm_heads) * ssm_dv * int(cfg.ssm_state_size) * 4)
         qsa_budget = int(cfg.sparse_attn_kv_budget)
         mid_seq = prompt_len + gen_len // 2
-        eff_kv_seq = min(mid_seq, qsa_budget) + (mid_seq // 32) if qsa_budget > 0 else mid_seq
-        kv_step_read_bytes = float(n_full * b_sz * hkv * (dh_k + dh_v) * eff_kv_seq) * b_kv + 2.0 * ssm_bytes
+        eff_kv_glob = min(mid_seq, qsa_budget) + (mid_seq // 32) if qsa_budget > 0 else mid_seq
+        eff_kv_slid = min(eff_kv_glob, sw) if sw > 0 else eff_kv_glob
+        kv_step_read_bytes = float(b_sz * kv_el * (n_glob * eff_kv_glob + n_slid * eff_kv_slid)) * b_kv + 2.0 * ssm_bytes
         model_name = cfg.name
     else:
         hdr = inspect_gguf_header(cfg_or_gguf)
@@ -2015,3 +2166,609 @@ def prove_hybrid_moe_offload_bound_z3(
         "T_host_spill_floor_us": t_host_floor_us,
         "proven": bool(unsat_ok),
     }
+
+
+# ---------------------------------------------------------------------------
+# 5. HuggingFace `config.json` / `safetensors` Loader & SLO/PD Serving Economics
+# ---------------------------------------------------------------------------
+
+
+_SAFETENSORS_DTYPE_BYTES = {
+    "F64": 8.0,
+    "I64": 8.0,
+    "U64": 8.0,
+    "F32": 4.0,
+    "I32": 4.0,
+    "U32": 4.0,
+    "F16": 2.0,
+    "BF16": 2.0,
+    "I16": 2.0,
+    "U16": 2.0,
+    "F8_E4M3": 1.0,
+    "F8_E5M2": 1.0,
+    "I8": 1.0,
+    "U8": 1.0,
+    "BOOL": 1.0,
+}
+
+
+def inspect_safetensors_header(path: str | Any) -> dict[str, Any]:
+    """Read `*.safetensors` or `model.safetensors.index.json` metadata with zero tensor loading."""
+    import json
+    from pathlib import Path
+    import struct
+
+    p = Path(path)
+    if p.name.endswith(".index.json"):
+        idx = json.loads(p.read_text(encoding="utf-8"))
+        weight_map = idx.get("weight_map", {})
+        meta = idx.get("metadata", {})
+        shard_files = sorted(set(weight_map.values()))
+        total_bytes = int(meta.get("total_size", 0) or 0)
+        return {
+            "path": str(p),
+            "format": "safetensors_index",
+            "n_tensors": len(weight_map),
+            "n_shards": len(shard_files),
+            "shards": shard_files,
+            "total_weight_bytes": total_bytes,
+            "total_weight_GiB": round(total_bytes / float(1024**3), 4) if total_bytes > 0 else 0.0,
+            "metadata": meta,
+        }
+
+    with p.open("rb") as f:
+        hdr_len_raw = f.read(8)
+        if len(hdr_len_raw) < 8:
+            raise ValueError(f"truncated safetensors header in {p}")
+        hdr_len = struct.unpack("<Q", hdr_len_raw)[0]
+        if hdr_len > 256 * 1024 * 1024:
+            raise ValueError(f"unreasonable safetensors header length {hdr_len} in {p}")
+        hdr = json.loads(f.read(hdr_len).decode("utf-8"))
+
+    meta = hdr.pop("__metadata__", {}) if isinstance(hdr, dict) else {}
+    total_params = 0
+    total_bytes = 0
+    dtype_counts: dict[str, int] = {}
+    for _name, info in hdr.items():
+        if not isinstance(info, dict):
+            continue
+        dt = str(info.get("dtype", "BF16")).upper()
+        shape = info.get("shape", [])
+        numel = 1
+        for dim in shape:
+            numel *= max(1, int(dim))
+        offsets = info.get("data_offsets")
+        nbytes = int(offsets[1] - offsets[0]) if (isinstance(offsets, list) and len(offsets) == 2) else int(round(numel * _SAFETENSORS_DTYPE_BYTES.get(dt, 2.0)))
+        total_params += numel
+        total_bytes += nbytes
+        dtype_counts[dt] = dtype_counts.get(dt, 0) + 1
+    return {
+        "path": str(p),
+        "format": "safetensors",
+        "n_tensors": len(hdr),
+        "total_params": total_params,
+        "total_params_B": round(total_params / 1e9, 4),
+        "total_weight_bytes": total_bytes,
+        "total_weight_GiB": round(total_bytes / float(1024**3), 4),
+        "dtype_counts": dtype_counts,
+        "metadata": meta,
+    }
+
+
+def _find_cached_hf_config(repo_id: str) -> Any:
+    """Look up a HuggingFace `config.json` in the local HF hub cache without network access."""
+    import os
+    from pathlib import Path
+
+    cache_roots: list[Path] = []
+    hf_home = os.environ.get("HF_HOME")
+    hub_cache = os.environ.get("HUGGINGFACE_HUB_CACHE")
+    if hub_cache:
+        cache_roots.append(Path(hub_cache))
+    if hf_home:
+        cache_roots.append(Path(hf_home) / "hub")
+    cache_roots.append(Path.home() / ".cache" / "huggingface" / "hub")
+    slug = "models--" + repo_id.strip("/").replace("/", "--")
+    for root in cache_roots:
+        snaps = root / slug / "snapshots"
+        if snaps.is_dir():
+            for snap in sorted(snaps.iterdir(), reverse=True):
+                cand = snap / "config.json"
+                if cand.is_file():
+                    return cand
+    return None
+
+
+def load_hf_config(
+    source: str | Any | dict[str, Any],
+    *,
+    allow_hub: bool = False,
+    timeout: float = 10.0,
+) -> LLMConfig:
+    """Build an `LLMConfig` from a HuggingFace `config.json`, model directory, dict, or repo ID (`org/model`).
+
+    Supports Dense/GQA/MQA (Llama, Qwen2/3, Mistral, Phi, GLM), MLA (DeepSeek-V2/V3/R1, Kimi-K2),
+    MoE & Hybrid Dense+MoE (Qwen3-MoE, Mixtral, DeepSeek, Llama-4), Sliding Window (Gemma 2/3, Mistral),
+    Hybrid SSM/Linear-Attention (Qwen3-Next / Jamba), and VLM configs (`text_config` + `vision_config`).
+    """
+    import json
+    from pathlib import Path
+    import urllib.request
+
+    name_hint: str | None = None
+    if isinstance(source, dict):
+        raw = dict(source)
+    else:
+        src_str = str(source).strip()
+        p = Path(src_str)
+        if p.is_dir():
+            cfg_p = p / "config.json"
+            if not cfg_p.is_file():
+                raise FileNotFoundError(f"no config.json found in directory {p}")
+            name_hint = p.name
+            raw = json.loads(cfg_p.read_text(encoding="utf-8"))
+        elif p.is_file():
+            name_hint = p.parent.name if p.name == "config.json" else p.stem
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        elif "/" in src_str and not src_str.startswith(("http://", "https://")):
+            name_hint = src_str
+            cached = _find_cached_hf_config(src_str)
+            if cached is not None:
+                raw = json.loads(cached.read_text(encoding="utf-8"))
+            elif allow_hub:
+                url = f"https://huggingface.co/{src_str}/raw/main/config.json"
+                req = urllib.request.Request(url, headers={"User-Agent": "proofline/1.6"})
+                with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+                    raw = json.loads(resp.read().decode("utf-8"))
+            else:
+                raise FileNotFoundError(
+                    f"HF repo {src_str!r} not in local cache; pass a local config.json path or set allow_hub=True (--online)"
+                )
+        else:
+            raise FileNotFoundError(f"HF config source not found: {source!r}")
+
+    # Extract multimodal VLM sub-configs when present (`text_config` + `vision_config`)
+    vision_cfg = raw.get("vision_config") if isinstance(raw.get("vision_config"), dict) else None
+    text_cfg = raw.get("text_config") if isinstance(raw.get("text_config"), dict) else raw
+
+    def _get_int(d: dict[str, Any], *keys: str, default: int = 0) -> int:
+        for k in keys:
+            v = d.get(k)
+            if v is not None and not isinstance(v, bool):
+                try:
+                    return int(v)
+                except (TypeError, ValueError):
+                    pass
+        return int(default)
+
+    d_model = _get_int(text_cfg, "hidden_size", "d_model", "n_embd", default=4096)
+    n_layers = _get_int(text_cfg, "num_hidden_layers", "n_layer", "num_layers", default=32)
+    n_q_heads = _get_int(text_cfg, "num_attention_heads", "n_head", "num_heads", default=32)
+    n_kv_heads = _get_int(text_cfg, "num_key_value_heads", "num_kv_heads", "n_head_kv", default=n_q_heads)
+    d_head_raw = _get_int(text_cfg, "head_dim", default=0)
+    d_head = d_head_raw if d_head_raw > 0 else max(1, d_model // max(1, n_q_heads))
+    d_head_v = _get_int(text_cfg, "v_head_dim", default=0) or None
+    d_ff = _get_int(text_cfg, "intermediate_size", "ffn_dim", "n_inner", default=d_model * 4)
+    vocab_size = _get_int(text_cfg, "vocab_size", default=_get_int(raw, "vocab_size", default=128256))
+    tie_emb = bool(text_cfg.get("tie_word_embeddings", raw.get("tie_word_embeddings", False)))
+
+    act = str(text_cfg.get("hidden_act", text_cfg.get("activation_function", "silu"))).lower()
+    mlp_type = "swiglu" if any(k in act for k in ("silu", "swiglu", "geglu", "gelu_pytorch_tanh")) else "gelu"
+
+    # MoE parameters across DeepSeek / Qwen / Mixtral / Llama-4 / Grok schemas
+    n_routed = _get_int(
+        text_cfg, "n_routed_experts", "num_local_experts", "num_experts", "moe_num_experts", default=0
+    )
+    top_k = _get_int(
+        text_cfg, "num_experts_per_tok", "top_k", "moe_top_k", "num_selected_experts", default=(2 if n_routed > 0 else 0)
+    )
+    n_shared = _get_int(text_cfg, "n_shared_experts", "num_shared_experts", default=0)
+    if n_shared == 0 and _get_int(text_cfg, "shared_expert_intermediate_size", default=0) > 0:
+        n_shared = 1
+    d_expert_raw = _get_int(text_cfg, "moe_intermediate_size", "expert_intermediate_size", default=0)
+    d_expert = d_expert_raw if d_expert_raw > 0 else (d_ff if n_routed > 0 else None)
+    first_k_dense = _get_int(text_cfg, "first_k_dense_replace", default=0)
+    moe_freq = _get_int(text_cfg, "moe_layer_freq", "decoder_sparse_step", "interleave_moe_layer_step", default=1)
+
+    # MLA (DeepSeek-V2 / V3 / R1 / Kimi-K2)
+    kv_lora = _get_int(text_cfg, "kv_lora_rank", default=0)
+    q_lora = _get_int(text_cfg, "q_lora_rank", default=0)
+    qk_nope = _get_int(text_cfg, "qk_nope_head_dim", default=0)
+    qk_rope = _get_int(text_cfg, "qk_rope_head_dim", default=0)
+    if kv_lora > 0 and (qk_nope + qk_rope) > 0:
+        d_head = qk_nope + qk_rope
+
+    # Sliding Window (Mistral, Gemma 2/3, Qwen)
+    sw = _get_int(text_cfg, "sliding_window", default=0)
+    sw_pat = _get_int(text_cfg, "sliding_window_pattern", default=0)
+    layer_types = text_cfg.get("layer_types")
+    if isinstance(layer_types, list) and layer_types and sw > 0 and sw_pat == 0:
+        n_glob_lt = sum(1 for t in layer_types if "full" in str(t).lower() or "global" in str(t).lower())
+        if 0 < n_glob_lt < len(layer_types):
+            sw_pat = max(2, int(round(len(layer_types) / float(n_glob_lt))))
+
+    # Hybrid Linear-Attention / SSM (Qwen3-Next / Jamba)
+    fa_int = _get_int(text_cfg, "full_attention_interval", "attn_layer_period", default=1)
+    ssm_heads = _get_int(text_cfg, "linear_num_value_heads", "linear_num_key_heads", "ssm_heads", default=0)
+    ssm_state = _get_int(text_cfg, "linear_key_head_dim", "mamba_d_state", "ssm_state_size", default=0)
+    ssm_inner = _get_int(text_cfg, "mamba_d_inner", "ssm_inner_size", default=0)
+    if fa_int > 1 and ssm_heads > 0 and ssm_inner == 0:
+        ssm_v_dim = _get_int(text_cfg, "linear_value_head_dim", default=max(64, ssm_state))
+        ssm_inner = ssm_heads * ssm_v_dim
+
+    # Optional VLM Vision Encoder estimate
+    vis_tokens = 0
+    vis_params = 0
+    vis_flops = 0.0
+    if vision_cfg:
+        v_d = _get_int(vision_cfg, "hidden_size", "embed_dim", default=1152)
+        v_l = _get_int(vision_cfg, "depth", "num_hidden_layers", default=27)
+        v_ff = _get_int(vision_cfg, "intermediate_size", default=v_d * 4)
+        img_sz = _get_int(vision_cfg, "image_size", default=384)
+        patch = max(1, _get_int(vision_cfg, "patch_size", default=14))
+        merge = max(1, _get_int(vision_cfg, "spatial_merge_size", default=2))
+        raw_patches = (img_sz // patch) ** 2
+        vis_tokens = max(1, raw_patches // (merge * merge))
+        p_v_layer = 4 * v_d * v_d + 2 * v_d * v_ff
+        vis_params = int(v_l * p_v_layer + v_d * d_model)
+        vis_flops = float(2 * raw_patches * vis_params + v_l * 4 * raw_patches * raw_patches * v_d)
+
+    model_name = (
+        str(raw.get("_name_or_path") or "").strip()
+        or name_hint
+        or str(text_cfg.get("model_type") or raw.get("model_type") or "HF-LLM")
+    )
+    if "/" in model_name and not name_hint:
+        model_name = model_name.rstrip("/")
+
+    return LLMConfig(
+        name=model_name,
+        n_layers=n_layers,
+        d_model=d_model,
+        n_q_heads=n_q_heads,
+        n_kv_heads=n_kv_heads,
+        d_head=d_head,
+        d_head_v=d_head_v,
+        d_ff=d_ff,
+        mlp_type=mlp_type,
+        vocab_size=vocab_size,
+        tie_word_embeddings=tie_emb,
+        n_routed_experts=n_routed,
+        top_k=top_k,
+        n_shared_experts=n_shared,
+        d_expert=d_expert,
+        first_k_dense_replace=first_k_dense,
+        moe_layer_freq=moe_freq,
+        kv_lora_rank=kv_lora,
+        q_lora_rank=q_lora,
+        qk_nope_head_dim=qk_nope,
+        qk_rope_head_dim=qk_rope,
+        sliding_window=sw,
+        sliding_window_pattern=sw_pat,
+        vision_tokens_per_image=vis_tokens,
+        vision_params=vis_params,
+        vision_flops_per_image=vis_flops,
+        full_attention_interval=fa_int,
+        ssm_state_size=ssm_state,
+        ssm_heads=ssm_heads,
+        ssm_inner_size=ssm_inner,
+    )
+
+
+def _scale_device_for_tp(device: GPU, tp: int) -> GPU:
+    """Create an effective aggregated Tensor-Parallel device view (with simple all-reduce tax folded into latency)."""
+    if tp <= 1:
+        return device
+    from dataclasses import replace
+
+    # TP scales compute, HBM bandwidth, and usable VRAM linearly across `tp` ranks;
+    # inter-GPU sync penalty is modeled explicitly by adding collective overhead per layer.
+    return replace(
+        device,
+        name=f"{tp}x{device.name}",
+        F=float(device.F) * tp,
+        BW=float(device.BW) * tp,
+        F_fp32=(float(device.F_fp32) * tp) if device.F_fp32 is not None else None,
+        F_tf32=(float(device.F_tf32) * tp) if device.F_tf32 is not None else None,
+        F_fp8=(float(device.F_fp8) * tp) if device.F_fp8 is not None else None,
+        F_int8=(float(device.F_int8) * tp) if device.F_int8 is not None else None,
+        F_fp4=(float(device.F_fp4) * tp) if device.F_fp4 is not None else None,
+        sram_bytes=float(device.sram_bytes) * tp,
+        sm_count=int(device.sm_count) * tp,
+        vram_gb=float(device.vram_gb) * tp,
+        usable_vram_gb=(float(device.usable_vram_gb) * tp) if device.usable_vram_gb is not None else None,
+        hourly_usd=float(device.hourly_usd) * tp,
+    )
+
+
+def analyze_serving_slo(
+    cfg: LLMConfig,
+    gpu: GPU | str | None = None,
+    *,
+    num_gpus: int = 1,
+    prompt_len: int = 4096,
+    gen_len: int = 512,
+    quant: LLMQuantSpec | str = "w4a16",
+    ttft_slo_ms: float = 1000.0,
+    tpot_slo_ms: float = 50.0,
+    prefix_cache_hit_rate: float = 0.0,
+    kv_pool_util: float = 0.85,
+    hourly_usd: float | None = None,
+    chunked_prefill: bool = True,
+    allow_pd_disagg: bool = True,
+    vram_reserve_gib: float = 1.5,
+) -> dict[str, Any]:
+    """Compute Continuous-Batching SLO Goodput, `$/1M tok` economics, and Colocated vs. PD-Disaggregated sizing.
+
+    Sweeps concurrent active sequences `B` under `(ttft_slo_ms, tpot_slo_ms)` and KV-pool capacity
+    (`kv_pool_util`), including TP all-reduce overhead when `num_gpus > 1`, prefix/radix cache hits,
+    chunked-prefill interference, and optional Prefill/Decode GPU disaggregation (`allow_pd_disagg`).
+    """
+    from .devices import parse_device_spec
+
+    if isinstance(gpu, str):
+        base_gpu, parsed_n = parse_device_spec(gpu)
+        n_gpu = max(1, int(num_gpus) if int(num_gpus) > 1 else parsed_n)
+    else:
+        base_gpu = gpu or GPU_PRESETS["rtx5090_measured"]
+        n_gpu = max(1, int(num_gpus))
+
+    qspec = _coerce_quant_spec(quant)
+    eff_hourly = float(hourly_usd) if hourly_usd is not None else float(base_gpu.hourly_usd)
+    fleet_hourly_usd = eff_hourly * float(n_gpu)
+
+    # Probe B=1 to determine minimum TP needed just to fit weights + 1 sequence KV
+    probe_1 = analyze_llm_generation(
+        cfg,
+        base_gpu,
+        prompt_len=prompt_len,
+        gen_len=gen_len,
+        batch_size=1,
+        quant=qspec,
+        prefix_cache_hit_rate=prefix_cache_hit_rate,
+    )
+    gib = float(1024**3)
+    usable_one_b = base_gpu.usable_vram_bytes(reserve_gib=vram_reserve_gib)
+    w_bytes = float(probe_1["vram_weights_GB"]) * 1e9
+    kv_per_seq_b = float(probe_1["vram_kv_cache_GB"]) * 1e9
+
+    # Minimum TP shard count inside this `n_gpu` deployment
+    tp_min = 1
+    while tp_min < n_gpu and (w_bytes + kv_per_seq_b) > usable_one_b * tp_min * float(kv_pool_util):
+        tp_min *= 2
+    # Search valid power-of-two TP degrees from `tp_min` up to `n_gpu` and pick highest SLO Goodput
+    cand_tps: list[int] = []
+    t_try = tp_min
+    while t_try <= n_gpu:
+        if n_gpu % t_try == 0:
+            cand_tps.append(t_try)
+        t_try *= 2
+    if n_gpu not in cand_tps:
+        cand_tps.append(n_gpu)
+
+    ic_bw_bps = max(12.5e9, float(base_gpu.interconnect_bw_gbs or base_gpu.host_bw_gbs or 56.0) * 1e9)
+    b_a = qspec.act_bytes_per_elem()
+    l0_comp = max(1, int(round(prompt_len * (1.0 - min(0.99, max(0.0, prefix_cache_hit_rate))))))
+
+    def _eval_tp_layout(tp_d: int) -> dict[str, Any]:
+        dp_rep = max(1, n_gpu // tp_d)
+        eff_rep_gpu = _scale_device_for_tp(base_gpu, tp_d)
+        rep_usable_b = eff_rep_gpu.usable_vram_bytes(reserve_gib=vram_reserve_gib * tp_d) * float(kv_pool_util)
+        kv_bud_b = max(0.0, rep_usable_b - w_bytes)
+        fits_w = w_bytes <= rep_usable_b and kv_bud_b >= kv_per_seq_b
+        b_kv_lim = int(kv_bud_b // max(kv_per_seq_b, 1.0)) if fits_w else 0
+
+        def _tp_comm_s(n_tokens_step: int) -> float:
+            if tp_d <= 1:
+                return 0.0
+            payload = float(n_tokens_step * int(cfg.d_model)) * b_a
+            algo_factor = 2.0 * float(tp_d - 1) / float(tp_d)
+            bw_s = float(2 * int(cfg.n_layers)) * algo_factor * payload / ic_bw_bps
+            lat_s = float(2 * int(cfg.n_layers)) * (3.5e-6 if ic_bw_bps >= 200e9 else 12.0e-6)
+            return bw_s + lat_s
+
+        r_pre1 = analyze_llm_generation(
+            cfg,
+            eff_rep_gpu,
+            prompt_len=prompt_len,
+            gen_len=0,
+            batch_size=1,
+            quant=qspec,
+            prefix_cache_hit_rate=prefix_cache_hit_rate,
+        )
+        ttft_ms_base = float(r_pre1["TTFT_ms"]) + _tp_comm_s(l0_comp) * 1e3
+
+        def _eval_batch(b: int) -> dict[str, Any]:
+            r = analyze_llm_generation(
+                cfg,
+                eff_rep_gpu,
+                prompt_len=prompt_len,
+                gen_len=gen_len,
+                batch_size=b,
+                quant=qspec,
+                prefix_cache_hit_rate=prefix_cache_hit_rate,
+            )
+            tpot_pure = float(r["TPOT_mean_ms"]) + _tp_comm_s(b) * 1e3
+            tpot_eff = (tpot_pure + (ttft_ms_base / float(max(1, gen_len)))) if (chunked_prefill and b > 1) else tpot_pure
+            meets = (ttft_ms_base <= float(ttft_slo_ms)) and (tpot_eff <= float(tpot_slo_ms))
+            out_tps = (float(b) * 1e3 / max(tpot_eff, 1e-6)) * float(dp_rep) if tpot_eff > 0 else 0.0
+            tot_tps = out_tps * (1.0 + float(prompt_len) / float(max(1, gen_len)))
+            usd_out = (fleet_hourly_usd / 3600.0) * (1e6 / max(out_tps, 1e-9)) if fleet_hourly_usd > 0 else 0.0
+            usd_tot = (fleet_hourly_usd / 3600.0) * (1e6 / max(tot_tps, 1e-9)) if fleet_hourly_usd > 0 else 0.0
+            return {
+                "batch_per_replica": b,
+                "active_concurrency_fleet": b * dp_rep,
+                "TTFT_ms": round(ttft_ms_base, 2),
+                "TPOT_ms": round(tpot_eff, 3),
+                "_tpot_pure_ms": tpot_pure,
+                "meets_slo": meets,
+                "output_tok_per_s": round(out_tps, 1),
+                "total_tok_per_s": round(tot_tps, 1),
+                "usd_per_1m_output_tokens": round(usd_out, 4),
+                "usd_per_1m_total_tokens": round(usd_tot, 4),
+            }
+
+        best_c: dict[str, Any] | None = None
+        sweep_pts: list[dict[str, Any]] = []
+        if fits_w and b_kv_lim >= 1:
+            # Geometric batch grid covering `[1 .. b_kv_lim]` smoothly without gaps
+            grid_set = {1, b_kv_lim}
+            cur_b = 1
+            while cur_b < b_kv_lim:
+                grid_set.add(cur_b)
+                cur_b = max(cur_b + 1, int(round(cur_b * 1.45)))
+            cand_bs = sorted(b for b in grid_set if 1 <= b <= b_kv_lim)
+            last_ok = 0
+            first_fail = 0
+            for b in cand_bs:
+                pt = _eval_batch(b)
+                sweep_pts.append(pt)
+                if pt["meets_slo"]:
+                    last_ok = b
+                    if best_c is None or pt["output_tok_per_s"] > best_c["output_tok_per_s"]:
+                        best_c = pt
+                elif first_fail == 0 and last_ok > 0:
+                    first_fail = b
+            # Binary-search tighten around `(last_ok, first_fail)` so exact SLO frontier is found
+            if last_ok > 0 and first_fail > last_ok + 1:
+                lo, hi = last_ok, first_fail
+                for _ in range(7):
+                    if hi - lo <= 1:
+                        break
+                    mid = (lo + hi) // 2
+                    pt_m = _eval_batch(mid)
+                    if pt_m["meets_slo"]:
+                        lo = mid
+                        if best_c is None or pt_m["output_tok_per_s"] > best_c["output_tok_per_s"]:
+                            best_c = pt_m
+                    else:
+                        hi = mid
+
+        # Optional Prefill/Decode (PD) Disaggregation when >= 2 replicas fit
+        pd_b: dict[str, Any] | None = None
+        if allow_pd_disagg and fits_w and dp_rep >= 2 and sweep_pts and ttft_ms_base <= float(ttft_slo_ms):
+            pre_req_s = 1e3 / max(ttft_ms_base, 1e-6)
+            best_dec_req_s = 0.0
+            best_dec_b = 0
+            best_dec_tpot = 0.0
+            for pt in sweep_pts:
+                if pt["_tpot_pure_ms"] <= float(tpot_slo_ms):
+                    req_s = (float(pt["batch_per_replica"]) * 1e3 / max(pt["_tpot_pure_ms"], 1e-6)) / float(max(1, gen_len))
+                    if req_s > best_dec_req_s:
+                        best_dec_req_s = req_s
+                        best_dec_b = int(pt["batch_per_replica"])
+                        best_dec_tpot = float(pt["_tpot_pure_ms"])
+            if best_dec_req_s > 0:
+                for n_pre_rep in range(1, dp_rep):
+                    n_dec_rep = dp_rep - n_pre_rep
+                    fleet_req_s = min(n_pre_rep * pre_req_s, n_dec_rep * best_dec_req_s)
+                    out_tps = fleet_req_s * float(max(1, gen_len))
+                    usd_out = (fleet_hourly_usd / 3600.0) * (1e6 / max(out_tps, 1e-9)) if fleet_hourly_usd > 0 else 0.0
+                    cand = {
+                        "prefill_replicas": n_pre_rep,
+                        "decode_replicas": n_dec_rep,
+                        "prefill_gpus": n_pre_rep * tp_d,
+                        "decode_gpus": n_dec_rep * tp_d,
+                        "decode_batch_per_replica": best_dec_b,
+                        "TTFT_ms": round(ttft_ms_base, 2),
+                        "TPOT_ms": round(best_dec_tpot, 3),
+                        "output_tok_per_s": round(out_tps, 1),
+                        "usd_per_1m_output_tokens": round(usd_out, 4),
+                    }
+                    if pd_b is None or cand["output_tok_per_s"] > pd_b["output_tok_per_s"]:
+                        pd_b = cand
+
+        clean_sweep = [{k: v for k, v in pt.items() if not k.startswith("_")} for pt in sweep_pts]
+        clean_coloc = ({k: v for k, v in best_c.items() if not k.startswith("_")} if best_c is not None else None)
+        rec_mode = "colocated"
+        if pd_b is not None and (clean_coloc is None or pd_b["output_tok_per_s"] > clean_coloc["output_tok_per_s"] * 1.03):
+            rec_mode = "pd_disaggregated"
+        top_tps = (
+            pd_b["output_tok_per_s"]
+            if (rec_mode == "pd_disaggregated" and pd_b is not None)
+            else (clean_coloc["output_tok_per_s"] if clean_coloc is not None else 0.0)
+        )
+        top_usd = (
+            pd_b["usd_per_1m_output_tokens"]
+            if (rec_mode == "pd_disaggregated" and pd_b is not None)
+            else (clean_coloc["usd_per_1m_output_tokens"] if clean_coloc is not None else 0.0)
+        )
+        return {
+            "tp_degree": tp_d,
+            "dp_replicas": dp_rep,
+            "fits_vram": fits_w,
+            "max_kv_batch_per_replica": b_kv_lim,
+            "recommended_mode": rec_mode if top_tps > 0.0 else "infeasible",
+            "best_output_tok_per_s": top_tps,
+            "best_usd_per_1m_output_tokens": top_usd,
+            "colocated_best": clean_coloc,
+            "pd_disaggregated_best": pd_b,
+            "batch_sweep": clean_sweep,
+        }
+
+    layouts = [_eval_tp_layout(tp_d) for tp_d in cand_tps]
+    best_layout = max(layouts, key=lambda x: (1 if x["best_output_tok_per_s"] > 0 else 0, x["best_output_tok_per_s"]))
+    pd_candidates = [x["pd_disaggregated_best"] for x in layouts if x.get("pd_disaggregated_best") is not None]
+    best_pd_overall = max(pd_candidates, key=lambda c: float(c["output_tok_per_s"])) if pd_candidates else None
+
+    return {
+        "model": cfg.name,
+        "device": base_gpu.name,
+        "num_gpus": n_gpu,
+        "tp_degree": best_layout["tp_degree"],
+        "dp_replicas": best_layout["dp_replicas"],
+        "quant_label": qspec.label,
+        "prompt_len": int(prompt_len),
+        "gen_len": int(gen_len),
+        "prefix_cache_hit_rate": float(prefix_cache_hit_rate),
+        "ttft_slo_ms": float(ttft_slo_ms),
+        "tpot_slo_ms": float(tpot_slo_ms),
+        "fleet_hourly_usd": round(fleet_hourly_usd, 3),
+        "fits_vram": best_layout["fits_vram"],
+        "vram_weights_GiB": round(w_bytes / gib, 3),
+        "kv_per_seq_MiB": round(kv_per_seq_b / float(1024**2), 3),
+        "max_kv_batch_per_replica": best_layout["max_kv_batch_per_replica"],
+        "meets_slo": best_layout["best_output_tok_per_s"] > 0.0,
+        "recommended_mode": best_layout["recommended_mode"],
+        "best_output_tok_per_s": best_layout["best_output_tok_per_s"],
+        "best_usd_per_1m_output_tokens": best_layout["best_usd_per_1m_output_tokens"],
+        "colocated_best": best_layout["colocated_best"],
+        "pd_disaggregated_best": best_layout["pd_disaggregated_best"] or best_pd_overall,
+        "batch_sweep": best_layout["batch_sweep"],
+    }
+
+
+def compare_serving_economics(
+    cfg: LLMConfig,
+    device_specs: Sequence[str | GPU],
+    *,
+    prompt_len: int = 4096,
+    gen_len: int = 512,
+    quant: LLMQuantSpec | str = "w4a16",
+    ttft_slo_ms: float = 1000.0,
+    tpot_slo_ms: float = 50.0,
+    prefix_cache_hit_rate: float = 0.0,
+) -> list[dict[str, Any]]:
+    """Compare SLO-constrained Goodput and `$/1M output tokens` across multiple GPU/cluster specs."""
+    rows: list[dict[str, Any]] = []
+    for spec in device_specs:
+        rows.append(
+            analyze_serving_slo(
+                cfg,
+                spec,
+                prompt_len=prompt_len,
+                gen_len=gen_len,
+                quant=quant,
+                ttft_slo_ms=ttft_slo_ms,
+                tpot_slo_ms=tpot_slo_ms,
+                prefix_cache_hit_rate=prefix_cache_hit_rate,
+            )
+        )
+    rows.sort(
+        key=lambda r: (
+            0 if r["meets_slo"] else 1,
+            r["best_usd_per_1m_output_tokens"] if r["best_usd_per_1m_output_tokens"] > 0 else float("inf"),
+            -float(r["best_output_tok_per_s"]),
+        )
+    )
+    return rows

@@ -100,6 +100,7 @@ class GPU:
     host_bw_gbs: float = 56.0
     interconnect_bw_gbs: float = 0.0
     unified_memory: bool = False
+    hourly_usd: float = 0.0
 
     def vram_bytes(self) -> float:
         """Total device (or unified) memory capacity in bytes (`vram_gb` is binary GiB)."""
@@ -206,7 +207,7 @@ GPU_PRESETS = {
         arch="sm75", sm_count=40, smem_per_sm_kb=64.0, regfile_per_sm_kb=256.0,
         tmem_per_sm_kb=0.0, cluster_max_sms=1,
         supports_bf16=False, supports_fp8=False, supports_fp4=False,
-        vram_gb=16.0, host_bw_gbs=12.5, interconnect_bw_gbs=12.5,
+        vram_gb=16.0, host_bw_gbs=12.5, interconnect_bw_gbs=12.5, hourly_usd=0.35,
     ),
     "l4": GPU(
         "L4", 121.0e12, 300e9, 10.0e-6, F_fp32=30.3e12,
@@ -216,7 +217,27 @@ GPU_PRESETS = {
         arch="sm89", sm_count=58, smem_per_sm_kb=128.0, regfile_per_sm_kb=256.0,
         tmem_per_sm_kb=0.0, cluster_max_sms=1,
         supports_bf16=True, supports_fp8=True, supports_fp4=False,
-        vram_gb=24.0, host_bw_gbs=26.0, interconnect_bw_gbs=26.0,
+        vram_gb=24.0, host_bw_gbs=26.0, interconnect_bw_gbs=26.0, hourly_usd=0.70,
+    ),
+    "a10g": GPU(
+        "A10G", 125.0e12, 600e9, 10.0e-6, F_fp32=31.2e12,
+        tau_graph=1.20e-6, tau_eager=10.0e-6, sram_bytes=6e6, sm_sram_bytes=100 * 1024.0,
+        F_tf32=62.5e12, F_fp8=125.0e12, F_int8=250.0e12, F_fp4=250.0e12,
+        sparse_24_multiplier=2.0, l2_bw_gbs=2200.0,
+        arch="sm86", sm_count=80, smem_per_sm_kb=100.0, regfile_per_sm_kb=256.0,
+        tmem_per_sm_kb=0.0, cluster_max_sms=1,
+        supports_bf16=True, supports_fp8=False, supports_fp4=False,
+        vram_gb=24.0, host_bw_gbs=26.0, interconnect_bw_gbs=26.0, hourly_usd=0.85,
+    ),
+    "l40s": GPU(
+        "L40S", 362.05e12, 864e9, 10.0e-6, F_fp32=91.6e12,
+        tau_graph=1.00e-6, tau_eager=10.0e-6, sram_bytes=96e6, sm_sram_bytes=100 * 1024.0,
+        F_tf32=183.0e12, F_fp8=733.0e12, F_int8=733.0e12, F_fp4=733.0e12,
+        sparse_24_multiplier=2.0, l2_bw_gbs=4200.0,
+        arch="sm89", sm_count=142, smem_per_sm_kb=100.0, regfile_per_sm_kb=256.0,
+        tmem_per_sm_kb=0.0, cluster_max_sms=1,
+        supports_bf16=True, supports_fp8=True, supports_fp4=False,
+        vram_gb=48.0, host_bw_gbs=26.0, interconnect_bw_gbs=26.0, hourly_usd=1.10,
     ),
     "rtx4090": GPU(
         "RTX4090", 165.2e12, 1008e9, 10.0e-6, F_fp32=82.6e12,
@@ -226,7 +247,27 @@ GPU_PRESETS = {
         arch="sm89", sm_count=128, smem_per_sm_kb=128.0, regfile_per_sm_kb=256.0,
         tmem_per_sm_kb=0.0, cluster_max_sms=1,
         supports_bf16=True, supports_fp8=True, supports_fp4=False,
-        vram_gb=24.0, host_bw_gbs=26.0, interconnect_bw_gbs=26.0,
+        vram_gb=24.0, host_bw_gbs=26.0, interconnect_bw_gbs=26.0, hourly_usd=0.35,
+    ),
+    "rtx4090d": GPU(
+        "RTX4090D", 147.8e12, 1008e9, 10.0e-6, F_fp32=73.9e12,
+        tau_graph=1.00e-6, tau_eager=10.0e-6, sram_bytes=72e6, sm_sram_bytes=128 * 1024.0,
+        F_tf32=73.9e12, F_fp8=295.6e12, F_int8=295.6e12, F_fp4=295.6e12,
+        sparse_24_multiplier=2.0, l2_bw_gbs=4300.0,
+        arch="sm89", sm_count=114, smem_per_sm_kb=128.0, regfile_per_sm_kb=256.0,
+        tmem_per_sm_kb=0.0, cluster_max_sms=1,
+        supports_bf16=True, supports_fp8=True, supports_fp4=False,
+        vram_gb=24.0, host_bw_gbs=26.0, interconnect_bw_gbs=26.0, hourly_usd=0.32,
+    ),
+    "rtx5080": GPU(
+        "RTX5080", 112.5e12, 960e9, 10.30e-6, F_fp32=56.3e12,
+        tau_graph=0.95e-6, tau_eager=10.30e-6, sram_bytes=64e6, sm_sram_bytes=228 * 1024.0,
+        F_tf32=56.3e12, F_fp8=225.0e12, F_int8=225.0e12, F_fp4=450.0e12,
+        sparse_24_multiplier=2.0, l2_bw_gbs=4200.0,
+        arch="sm120", sm_count=84, smem_per_sm_kb=228.0, regfile_per_sm_kb=256.0,
+        tmem_per_sm_kb=0.0, cluster_max_sms=4,
+        supports_bf16=True, supports_fp8=True, supports_fp4=True,
+        vram_gb=16.0, host_bw_gbs=56.0, interconnect_bw_gbs=56.0, hourly_usd=0.28,
     ),
     "rtx5090": GPU(
         "RTX5090", 209.5e12, 1792e9, 10.32e-6, F_fp32=104.8e12,
@@ -236,7 +277,7 @@ GPU_PRESETS = {
         arch="sm120", sm_count=170, smem_per_sm_kb=228.0, regfile_per_sm_kb=256.0,
         tmem_per_sm_kb=0.0, cluster_max_sms=4,
         supports_bf16=True, supports_fp8=True, supports_fp4=True,
-        vram_gb=32.0, host_bw_gbs=56.0, interconnect_bw_gbs=56.0,
+        vram_gb=32.0, host_bw_gbs=56.0, interconnect_bw_gbs=56.0, hourly_usd=0.55,
     ),
     "rtx5090_measured": GPU(
         "RTX5090-measured", 195.7e12, 1508e9, 10.32e-6, F_fp32=95.0e12,
@@ -246,7 +287,17 @@ GPU_PRESETS = {
         arch="sm120", sm_count=170, smem_per_sm_kb=228.0, regfile_per_sm_kb=256.0,
         tmem_per_sm_kb=0.0, cluster_max_sms=4,
         supports_bf16=True, supports_fp8=True, supports_fp4=True,
-        vram_gb=32.0, host_bw_gbs=56.0, interconnect_bw_gbs=56.0,
+        vram_gb=32.0, host_bw_gbs=56.0, interconnect_bw_gbs=56.0, hourly_usd=0.55,
+    ),
+    "rtx_pro_6000": GPU(
+        "RTX-PRO-6000", 252.0e12, 1792e9, 10.20e-6, F_fp32=126.0e12,
+        tau_graph=0.90e-6, tau_eager=10.20e-6, sram_bytes=128e6, sm_sram_bytes=228 * 1024.0,
+        F_tf32=126.0e12, F_fp8=504.0e12, F_int8=504.0e12, F_fp4=1008.0e12,
+        sparse_24_multiplier=2.0, l2_bw_gbs=7000.0,
+        arch="sm120", sm_count=188, smem_per_sm_kb=228.0, regfile_per_sm_kb=256.0,
+        tmem_per_sm_kb=0.0, cluster_max_sms=4,
+        supports_bf16=True, supports_fp8=True, supports_fp4=True,
+        vram_gb=96.0, host_bw_gbs=56.0, interconnect_bw_gbs=56.0, hourly_usd=1.40,
     ),
     "a100": GPU(
         "A100-80G", 312.0e12, 2039e9, 10.0e-6, F_fp32=19.5e12,
@@ -256,7 +307,7 @@ GPU_PRESETS = {
         arch="sm80", sm_count=108, smem_per_sm_kb=164.0, regfile_per_sm_kb=256.0,
         tmem_per_sm_kb=0.0, cluster_max_sms=1,
         supports_bf16=True, supports_fp8=False, supports_fp4=False,
-        vram_gb=80.0, host_bw_gbs=26.0, interconnect_bw_gbs=300.0,
+        vram_gb=80.0, host_bw_gbs=26.0, interconnect_bw_gbs=300.0, hourly_usd=1.50,
     ),
     "h100": GPU(
         "H100", 989.4e12, 3350e9, 10.0e-6, F_fp32=67.0e12,
@@ -266,7 +317,17 @@ GPU_PRESETS = {
         arch="sm90", sm_count=132, smem_per_sm_kb=228.0, regfile_per_sm_kb=256.0,
         tmem_per_sm_kb=0.0, cluster_max_sms=8,
         supports_bf16=True, supports_fp8=True, supports_fp4=False,
-        vram_gb=80.0, host_bw_gbs=56.0, interconnect_bw_gbs=450.0,
+        vram_gb=80.0, host_bw_gbs=56.0, interconnect_bw_gbs=450.0, hourly_usd=2.80,
+    ),
+    "h200": GPU(
+        "H200", 989.4e12, 4800e9, 10.0e-6, F_fp32=67.0e12,
+        tau_graph=1.00e-6, tau_eager=10.0e-6, sram_bytes=50e6, sm_sram_bytes=228 * 1024.0,
+        F_tf32=494.7e12, F_fp8=1978.9e12, F_int8=1978.9e12, F_fp4=1978.9e12,
+        sparse_24_multiplier=2.0, l2_bw_gbs=12000.0,
+        arch="sm90", sm_count=132, smem_per_sm_kb=228.0, regfile_per_sm_kb=256.0,
+        tmem_per_sm_kb=0.0, cluster_max_sms=8,
+        supports_bf16=True, supports_fp8=True, supports_fp4=False,
+        vram_gb=141.0, host_bw_gbs=56.0, interconnect_bw_gbs=450.0, hourly_usd=3.40,
     ),
     "b200": GPU(
         "B200", 2250.0e12, 8000e9, 10.0e-6, F_fp32=80.0e12,
@@ -276,7 +337,27 @@ GPU_PRESETS = {
         arch="sm100", sm_count=148, smem_per_sm_kb=228.0, regfile_per_sm_kb=256.0,
         tmem_per_sm_kb=256.0, cluster_max_sms=8,
         supports_bf16=True, supports_fp8=True, supports_fp4=True,
-        vram_gb=192.0, host_bw_gbs=56.0, interconnect_bw_gbs=900.0,
+        vram_gb=192.0, host_bw_gbs=56.0, interconnect_bw_gbs=900.0, hourly_usd=5.50,
+    ),
+    "gb200": GPU(
+        "GB200", 2500.0e12, 8000e9, 10.0e-6, F_fp32=90.0e12,
+        tau_graph=0.75e-6, tau_eager=10.0e-6, sram_bytes=128e6, sm_sram_bytes=228 * 1024.0,
+        F_tf32=1250.0e12, F_fp8=5000.0e12, F_int8=5000.0e12, F_fp4=10000.0e12,
+        sparse_24_multiplier=2.0, l2_bw_gbs=12000.0,
+        arch="sm100", sm_count=160, smem_per_sm_kb=228.0, regfile_per_sm_kb=256.0,
+        tmem_per_sm_kb=256.0, cluster_max_sms=8,
+        supports_bf16=True, supports_fp8=True, supports_fp4=True,
+        vram_gb=192.0, host_bw_gbs=450.0, interconnect_bw_gbs=900.0, hourly_usd=6.20,
+    ),
+    "b300": GPU(
+        "B300", 2500.0e12, 8000e9, 10.0e-6, F_fp32=90.0e12,
+        tau_graph=0.75e-6, tau_eager=10.0e-6, sram_bytes=128e6, sm_sram_bytes=228 * 1024.0,
+        F_tf32=1250.0e12, F_fp8=5000.0e12, F_int8=5000.0e12, F_fp4=15000.0e12,
+        sparse_24_multiplier=2.0, l2_bw_gbs=12000.0,
+        arch="sm100", sm_count=160, smem_per_sm_kb=228.0, regfile_per_sm_kb=256.0,
+        tmem_per_sm_kb=256.0, cluster_max_sms=8,
+        supports_bf16=True, supports_fp8=True, supports_fp4=True,
+        vram_gb=288.0, host_bw_gbs=450.0, interconnect_bw_gbs=900.0, hourly_usd=6.80,
     ),
     "tpu_v5p": GPU(
         "TPU-v5p", 459.0e12, 2765e9, 2.0e-6, F_fp32=229.5e12,
@@ -287,7 +368,7 @@ GPU_PRESETS = {
         tmem_per_sm_kb=0.0, cluster_max_sms=1, tau_grid_sync_us=0.20,
         supports_bf16=True, supports_fp8=True, supports_fp4=False,
         vendor="google", mxu_dim=128,
-        vram_gb=95.0, host_bw_gbs=32.0, interconnect_bw_gbs=600.0,
+        vram_gb=95.0, host_bw_gbs=32.0, interconnect_bw_gbs=600.0, hourly_usd=2.10,
     ),
     "tpu_v6e": GPU(
         "TPU-v6e", 918.0e12, 1638e9, 2.0e-6, F_fp32=459.0e12,
@@ -298,7 +379,7 @@ GPU_PRESETS = {
         tmem_per_sm_kb=0.0, cluster_max_sms=1, tau_grid_sync_us=0.20,
         supports_bf16=True, supports_fp8=True, supports_fp4=False,
         vendor="google", mxu_dim=256,
-        vram_gb=31.25, host_bw_gbs=32.0, interconnect_bw_gbs=400.0,
+        vram_gb=31.25, host_bw_gbs=32.0, interconnect_bw_gbs=400.0, hourly_usd=1.35,
     ),
     "mi300x": GPU(
         "MI300X", 1307.4e12, 5300e9, 12.0e-6, F_fp32=163.4e12,
@@ -309,7 +390,7 @@ GPU_PRESETS = {
         tmem_per_sm_kb=0.0, cluster_max_sms=1, tau_grid_sync_us=2.5,
         supports_bf16=True, supports_fp8=True, supports_fp4=False,
         vendor="amd", mxu_dim=0,
-        vram_gb=192.0, host_bw_gbs=56.0, interconnect_bw_gbs=448.0,
+        vram_gb=192.0, host_bw_gbs=56.0, interconnect_bw_gbs=448.0, hourly_usd=2.20,
     ),
     "mi325x": GPU(
         "MI325X", 1307.4e12, 6000e9, 12.0e-6, F_fp32=163.4e12,
@@ -320,7 +401,40 @@ GPU_PRESETS = {
         tmem_per_sm_kb=0.0, cluster_max_sms=1, tau_grid_sync_us=2.5,
         supports_bf16=True, supports_fp8=True, supports_fp4=False,
         vendor="amd", mxu_dim=0,
-        vram_gb=256.0, host_bw_gbs=56.0, interconnect_bw_gbs=448.0,
+        vram_gb=256.0, host_bw_gbs=56.0, interconnect_bw_gbs=448.0, hourly_usd=2.80,
+    ),
+    "mi355x": GPU(
+        "MI355X", 2500.0e12, 8000e9, 11.0e-6, F_fp32=157.0e12,
+        tau_graph=1.10e-6, tau_eager=11.0e-6, sram_bytes=256e6, sm_sram_bytes=160 * 1024.0,
+        F_tf32=1250.0e12, F_fp8=5000.0e12, F_int8=5000.0e12, F_fp4=10000.0e12,
+        sparse_24_multiplier=2.0, l2_bw_gbs=14000.0,
+        arch="cdna4", sm_count=256, smem_per_sm_kb=160.0, regfile_per_sm_kb=256.0,
+        tmem_per_sm_kb=0.0, cluster_max_sms=1, tau_grid_sync_us=2.0,
+        supports_bf16=True, supports_fp8=True, supports_fp4=True,
+        vendor="amd", mxu_dim=0,
+        vram_gb=288.0, host_bw_gbs=56.0, interconnect_bw_gbs=538.0, hourly_usd=4.50,
+    ),
+    "ascend_910b": GPU(
+        "Ascend-910B", 320.0e12, 1200e9, 14.0e-6, F_fp32=80.0e12,
+        tau_graph=1.80e-6, tau_eager=14.0e-6, sram_bytes=32e6, sm_sram_bytes=256 * 1024.0,
+        F_tf32=160.0e12, F_fp8=320.0e12, F_int8=640.0e12, F_fp4=640.0e12,
+        sparse_24_multiplier=1.0, l2_bw_gbs=4000.0,
+        arch="davinci_910b", sm_count=24, smem_per_sm_kb=256.0, regfile_per_sm_kb=256.0,
+        tmem_per_sm_kb=0.0, cluster_max_sms=1, tau_grid_sync_us=2.5,
+        supports_bf16=True, supports_fp8=False, supports_fp4=False,
+        vendor="huawei", mxu_dim=16,
+        vram_gb=64.0, host_bw_gbs=32.0, interconnect_bw_gbs=196.0, hourly_usd=1.40,
+    ),
+    "ascend_910c": GPU(
+        "Ascend-910C", 800.0e12, 3200e9, 12.0e-6, F_fp32=160.0e12,
+        tau_graph=1.50e-6, tau_eager=12.0e-6, sram_bytes=64e6, sm_sram_bytes=256 * 1024.0,
+        F_tf32=400.0e12, F_fp8=1600.0e12, F_int8=1600.0e12, F_fp4=1600.0e12,
+        sparse_24_multiplier=1.0, l2_bw_gbs=8000.0,
+        arch="davinci_910c", sm_count=48, smem_per_sm_kb=256.0, regfile_per_sm_kb=256.0,
+        tmem_per_sm_kb=0.0, cluster_max_sms=1, tau_grid_sync_us=2.0,
+        supports_bf16=True, supports_fp8=True, supports_fp4=False,
+        vendor="huawei", mxu_dim=16,
+        vram_gb=128.0, host_bw_gbs=56.0, interconnect_bw_gbs=392.0, hourly_usd=2.80,
     ),
     "apple_m3_measured": GPU(
         "Apple-M3-measured", 2.535e12, 85.80e9, 7.06e-6, F_fp32=2.321e12,
@@ -331,7 +445,7 @@ GPU_PRESETS = {
         tmem_per_sm_kb=0.0, cluster_max_sms=1, tau_grid_sync_us=3.0,
         supports_bf16=True, supports_fp8=False, supports_fp4=False,
         vendor="apple", mxu_dim=0,
-        vram_gb=16.0, host_bw_gbs=85.80, interconnect_bw_gbs=85.80, unified_memory=True,
+        vram_gb=16.0, host_bw_gbs=85.80, interconnect_bw_gbs=85.80, unified_memory=True, hourly_usd=0.08,
     ),
     "apple_m3": GPU(
         "Apple-M3", 3.55e12, 100.0e9, 7.00e-6, F_fp32=3.55e12,
@@ -342,7 +456,18 @@ GPU_PRESETS = {
         tmem_per_sm_kb=0.0, cluster_max_sms=1, tau_grid_sync_us=3.0,
         supports_bf16=True, supports_fp8=False, supports_fp4=False,
         vendor="apple", mxu_dim=0,
-        vram_gb=16.0, host_bw_gbs=100.0, interconnect_bw_gbs=100.0, unified_memory=True,
+        vram_gb=16.0, host_bw_gbs=100.0, interconnect_bw_gbs=100.0, unified_memory=True, hourly_usd=0.08,
+    ),
+    "apple_m4": GPU(
+        "Apple-M4", 4.10e12, 120.0e9, 6.90e-6, F_fp32=4.10e12,
+        tau_graph=1.72e-6, tau_eager=6.90e-6, sram_bytes=12e6, sm_sram_bytes=32 * 1024.0,
+        F_tf32=4.10e12, F_fp8=4.10e12, F_int8=8.20e12, F_fp4=8.20e12,
+        sparse_24_multiplier=1.0, l2_bw_gbs=420.0,
+        arch="apple_m4", sm_count=10, smem_per_sm_kb=32.0, regfile_per_sm_kb=208.0,
+        tmem_per_sm_kb=0.0, cluster_max_sms=1, tau_grid_sync_us=3.0,
+        supports_bf16=True, supports_fp8=False, supports_fp4=False,
+        vendor="apple", mxu_dim=0,
+        vram_gb=16.0, host_bw_gbs=120.0, interconnect_bw_gbs=120.0, unified_memory=True, hourly_usd=0.10,
     ),
     "apple_m4_pro_measured": GPU(
         "Apple-M4-Pro-measured", 5.987e12, 213.48e9, 6.88e-6, F_fp32=5.262e12,
@@ -353,7 +478,7 @@ GPU_PRESETS = {
         tmem_per_sm_kb=0.0, cluster_max_sms=1, tau_grid_sync_us=3.0,
         supports_bf16=True, supports_fp8=False, supports_fp4=False,
         vendor="apple", mxu_dim=0,
-        vram_gb=24.0, host_bw_gbs=213.48, interconnect_bw_gbs=213.48, unified_memory=True,
+        vram_gb=24.0, host_bw_gbs=213.48, interconnect_bw_gbs=213.48, unified_memory=True, hourly_usd=0.15,
     ),
     "apple_m4_pro": GPU(
         "Apple-M4-Pro", 6.50e12, 273.0e9, 7.00e-6, F_fp32=6.50e12,
@@ -364,7 +489,7 @@ GPU_PRESETS = {
         tmem_per_sm_kb=0.0, cluster_max_sms=1, tau_grid_sync_us=3.0,
         supports_bf16=True, supports_fp8=False, supports_fp4=False,
         vendor="apple", mxu_dim=0,
-        vram_gb=24.0, host_bw_gbs=273.0, interconnect_bw_gbs=273.0, unified_memory=True,
+        vram_gb=24.0, host_bw_gbs=273.0, interconnect_bw_gbs=273.0, unified_memory=True, hourly_usd=0.15,
     ),
     "m4_max": GPU(
         "M4-Max", 16.6e12, 546e9, 7.0e-6, F_fp32=16.6e12,
@@ -375,7 +500,7 @@ GPU_PRESETS = {
         tmem_per_sm_kb=0.0, cluster_max_sms=1, tau_grid_sync_us=3.0,
         supports_bf16=True, supports_fp8=False, supports_fp4=False,
         vendor="apple", mxu_dim=0,
-        vram_gb=128.0, host_bw_gbs=546.0, interconnect_bw_gbs=546.0, unified_memory=True,
+        vram_gb=128.0, host_bw_gbs=546.0, interconnect_bw_gbs=546.0, unified_memory=True, hourly_usd=0.30,
     ),
     "m3_ultra": GPU(
         "M3-Ultra", 28.3e12, 819e9, 7.0e-6, F_fp32=28.3e12,
@@ -386,7 +511,18 @@ GPU_PRESETS = {
         tmem_per_sm_kb=0.0, cluster_max_sms=1, tau_grid_sync_us=3.0,
         supports_bf16=True, supports_fp8=False, supports_fp4=False,
         vendor="apple", mxu_dim=0,
-        vram_gb=512.0, host_bw_gbs=819.0, interconnect_bw_gbs=819.0, unified_memory=True,
+        vram_gb=512.0, host_bw_gbs=819.0, interconnect_bw_gbs=819.0, unified_memory=True, hourly_usd=0.60,
+    ),
+    "m4_ultra": GPU(
+        "M4-Ultra", 33.2e12, 819e9, 6.9e-6, F_fp32=33.2e12,
+        tau_graph=1.70e-6, tau_eager=6.9e-6, sram_bytes=96e6, sm_sram_bytes=32 * 1024.0,
+        F_tf32=33.2e12, F_fp8=33.2e12, F_int8=66.4e12, F_fp4=66.4e12,
+        sparse_24_multiplier=1.0, l2_bw_gbs=2800.0,
+        arch="apple_m4", sm_count=80, smem_per_sm_kb=32.0, regfile_per_sm_kb=256.0,
+        tmem_per_sm_kb=0.0, cluster_max_sms=1, tau_grid_sync_us=3.0,
+        supports_bf16=True, supports_fp8=False, supports_fp4=False,
+        vendor="apple", mxu_dim=0,
+        vram_gb=256.0, host_bw_gbs=819.0, interconnect_bw_gbs=819.0, unified_memory=True, hourly_usd=0.65,
     ),
     "cpu_avx512": GPU(
         "CPU-EPYC-9654", 5.5e12, 460e9, 15.0e-6, F_fp32=2.75e12,
@@ -397,9 +533,68 @@ GPU_PRESETS = {
         tmem_per_sm_kb=0.0, cluster_max_sms=1,
         supports_bf16=True, supports_fp8=False, supports_fp4=False,
         vendor="cpu", mxu_dim=0,
-        vram_gb=256.0, host_bw_gbs=460.0, interconnect_bw_gbs=460.0, unified_memory=True,
+        vram_gb=256.0, host_bw_gbs=460.0, interconnect_bw_gbs=460.0, unified_memory=True, hourly_usd=0.45,
+    ),
+    "cpu_epyc_9654": GPU(
+        "CPU-EPYC-9654", 5.5e12, 460e9, 15.0e-6, F_fp32=2.75e12,
+        tau_graph=2.0e-6, tau_eager=15.0e-6, sram_bytes=384e6, sm_sram_bytes=1024 * 1024.0,
+        F_tf32=2.75e12, F_fp8=5.5e12, F_int8=11.0e12, F_fp4=11.0e12,
+        sparse_24_multiplier=1.0, l2_bw_gbs=2000.0,
+        arch="avx512", sm_count=96, smem_per_sm_kb=1024.0, regfile_per_sm_kb=64.0,
+        tmem_per_sm_kb=0.0, cluster_max_sms=1,
+        supports_bf16=True, supports_fp8=False, supports_fp4=False,
+        vendor="cpu", mxu_dim=0,
+        vram_gb=512.0, host_bw_gbs=460.0, interconnect_bw_gbs=460.0, unified_memory=True, hourly_usd=0.45,
+    ),
+    "cpu_xeon_8592": GPU(
+        "CPU-Xeon-8592+", 4.8e12, 307e9, 15.0e-6, F_fp32=2.4e12,
+        tau_graph=2.0e-6, tau_eager=15.0e-6, sram_bytes=320e6, sm_sram_bytes=1024 * 1024.0,
+        F_tf32=2.4e12, F_fp8=4.8e12, F_int8=9.6e12, F_fp4=9.6e12,
+        sparse_24_multiplier=1.0, l2_bw_gbs=1800.0,
+        arch="amx_avx512", sm_count=64, smem_per_sm_kb=1024.0, regfile_per_sm_kb=64.0,
+        tmem_per_sm_kb=0.0, cluster_max_sms=1,
+        supports_bf16=True, supports_fp8=False, supports_fp4=False,
+        vendor="cpu", mxu_dim=0,
+        vram_gb=512.0, host_bw_gbs=307.0, interconnect_bw_gbs=307.0, unified_memory=True, hourly_usd=0.40,
     ),
 }
+
+
+def parse_device_spec(spec: str | GPU) -> tuple[GPU, int]:
+    """Parse `'4xh100'`, `'2x rtx5090_measured'`, `'apple-m4-pro.json'`, or a `GPU` into `(GPU, count)`."""
+    if isinstance(spec, GPU):
+        return spec, 1
+    raw = str(spec).strip()
+    count = 1
+    import os
+    import re as _re
+
+    m = _re.match(r"^(\d+)\s*[xX*]\s*(.+)$", raw)
+    if m:
+        count = max(1, int(m.group(1)))
+        raw = m.group(2).strip()
+    key = raw.lower().replace("-", "_")
+    if raw in GPU_PRESETS:
+        return GPU_PRESETS[raw], count
+    if key in GPU_PRESETS:
+        return GPU_PRESETS[key], count
+    cand = raw
+    if not os.path.isfile(cand):
+        bundled = os.path.join(
+            os.path.dirname(__file__),
+            "profiles",
+            cand if cand.endswith(".json") else f"{cand}.json",
+        )
+        if os.path.isfile(bundled):
+            cand = bundled
+    if cand.endswith(".json") or os.path.isfile(cand):
+        from .calibrate import load_profile
+
+        gpu_obj, _, _ = load_profile(cand)
+        return gpu_obj, count
+    raise KeyError(
+        f"unknown GPU/profile {spec!r}; use one of {sorted(GPU_PRESETS)} or a calibrated .json path (optional Nx prefix like 4xh100)"
+    )
 
 
 @dataclass(frozen=True)

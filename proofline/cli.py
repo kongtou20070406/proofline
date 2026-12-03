@@ -256,37 +256,62 @@ def _parse_parallel_strategy(spec: str) -> ParallelStrategy:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
-def _resolve_llm_config(spec: str) -> LLMConfig:
-    from .llm_moe import LLMConfig, qwen3_5_122b_a10b_config, qwen3_8_flash_next_config
+def _resolve_llm_config(spec: str, *, allow_hub: bool = False) -> LLMConfig:
+    from .llm_moe import (
+        LLMConfig,
+        deepseek_v3_config,
+        load_hf_config,
+        qwen3_5_122b_a10b_config,
+        qwen3_8_flash_next_config,
+    )
 
-    key = spec.strip().lower().replace("_", "-")
+    raw_s = spec.strip()
+    if os.path.isfile(raw_s) or (os.path.isdir(raw_s) and os.path.isfile(os.path.join(raw_s, "config.json"))):
+        return load_hf_config(raw_s, allow_hub=allow_hub)
+
+    key = raw_s.lower().replace("_", "-")
     presets = {
         "qwen3.8-flash-next": qwen3_8_flash_next_config,
         "qwen3.5-122b-a10b": qwen3_5_122b_a10b_config,
+        "qwen3-235b-a22b": lambda: LLMConfig(
+            name="Qwen3-235B-A22B",
+            n_layers=94,
+            d_model=4096,
+            n_q_heads=64,
+            n_kv_heads=4,
+            d_head=128,
+            d_ff=12288,
+            vocab_size=151936,
+            n_routed_experts=128,
+            top_k=8,
+            n_shared_experts=0,
+            d_expert=1536,
+        ),
         "llama3-8b": lambda: LLMConfig(
             name="Llama-3-8B", n_layers=32, d_model=4096, n_q_heads=32, n_kv_heads=8, d_ff=14336, vocab_size=128256
         ),
         "llama3-70b": lambda: LLMConfig(
             name="Llama-3-70B", n_layers=80, d_model=8192, n_q_heads=64, n_kv_heads=8, d_ff=28672, vocab_size=128256
         ),
-        "deepseek-v3": lambda: LLMConfig(
-            name="DeepSeek-V3-671B",
-            n_layers=61,
-            d_model=7168,
-            n_q_heads=128,
-            n_kv_heads=128,
+        "deepseek-v3": deepseek_v3_config,
+        "gemma3-27b": lambda: LLMConfig(
+            name="Gemma-3-27B",
+            n_layers=62,
+            d_model=5376,
+            n_q_heads=32,
+            n_kv_heads=16,
             d_head=128,
-            d_ff=2048,
-            vocab_size=129280,
-            n_routed_experts=256,
-            top_k=8,
-            n_shared_experts=1,
-            d_expert=2048,
+            d_ff=21504,
+            vocab_size=262208,
+            sliding_window=1024,
+            sliding_window_pattern=6,
         ),
     }
     if key in presets:
         return presets[key]()
-    if "=" in spec:
+    if "/" in raw_s and "=" not in raw_s:
+        return load_hf_config(raw_s, allow_hub=allow_hub)
+    if "=" in raw_s:
         aliases = {
             "layers": "n_layers",
             "d": "d_model",
@@ -301,17 +326,17 @@ def _resolve_llm_config(spec: str) -> LLMConfig:
             "de": "d_expert",
         }
         kwargs: dict[str, Any] = {"name": "Custom-LLM"}
-        for part in spec.split(","):
+        for part in raw_s.split(","):
             if not part.strip():
                 continue
             rk, sep, rv = part.partition("=")
             if not sep:
-                raise SystemExit(f"invalid --llm spec {part!r}; use preset name or key=val pairs")
+                raise SystemExit(f"invalid --llm spec {part!r}; use preset name, HF config.json, or key=val pairs")
             fk = aliases.get(rk.strip(), rk.strip())
             kwargs[fk] = rv.strip() if fk in ("name", "mlp_type") else int(rv.strip())
         return LLMConfig(**kwargs)
     raise SystemExit(
-        f"unknown --llm preset {spec!r}; choose from: {', '.join(sorted(presets))} or pass layers=...,d=...,hq=...,hkv=...,ff=..."
+        f"unknown --llm preset {spec!r}; choose from: {', '.join(sorted(presets))}, pass a config.json / HF repo ID, or key=val pairs"
     )
 
 
@@ -500,7 +525,18 @@ def _print_llm_summary(rep: dict[str, Any], offload: dict[str, Any] | None = Non
 
 
 def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(description="Zero-GPU PyTorch & LLM Roofline profiler with Z3 + Lean 4 certificates.")
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    from .subcommands import run_subcommand
+
+    if run_subcommand(raw_argv):
+        return
+
+    p = argparse.ArgumentParser(
+        description=(
+            "Zero-GPU PyTorch, LLM, GGUF, and ONNX Roofline profiler with Z3 + Lean 4 certificates. "
+            "Subcommands: check | fit | diff | gap | plan | calibrate | lint-triton | mcp"
+        )
+    )
     p.add_argument("--model", nargs="+", default=None, help="one or more 'module:factory' or 'file.py:Class(k=v)' specs")
     p.add_argument(
         "--input",
@@ -614,12 +650,12 @@ def main(argv: list[str] | None = None) -> None:
         help="search parallel layouts using --input's leading dimension (or --batch-size for --llm) as global batch size",
     )
     p.add_argument("--interconnect", default=None, help="fabric preset for distributed analysis")
-    a = p.parse_args(argv)
+    a = p.parse_args(raw_argv)
     if a.recommend_parallel < 0:
         p.error("--recommend-parallel requires a positive world size")
 
     from .calibrate import load_profile
-    from .devices import GPU_PRESETS
+    from .devices import GPU_PRESETS, parse_device_spec
     from .meter import compare_models, print_compare
 
     info_stream = sys.stderr if a.json else sys.stdout
@@ -638,19 +674,11 @@ def main(argv: list[str] | None = None) -> None:
                 print("%-22s -> %s" % (k, v))
         return
 
-    gpu = GPU_PRESETS.get(a.gpu)
-    if gpu is None:
-        cand_path = a.gpu
-        if not os.path.isfile(cand_path):
-            bundled = os.path.join(
-                os.path.dirname(__file__), "profiles", cand_path if cand_path.endswith(".json") else f"{cand_path}.json"
-            )
-            if os.path.isfile(bundled):
-                cand_path = bundled
-        if cand_path.endswith(".json") or os.path.isfile(cand_path):
-            gpu, a0_gpu, _ = load_profile(cand_path)
-            print("using calibrated profile: %s  a0=%.3fms" % (gpu, a0_gpu * 1e3), file=info_stream)
-    if gpu is None:
+    try:
+        gpu, _parsed_n = parse_device_spec(a.gpu)
+        if a.gpu.endswith(".json") or os.path.isfile(a.gpu):
+            print("using calibrated profile: %s" % gpu, file=info_stream)
+    except KeyError:
         raise SystemExit("unknown gpu %r; pass a preset (--list-gpus) or path to a profile .json" % a.gpu)
     if a.profile:
         gpu, a0, _ = load_profile(a.profile)

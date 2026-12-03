@@ -1,0 +1,47 @@
+name: "Proofline Zero-GPU Performance Regression Gate"
+description: "Run zero-GPU Roofline latency/VRAM diff between baseline and candidate PyTorch/LLM/ONNX targets and fail on regressions."
+inputs:
+  baseline:
+    description: "Baseline model spec, LLM preset, config.json, or .onnx"
+    required: true
+  candidate:
+    description: "Candidate model spec, LLM preset, config.json, or .onnx"
+    required: true
+  input-spec:
+    description: "PyTorch input shape/tensor spec (e.g. '1,256,512')"
+    required: false
+    default: ""
+  gpu:
+    description: "Target GPU preset or calibrated .json (e.g. 'rtx5090_measured', 'h200', '4xb200')"
+    required: false
+    default: "rtx5090_measured"
+  dtype:
+    description: "Precision dtype (bf16, fp32, fp8, w4a16)"
+    required: false
+    default: "bf16"
+  max-regression-pct:
+    description: "Fail job if primary latency floor regresses by more than this percentage"
+    required: false
+    default: "5.0"
+  html-report:
+    description: "Optional output path for interactive single-file HTML report"
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run Proofline Diff Gate
+      shell: bash
+      run: |
+        ARGS=(diff "${{ inputs.baseline }}" "${{ inputs.candidate }}" --gpu "${{ inputs.gpu }}" --dtype "${{ inputs.dtype }}" --markdown --fail-on-regression "${{ inputs.max-regression-pct }}")
+        if [ -n "${{ inputs.input-spec }}" ]; then
+          ARGS+=(--input "${{ inputs.input-spec }}")
+        fi
+        if [ -n "${{ inputs.html-report }}" ]; then
+          ARGS+=(--html "${{ inputs.html-report }}")
+        fi
+        python -m proofline.cli "${ARGS[@]}" | tee proofline_diff.md
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat proofline_diff.md >> "$GITHUB_STEP_SUMMARY"
+        fi
