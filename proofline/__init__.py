@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 
 from .advisor import (
     GraphPrescription,
@@ -61,6 +61,7 @@ from .distributed import (
     prove_distributed_step_z3,
     recommend_optimal_parallelism,
 )
+from .fusion_blueprint import KernelContract, plan_fusion_blueprint
 from .graph_rewrites import RewriteGroup, RewriteVariant, enumerate_rewrite_candidates
 from .latency_bounds import phase_report, print_phase_report, trace_stages
 from .llm_moe import (
@@ -137,6 +138,8 @@ __all__ = [
     "render_html_report",
     "diff_reports",
     "format_diff_markdown",
+    "KernelContract",
+    "plan_fusion_blueprint",
     "deepseek_v3_config",
     "load_hf_config",
     "inspect_safetensors_header",

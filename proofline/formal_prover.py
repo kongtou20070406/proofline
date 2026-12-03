@@ -208,13 +208,13 @@ def derive_symbolic_bounds(op_kind: str = "gemm") -> dict[str, Any]:
         w_fwd = 2 * B * M * N * K
         w_train = 3 * w_fwd
         q_comp = (B * M * K + K * N + B * M * N) * b
-        q_hk = 2 * B * M * N * K * b / sp.sqrt(M_sram / (3 * b))
+        q_hk = sp.sqrt(2) * B * M * N * K * b / sp.sqrt(M_sram / b)
         q_fwd = sp.Max(q_comp, q_hk)
         q_train = sp.Max(q_comp + B * M * N * b, 3 * q_hk)
         t_fwd = sp.Max(w_fwd / F, q_fwd / BW, tau)
         t_train = sp.Max(w_train / F, q_train / BW, 3 * tau)
         crit_ai = F / BW
-        crit_sram_tile = sp.solve(sp.Eq(2 * B * M * N * K * b / sp.sqrt(M_sram / (3 * b)), w_fwd * BW / F), M_sram)
+        crit_sram_tile = sp.solve(sp.Eq(q_hk, w_fwd * BW / F), M_sram)
         return {
             "op": "gemm",
             "W_fwd": str(w_fwd),

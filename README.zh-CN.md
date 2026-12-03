@@ -76,7 +76,7 @@ cmds = emit_launch_configs(deepseek_v3_config(), "8xh200", quant="fp8")
 
 ## 命令入口与多格式前端
 
-Proofline 提供 8 个面向任务的动词子命令（同时 100% 向下兼容全部历史 `--model` / `--llm` 扁平参数）：
+Proofline 提供 9 个面向任务的动词子命令（同时 100% 向下兼容全部历史 `--model` / `--llm` 扁平参数）：
 
 | 子命令 | 用途 | 支持对象 |
 | --- | --- | --- |
@@ -84,10 +84,17 @@ Proofline 提供 8 个面向任务的动词子命令（同时 100% 向下兼容�
 | `proofline fit <target>` | 算卡数（如 `4xh200`）、量化扫描、MoE 卸载、SLO 吞吐、`$/1M tok`、PD 分离与启动命令 | LLM 预设、HF `config.json`/目录/仓库、`.gguf` |
 | `proofline diff <A> <B>` | 双模型或双硬件（`--gpu-b`）并排对比、PR Markdown 表格、`--fail-on-regression PCT` | 任意 `check` 对象 |
 | `proofline gap [target]` | 实测校准记分卡（`--scorecard`）、TorchInductor `output_code.py` 融合断层对比（`--inductor-code`）、Chrome Trace 四桶归因（`--from-trace`） | PyTorch 模型 / profiler JSON / Inductor 目录 |
-| `proofline plan <target>` | `--mode lora`（LoRA/QLoRA）、`grpo`（RLVR 后训练）、`diffusion`（多步去噪/CFG）、`train`（6 阶段训练饱和）、`parallel`（6D 并行推荐） | PyTorch 模块、LLM 预设、HF `config.json` |
+| `proofline plan <target>` | `--mode lora`（LoRA/QLoRA）、`grpo`（RLVR 后训练）、`diffusion`（多步去噪/CFG）、`train`（6 阶段训练饱和）、`parallel`（6D 并行推荐）、`fuse`（融合蓝图） | PyTorch 模块、LLM 预设、HF `config.json` |
+| `proofline blueprint <target> --input SHAPE` | 零 GPU 启发式融合蓝图规划器：2D SRAM Halo 分块、Min-Cut L2 粗尺度割边、FlashAttention/FlashDecoding（`Br, Bc, split_kv, GQA`）、Eval 静态缓存（`Cached 2D FFT`）、Mermaid 拓扑与 D2K L1/L2/L3 代理任务单 | 可追踪 PyTorch `nn.Module`（`file.py:Class`） |
 | `proofline lint-triton <fn>` | 上卡前静态审计 `@triton.jit` 核的 Roofline、SM 波次填充、SMEM 上限、2 的幂、原子操作与掩码 | `@triton.jit` 核函数（`file.py:kernel`） |
 | `proofline calibrate` | `--measure` 15 秒实机标定、`--inspect <json>` 核验、`--submit <json>` 生成社区脱敏提交片段 | 本地 CUDA / MPS / CPU |
-| `proofline mcp` | 零外部依赖的 JSON-RPC 2.0 stdio MCP 服务，向编码代理暴露 6 个零显存工具 | Claude Code、Codex、Cursor、Antigravity |
+| `proofline mcp` | 零外部依赖的 JSON-RPC 2.0 stdio MCP 服务，向编码代理暴露 7 个零显存诊断与蓝图工具 | Claude Code、Codex、Cursor、Antigravity |
+
+融合蓝图运行示例：
+
+```bash
+proofline blueprint examples/quickstart_models.py:transformer_block --input 1,256,512 --gpu rtx5090_measured
+```
 
 纯标准库多格式前端无需额外依赖包：
 - **HuggingFace `config.json` 与 `safetensors`**（`load_hf_config`、`inspect_safetensors_header`）：零权重加载读取本地 `config.json`、模型目录、本地 HF 缓存或远程仓库（`--online`），以及 `.safetensors` / `.index.json` 头信息，覆盖 Dense/GQA、**MLA**（DeepSeek-V2/V3/R1、Kimi-K2）、**混合 Dense+MoE**（`first_k_dense_replace`、`moe_layer_freq`）、**滑窗注意力**（Gemma 2/3、Mistral）、混合 SSM/DeltaNet 与 **多模态 VLM**（`vision_config` + `text_config`）。
@@ -178,7 +185,8 @@ proofline calibrate --submit profiles/my-gpu.json
 
 - **零 GPU GitHub Actions PR 性能回归门禁**（[`.github/actions/proofline-gate/action.yml`](.github/actions/proofline-gate/action.yml)）：在免费 CPU runner 上几秒跑完基线与候选分支对比，自动输出 Markdown 表格至 `$GITHUB_STEP_SUMMARY`，延迟下界退化超过 `max-regression-pct` 即返回非零退出码。
 - **单文件离线交互式 HTML 报告（`--html report.html`）**：零外部 CDN 依赖，内嵌对数坐标 Roofline 散点图（悬停/点击算子查看 FLOPs、访存与算术强度）、优化瀑布图、启动命令块与硬件/对比表。
-- **内置编码代理 MCP Server（`proofline mcp`）**：零依赖 JSON-RPC 2.0 stdio 服务，向编码代理暴露 `proofline_check`、`proofline_fit`、`proofline_diff`、`proofline_advise`、`proofline_plan`、`proofline_lint_triton` 6 个工具。
+- **内置编码代理 MCP Server（`proofline mcp`）**：零依赖 JSON-RPC 2.0 stdio 服务，向编码代理暴露 `proofline_check`、`proofline_fit`、`proofline_diff`、`proofline_advise`、`proofline_plan`、`proofline_lint_triton` 与 `proofline_blueprint` 7 个工具。
+- **零 GPU 融合蓝图规划器（`proofline blueprint`、`plan_fusion_blueprint`）**：自动把可追踪 PyTorch 计算图划分为启发式融合蓝图，输出 SM 资源合约（SMEM + 寄存器压力与 Occupancy 护栏）、2D 重叠 SRAM Halo 分块（识别循环步 `k=0..3` 寄存器复用）、Min-Cut 粗尺度 L2 驻留割边（自动将 `BilinearUp` 融进下游消费核）、`eval, no_grad` 静态权重缓存（`Cached 2D FFT`）以及 **Online-Softmax FlashAttention / Split-KV FlashDecoding + GQA** 分块方案（`Br, Bc, split_kv` 及 `causal/softcap/bias` 在线融合），直接产出 Mermaid 流程图与 D2K-Bench L1/L2/L3 写核任务单。
 - **TorchInductor 融合断层对比与 `@triton.jit` 静态体检**：`analyze_inductor_gap` 解析 TorchInductor `output_code.py` 与规范最优图 $G^*$ 对拍额外核启动与中间 HBM 溢写；`proofline lint-triton` 在上卡前静态检查 SM 波次填充率、SMEM 超限、非 2 次幂 `BLOCK_*`、全局原子操作与缺掩码加载。
 
 ## 微架构约束、多精度改图、优化瀑布与多卡并行

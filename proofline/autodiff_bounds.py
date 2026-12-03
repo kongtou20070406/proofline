@@ -17,7 +17,7 @@ from __future__ import annotations
 import copy
 import math
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Sequence
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -81,14 +81,13 @@ def _hong_kung_gemm_io(
     compulsory_q: float,
     sm_sram_bytes: float,
 ) -> float:
-    """Loomis-Whitney / Hong-Kung tiled GEMM lower bound Q >= W*b / sqrt(M/b)."""
+    """Loomis-Whitney / Hong-Kung classical GEMM I/O lower bound: Q >= sqrt(2)*B*M*N*K*b / sqrt(M_fast/b)."""
     if m <= 0 or n <= 0 or k <= 0 or batch <= 0:
         return float(compulsory_q)
     work_elems = float(batch) * float(m) * float(n) * float(k)
-    tile_elems = max(sm_sram_bytes / max(b_elem, 1), 1.0)
-    # 2 * M*N*K ops with 3 tiles of sqrt(M_fast / 3) reuse factor
-    tile_side = max(math.sqrt(tile_elems / 3.0), 1.0)
-    q_hk = 2.0 * work_elems * float(b_elem) / tile_side
+    tile_elems = max(float(sm_sram_bytes) / max(float(b_elem), 1.0), 1.0)
+    # Exact cold-start Loomis-Whitney segment bound (a+b+c <= 2S+L -> Q_words >= sqrt(2)*B*M*N*K / sqrt(S))
+    q_hk = math.sqrt(2.0) * work_elems * float(b_elem) / math.sqrt(tile_elems)
     return max(float(compulsory_q), q_hk)
 
 
@@ -139,9 +138,28 @@ class _DAGTraceMeter(TorchDispatchMode):
         self.ext_inputs_bytes: dict[int, int] = {}
         self.param_roots: dict[int, int] = {}
         self.param_root_ids: set[int] = set()
+        self._buffer_root_ids: set[int] = set()
+        self._param_requires_grad: set[int] = set()
+        self._tensor_carries_grad: dict[int, bool] = {}
+        self._tensor_trainable_param: dict[int, bool] = {}
+        self._root_latest_writer: dict[int, tuple[int, int]] = {}
+        self._root_readers_since_write: dict[int, list[int]] = {}
+        self._mutated_external_roots: set[int] = set()
+        self._causal_mask_roots: set[int] = set()
+        self._causal_mask_nodes: set[int] = set()
+        self._mask_provenance: dict[int, dict[str, Any] | None] = {}
+        self._mask_node_provenance: dict[int, dict[str, Any]] = {}
+        self._const_fill_val: dict[int, Any] = {}
+        self._arange_roots: set[int] = set()
+        self._tensor_view_mutated: dict[int, bool] = {}
+        self._gqa_expand_pending: dict[int, tuple[int, int, int]] = {}
+        self._gqa_source: dict[int, tuple[int, int, int | None]] = {}
         self.model_input_roots: set[int] = set()
         self.final_outputs_bytes: int = 0
         self.final_stage_out_bytes: int = 0
+        self.output_node_ids: list[int] = []
+        self.mutated_external_node_ids: list[int] = []
+        self.model_outputs: list[dict[str, Any]] = []
 
         # Unified stage-fused & per-op summary (eliminates separate CostMeter pass)
         self.rec: dict[str, dict[str, int]] = {}
@@ -189,6 +207,8 @@ class _DAGTraceMeter(TorchDispatchMode):
             nb = torch_meter._tensor_nbytes(t)
             self._tinfo[tid] = (tid, None, None, nb, False, True)
             self._init_view_meta(t, tid, nb)
+            self._tensor_carries_grad[tid] = bool(self.input_requires_grad)
+            self._tensor_trainable_param[tid] = False
             self.model_input_roots.add(tid)
             self.ext_inputs_bytes[tid] = nb
 
@@ -201,12 +221,19 @@ class _DAGTraceMeter(TorchDispatchMode):
             self._live_tensors.append(p)
             nb = torch_meter._tensor_nbytes(p)
             is_p = isinstance(p, torch.nn.Parameter)
+            p_req_grad = bool(is_p and getattr(p, "requires_grad", False))
             self._tinfo[tid] = (tid, None, None, nb, is_p, False)
             self._init_view_meta(p, tid, nb)
+            self._tensor_trainable_param[tid] = p_req_grad
+            self._tensor_carries_grad[tid] = p_req_grad
             if is_p:
                 self.param_roots[tid] = nb
                 self.param_root_ids.add(tid)
+                if p_req_grad:
+                    self._param_requires_grad.add(tid)
                 tot += nb
+            else:
+                self._buffer_root_ids.add(tid)
         return float(tot)
 
     def register_parameters(self, model: torch.nn.Module) -> None:
@@ -216,13 +243,92 @@ class _DAGTraceMeter(TorchDispatchMode):
         tid = id(t)
         info = self._tinfo.get(tid)
         if info is not None:
+            w = self._root_latest_writer.get(info[0])
+            if w is not None and (info[1] != w[0] or info[2] != w[1]):
+                return (info[0], w[0], w[1], info[3], info[4], info[5])
             return info
         self._live_tensors.append(t)
         nb = torch_meter._tensor_nbytes(t)
         info = (tid, None, None, nb, False, False)
         self._tinfo[tid] = info
         self._init_view_meta(t, tid, nb)
+        self._tensor_carries_grad[tid] = False
+        self._tensor_trainable_param[tid] = False
         return info
+
+    def _collect_operand_attrs(
+        self,
+        in_tensors: Sequence[torch.Tensor],
+        in_infos: Sequence[tuple[int, int | None, int | None, int, bool, bool]],
+    ) -> dict[str, Any]:
+        ext_inputs: list[dict[str, Any]] = []
+        seen_ext: set[tuple[Any, ...]] = set()
+        input_parents: list[int | None] = []
+        act_shapes: list[tuple[int, ...]] = []
+        param_roots_list: list[int] = []
+        param_root_bytes: dict[int, int] = {}
+        first_act_root: int | None = None
+        first_act_sig: tuple[Any, ...] | None = None
+        has_trainable_param = False
+        any_act_carries_grad = False
+        gqa_hits: list[tuple[int, int, int, int | None]] = []
+        operand_view_mutated: list[bool] = []
+
+        for idx_i, (root_id, p_nid, _, nb, is_p, is_min) in enumerate(in_infos):
+            t_in = in_tensors[idx_i] if idx_i < len(in_tensors) else None
+            tid = id(t_in) if t_in is not None else -1
+            operand_view_mutated.append(bool(tid != -1 and self._tensor_view_mutated.get(tid, False)))
+            b_rng = self._tensor_range.get(tid) if t_in is not None else None
+            v_sig = self._tensor_view_sig.get(tid) if t_in is not None else None
+            input_parents.append(p_nid)
+            if is_p:
+                param_roots_list.append(root_id)
+                param_root_bytes[root_id] = max(param_root_bytes.get(root_id, 0), int(nb))
+                if tid != -1 and self._tensor_trainable_param.get(tid, root_id in self._param_requires_grad):
+                    has_trainable_param = True
+            else:
+                if t_in is not None:
+                    act_shapes.append(tuple(int(s) for s in t_in.shape))
+                if first_act_root is None:
+                    first_act_root = root_id
+                    first_act_sig = (root_id, b_rng, v_sig)
+                if tid != -1 and self._tensor_carries_grad.get(tid, False):
+                    any_act_carries_grad = True
+                if p_nid is None:
+                    ek = (root_id, b_rng, v_sig)
+                    if ek not in seen_ext:
+                        seen_ext.add(ek)
+                        ext_inputs.append(
+                            {
+                                "root_id": root_id,
+                                "bytes": int(nb),
+                                "shape": tuple(int(s) for s in t_in.shape) if t_in is not None else (),
+                                "is_model_input": bool(is_min),
+                                "byte_range": b_rng,
+                                "view_sig": v_sig,
+                            }
+                        )
+            if tid != -1:
+                gs = self._gqa_source.get(tid)
+                if gs is not None:
+                    gqa_hits.append((idx_i, gs[0], gs[1], gs[2]))
+                elif tid in self._gqa_expand_pending:
+                    gp = self._gqa_expand_pending[tid]
+                    gqa_hits.append((idx_i, gp[0], gp[1], None))
+
+        return {
+            "input_parents": tuple(input_parents),
+            "external_inputs": ext_inputs,
+            "input_act_shapes": tuple(act_shapes),
+            "input_root_id": first_act_root,
+            "input_root_sig": first_act_sig,
+            "param_root_ids": tuple(param_roots_list),
+            "param_root_bytes": param_root_bytes,
+            "has_trainable_param": has_trainable_param,
+            "any_act_carries_grad": any_act_carries_grad,
+            "gqa_hits": gqa_hits,
+            "operand_view_mutated": tuple(operand_view_mutated),
+        }
 
     def _record_stage_read(
         self,
@@ -276,33 +382,87 @@ class _DAGTraceMeter(TorchDispatchMode):
         return sid
 
     def finalize_outputs(self, out: Any) -> float:
-        seen_dag: set[int] = set()
+        seen_dag_intervals: dict[int, list[tuple[int, int]]] = {}
+        seen_dag_fallback: dict[int, int] = {}
         seen_stage: dict[int, int] = {}
-        tot_dag = 0
+        out_nids: list[int] = []
+        seen_out_nids: set[int] = set()
+        model_outs: list[dict[str, Any]] = []
+        tot_untracked_dag = 0
         tot_stage = 0
         for t in torch_meter._iter_tensors(out):
-            info = self._tinfo.get(id(t))
-            if info is None:
-                nb = torch_meter._tensor_nbytes(t)
-                tot_dag += nb
+            tid = id(t)
+            nb_t = torch_meter._tensor_nbytes(t)
+            if tid not in self._tinfo:
+                tot_untracked_dag += nb_t
                 if self.stage_flops:
-                    tot_stage += nb
+                    tot_stage += nb_t
+                model_outs.append(
+                    {
+                        "node_id": None,
+                        "root_id": tid,
+                        "bytes": nb_t,
+                        "shape": tuple(int(s) for s in t.shape),
+                        "is_model_input": False,
+                    }
+                )
                 continue
-            root_id, _, p_sid, nb, _, _ = info
-            if root_id not in seen_dag:
-                seen_dag.add(root_id)
-                tot_dag += nb
+            root_id, p_nid, p_sid, nb, _, is_min = self._get_info(t)
+            max_nb = self._root_bytes.get(root_id, max(nb, nb_t))
+            b_rng = self._tensor_range.get(tid)
+            if b_rng is not None:
+                prev_ivs = seen_dag_intervals.get(root_id, [])
+                seen_dag_intervals[root_id] = torch_meter._merge_byte_intervals(
+                    [*prev_ivs, (max(0, b_rng[0]), min(max_nb, b_rng[1]))]
+                )
+            else:
+                seen_dag_fallback[root_id] = min(max_nb, max(seen_dag_fallback.get(root_id, 0), nb))
+            if p_nid is not None and p_nid not in seen_out_nids:
+                seen_out_nids.add(p_nid)
+                out_nids.append(p_nid)
+            model_outs.append(
+                {
+                    "node_id": p_nid,
+                    "root_id": root_id,
+                    "bytes": int(nb),
+                    "shape": tuple(int(s) for s in t.shape),
+                    "is_model_input": bool(is_min),
+                }
+            )
             if p_sid is None:
                 continue
-            max_nb = self._root_bytes.get(root_id, nb)
             prev_f = seen_stage.get(root_id, 0)
-            new_f = min(max_nb, prev_f + nb)
+            if b_rng is not None:
+                cov = min(max_nb, sum(e - s for s, e in seen_dag_intervals.get(root_id, [])))
+                new_f = max(prev_f, cov)
+            else:
+                new_f = min(max_nb, max(prev_f, nb))
             tot_stage += max(0, new_f - prev_f)
             seen_stage[root_id] = new_f
             prev_w = self._stage_escaped[p_sid].get(root_id, 0)
             self._stage_escaped[p_sid][root_id] = max(prev_w, new_f)
+
+        tot_dag = tot_untracked_dag
+        all_rids = set(seen_dag_intervals.keys()) | set(seen_dag_fallback.keys())
+        for rid in all_rids:
+            max_nb = self._root_bytes.get(rid, 0)
+            iv_cov = sum(e - s for s, e in seen_dag_intervals.get(rid, []))
+            fb_cov = seen_dag_fallback.get(rid, 0)
+            cov = max(iv_cov, fb_cov)
+            tot_dag += min(max_nb, cov) if max_nb > 0 else cov
+
         self.final_outputs_bytes = tot_dag
         self.final_stage_out_bytes = tot_stage
+        self.output_node_ids = out_nids
+        mut_nids: list[int] = []
+        seen_mut: set[int] = set()
+        for mroot in self._mutated_external_roots:
+            w = self._root_latest_writer.get(mroot)
+            if w is not None and w[0] not in seen_mut:
+                seen_mut.add(w[0])
+                mut_nids.append(w[0])
+        self.mutated_external_node_ids = mut_nids
+        self.model_outputs = model_outs
         return float(tot_dag)
 
     def stages(self) -> list[tuple[float, int]]:
@@ -407,10 +567,15 @@ class _DAGTraceMeter(TorchDispatchMode):
             self.n_views += 1
             if in_infos:
                 root_id, p_nid, p_sid, _, is_p, is_min = in_infos[0]
+                in0_id = id(in_tensors[0]) if in_tensors else -1
+                cg0 = self._tensor_carries_grad.get(in0_id, False)
+                tp0 = self._tensor_trainable_param.get(in0_id, False)
                 for ot in out_tensors:
                     oid = id(ot)
                     self._live_tensors.append(ot)
                     self._tinfo[oid] = (root_id, p_nid, p_sid, torch_meter._tensor_nbytes(ot), is_p, is_min)
+                    self._tensor_carries_grad[oid] = cg0
+                    self._tensor_trainable_param[oid] = tp0
             return
 
         q_read_raw = int(cost.bytes_read) if cost.bytes_read is not None else sum(torch_meter._tensor_nbytes(t) for t in in_tensors)
@@ -424,10 +589,10 @@ class _DAGTraceMeter(TorchDispatchMode):
         sid = self._new_stage(cost.kind, serial_steps=cost.serial_steps, bwd_ratio=float(cost.bwd_dx_ratio + cost.bwd_dw_ratio))
         self.stage_flops[sid] = float(cost.flops_fwd)
 
+        op_meta = self._collect_operand_attrs(in_tensors, in_infos)
         in_bytes_dedup: dict[int, int] = {}
         parent_ids: list[int] = []
         has_param = False
-        depends_only_on_raw_input = True
         any_act_input = False
 
         for idx_in, (root_id, p_nid, p_sid, nb, is_p, is_min) in enumerate(in_infos):
@@ -438,8 +603,6 @@ class _DAGTraceMeter(TorchDispatchMode):
                 has_param = True
             else:
                 any_act_input = True
-                if not is_min:
-                    depends_only_on_raw_input = False
             t_in = in_tensors[idx_in] if idx_in < len(in_tensors) else None
             b_rng = self._tensor_range.get(id(t_in)) if t_in is not None else None
             v_sig = self._tensor_view_sig.get(id(t_in)) if t_in is not None else None
@@ -469,8 +632,8 @@ class _DAGTraceMeter(TorchDispatchMode):
         else:
             q_hk_fwd = q_fwd
 
-        req_grad_in = self.input_requires_grad or (any_act_input and not depends_only_on_raw_input)
-        req_grad_param = has_param
+        req_grad_in = bool(op_meta["any_act_carries_grad"])
+        req_grad_param = bool(op_meta["has_trainable_param"])
         w_bwd_dx = float(cost.bwd_dx_ratio) * w_fwd if req_grad_in else 0.0
         w_bwd_dw = float(cost.bwd_dw_ratio) * w_fwd if req_grad_param else 0.0
         q_hk_bwd = (q_hk_fwd if req_grad_in else 0.0) + (q_hk_fwd if req_grad_param else 0.0)
@@ -490,13 +653,66 @@ class _DAGTraceMeter(TorchDispatchMode):
         }
         if cost.extra_attrs:
             node_attrs.update(cost.extra_attrs)
-        act_in_roots = [root_id for root_id, _, _, _, is_p, _ in in_infos if not is_p]
-        if act_in_roots:
-            node_attrs["input_root_id"] = act_in_roots[0]
+        if op_meta["input_root_id"] is not None:
+            node_attrs["input_root_id"] = op_meta["input_root_id"]
+            node_attrs["input_root_sig"] = op_meta["input_root_sig"]
+        node_attrs["input_parents"] = op_meta["input_parents"]
+        node_attrs["operand_view_mutated"] = op_meta["operand_view_mutated"]
+        node_attrs["external_inputs"] = op_meta["external_inputs"]
+        node_attrs["input_act_shapes"] = op_meta["input_act_shapes"]
+        node_attrs["param_root_ids"] = op_meta["param_root_ids"]
+        node_attrs["param_root_bytes"] = op_meta["param_root_bytes"]
+        node_attrs["act_in_bytes"] = float(sum(nb for _, _, _, nb, is_p, _ in in_infos if not is_p))
+        node_attrs["param_bytes"] = float(sum(nb for _, _, _, nb, is_p, _ in in_infos if is_p))
+        node_attrs["out_bytes"] = float(sum(torch_meter._tensor_nbytes(ot) for ot in out_tensors))
+        node_attrs["eval_param_only"] = bool(has_param and not any_act_input)
+        node_attrs["has_external_input"] = bool(op_meta["external_inputs"])
+        node_attrs["in_shapes"] = tuple(tuple(int(s) for s in t.shape) for t in in_tensors[:4])
+        if out_tensors:
+            node_attrs["out_shape"] = tuple(int(s) for s in out_tensors[0].shape)
+        if cost.kind == "sdpa" and len(in_tensors) >= 2:
+            qt, kt = in_tensors[0], in_tensors[1]
+            vt = in_tensors[2] if len(in_tensors) >= 3 else kt
+            if qt.dim() >= 2 and kt.dim() >= 2:
+                b_h_c = torch_meter._prod(qt.shape[:-2])
+                kv_tot_c = torch_meter._prod(kt.shape[:-2])
+                h_q_c = int(qt.shape[-3]) if qt.dim() >= 4 else int(b_h_c)
+                h_kv_c = int(kt.shape[-3]) if kt.dim() >= 4 else (int(kv_tot_c) if kt.dim() >= 3 else int(h_q_c))
+                batch_c = torch_meter._prod(qt.shape[:-3]) if qt.dim() >= 4 else 1
+                sdpa_defaults = {
+                    "batch": int(batch_c),
+                    "b_heads": int(b_h_c),
+                    "kv_heads_total": int(kv_tot_c),
+                    "h_q": h_q_c,
+                    "h_kv": h_kv_c,
+                    "n_q": int(qt.shape[-2]),
+                    "n_kv": int(kt.shape[-2]),
+                    "d_head": int(qt.shape[-1]),
+                    "d_qk": int(qt.shape[-1]),
+                    "d_v": int(vt.shape[-1]) if vt.dim() >= 1 else int(qt.shape[-1]),
+                    "has_attn_mask": False,
+                    "attn_mask_bytes": 0,
+                    "is_causal": False,
+                    "dropout_p": 0.0,
+                    "scale": None,
+                }
+                for sk, sv in sdpa_defaults.items():
+                    node_attrs.setdefault(sk, sv)
+            if op_meta["gqa_hits"]:
+                k_hits = [h for h in op_meta["gqa_hits"] if h[0] == 1]
+                v_hits = [h for h in op_meta["gqa_hits"] if h[0] == 2]
+                if k_hits and v_hits and k_hits[0][1] == v_hits[0][1] and k_hits[0][2] == v_hits[0][2]:
+                    node_attrs["inferred_h_kv"] = k_hits[0][1]
+                    node_attrs["gqa_group_inferred"] = k_hits[0][2]
+                    node_attrs["gqa_expand_node_ids"] = sorted(
+                        {h[3] for h in (*k_hits, *v_hits) if h[3] is not None}
+                    )
         if cost.unit_flops is not None:
             node_attrs["unit_flops"] = dict(cost.unit_flops)
 
         nid = len(self.nodes)
+        for root_id, _, _, _, _, _ in in_infos:
+            self._root_readers_since_write.setdefault(root_id, []).append(nid)
         self.nodes.append(
             OpNode(
                 id=nid,
@@ -520,6 +736,7 @@ class _DAGTraceMeter(TorchDispatchMode):
                 attrs=node_attrs,
             )
         )
+        out_carries_grad = bool(req_grad_in or req_grad_param)
         for idx_o, ot in enumerate(out_tensors):
             oid = id(ot)
             self._live_tensors.append(ot)
@@ -527,6 +744,19 @@ class _DAGTraceMeter(TorchDispatchMode):
             self._tinfo[oid] = (oid, nid, sid, nb_o, False, False)
             self._tensor_range[oid] = (0, nb_o)
             self._root_bytes[oid] = nb_o
+            self._root_latest_writer[oid] = (nid, sid)
+            self._root_readers_since_write[oid] = []
+            self._tensor_carries_grad[oid] = out_carries_grad
+            self._tensor_trainable_param[oid] = False
+            try:
+                self._tensor_view_sig[oid] = (
+                    0,
+                    tuple(int(s) for s in ot.shape),
+                    tuple(int(s) for s in ot.stride()),
+                    int(ot.element_size()),
+                )
+            except Exception:
+                self._tensor_view_sig[oid] = (0, tuple(int(s) for s in ot.shape), (), int(ot.element_size()))
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}
@@ -534,7 +764,7 @@ class _DAGTraceMeter(TorchDispatchMode):
             return func(*args, **kwargs)
         fname = str(func)
         short = torch_meter._short_op_name(fname)
-        if short == "_linalg_check_errors":
+        if short in ("_linalg_check_errors", "_local_scalar_dense"):
             self.host_sync_ops[short] = self.host_sync_ops.get(short, 0) + 1
         out, handled_custom = torch_meter._dispatch_or_auto_synthesize(self, func, fname, short, args, kwargs)
         if handled_custom:
@@ -555,12 +785,91 @@ class _DAGTraceMeter(TorchDispatchMode):
             if in_infos:
                 root_id, p_nid, p_sid, _, is_p, is_min = in_infos[0]
                 base_max = self._root_bytes.get(root_id, 0)
+                in0 = in_tensors[0] if in_tensors else None
+                in0_id = id(in0) if in0 is not None else -1
+                cg0 = False if short == "detach" else self._tensor_carries_grad.get(in0_id, False)
+                tp0 = False if short == "detach" else self._tensor_trainable_param.get(in0_id, False)
+                in0_is_causal = root_id in self._causal_mask_roots or (p_nid is not None and p_nid in self._causal_mask_nodes)
+                if in0_id in self._mask_provenance:
+                    in0_mprov = self._mask_provenance[in0_id]
+                else:
+                    in0_mprov = (
+                        self._mask_provenance.get(root_id)
+                        or (self._mask_node_provenance.get(p_nid) if p_nid is not None else None)
+                    )
+                in0_cfill = self._const_fill_val.get(in0_id, self._const_fill_val.get(root_id))
+                in0_is_arange = in0_id in self._arange_roots or root_id in self._arange_roots
+                in0_view_mut = bool(self._tensor_view_mutated.get(in0_id, False))
+                in0_gqa_pend = self._gqa_expand_pending.get(in0_id)
+                in0_gqa_src = self._gqa_source.get(in0_id)
                 for ot in out_tensors:
                     oid = id(ot)
                     self._live_tensors.append(ot)
                     nb = torch_meter._tensor_nbytes(ot)
                     capped_nb = min(nb, base_max) if base_max else nb
                     self._tinfo[oid] = (root_id, p_nid, p_sid, capped_nb, is_p, is_min)
+                    self._tensor_carries_grad[oid] = cg0
+                    self._tensor_trainable_param[oid] = tp0
+
+                    # Classify whether this view preserves the exact last-2 (row, col) axis mapping
+                    preserves_last2 = False
+                    if in0 is not None:
+                        if short in ("alias", "detach", "contiguous"):
+                            preserves_last2 = True
+                        elif short == "unsqueeze" and in0.dim() >= 2 and ot.dim() == in0.dim() + 1:
+                            udim = int(args[1]) if len(args) > 1 and isinstance(args[1], int) else 0
+                            norm_u = udim % ot.dim()
+                            preserves_last2 = norm_u <= ot.dim() - 3
+                        elif short == "squeeze" and in0.dim() >= 2 and ot.dim() >= 2:
+                            preserves_last2 = (
+                                tuple(in0.shape[-2:]) == tuple(ot.shape[-2:])
+                                and torch_meter._prod(in0.shape[:-2]) == torch_meter._prod(ot.shape[:-2])
+                            )
+                        elif short in ("expand", "broadcast_to") and in0.dim() >= 2 and ot.dim() >= 2:
+                            preserves_last2 = tuple(in0.shape[-2:]) == tuple(ot.shape[-2:])
+                        elif short in ("view", "reshape", "_unsafe_view") and in0.dim() >= 2 and ot.dim() >= 2:
+                            preserves_last2 = (
+                                tuple(in0.shape[-2:]) == tuple(ot.shape[-2:])
+                                and torch_meter._prod(in0.shape[:-2]) == torch_meter._prod(ot.shape[:-2])
+                            )
+
+                    # Mask provenance is ALSO preserved by zero-start unit-step slices (e.g., mask[:T, :T])
+                    preserves_mask_orient = preserves_last2
+                    if not preserves_mask_orient and short == "slice" and in0 is not None and in0.dim() >= 2:
+                        s_start = args[2] if len(args) > 2 else 0
+                        s_step = args[4] if len(args) > 4 else 1
+                        if s_start in (None, 0) and s_step in (None, 1):
+                            preserves_mask_orient = True
+
+                    self._tensor_view_mutated[oid] = in0_view_mut or (not preserves_last2)
+                    if in0_is_causal and preserves_mask_orient:
+                        self._causal_mask_roots.add(oid)
+                    if in0_mprov is not None:
+                        self._mask_provenance[oid] = dict(in0_mprov) if preserves_mask_orient else None
+                    elif in0_id in self._mask_provenance:
+                        self._mask_provenance[oid] = None
+                    if in0_cfill is not None:
+                        self._const_fill_val[oid] = in0_cfill
+                    if in0_is_arange and short in ("unsqueeze", "squeeze", "view", "reshape", "_unsafe_view", "alias", "detach", "contiguous"):
+                        self._arange_roots.add(oid)
+                    # Track GQA head expansion through expand + reshape/view/transpose
+                    if short == "expand" and in0 is not None and in0.dim() == ot.dim() and ot.dim() >= 4:
+                        in_sh = tuple(int(s) for s in in0.shape)
+                        out_sh = tuple(int(s) for s in ot.shape)
+                        # Pattern A: (B, H_kv, 1, N, D) -> (B, H_kv, G, N, D)
+                        if ot.dim() >= 5 and in_sh[-3] == 1 and out_sh[-3] > 1 and in_sh[-4] >= 1:
+                            self._gqa_expand_pending[oid] = (in_sh[-4], out_sh[-3], ot.dim() - 3)
+                        # Pattern B: MQA (B, 1, N, D) -> (B, G, N, D)
+                        elif ot.dim() == 4 and in_sh[-3] == 1 and out_sh[-3] > 1:
+                            self._gqa_expand_pending[oid] = (1, out_sh[-3], 1)
+                    elif in0_gqa_pend is not None:
+                        orig_h_kv, g_fac, exp_ax = in0_gqa_pend
+                        if ot.dim() == 4 and int(ot.shape[-3]) == orig_h_kv * g_fac:
+                            self._gqa_source[oid] = (orig_h_kv, g_fac, None)
+                        else:
+                            self._gqa_expand_pending[oid] = (orig_h_kv, g_fac, exp_ax)
+                    if in0_gqa_src is not None:
+                        self._gqa_source[oid] = in0_gqa_src
                     try:
                         if in_tensors and self._tensor_range.get(id(in_tensors[0])) is not None and ot.is_contiguous():
                             off_b = int(ot.storage_offset()) * int(ot.element_size())
@@ -599,11 +908,11 @@ class _DAGTraceMeter(TorchDispatchMode):
         r["flops"] += int(flops_int)
         r["bytes"] += int(unfused_bytes)
 
+        op_meta = self._collect_operand_attrs(in_tensors, in_infos)
         in_bytes_dedup: dict[int, int] = {}
         parent_ids: list[int] = []
         producer_sids: list[int] = []
         has_param = False
-        depends_only_on_raw_input = True
         any_act_input = False
 
         for root_id, p_nid, p_sid, nb, is_p, is_min in in_infos:
@@ -616,8 +925,25 @@ class _DAGTraceMeter(TorchDispatchMode):
                 has_param = True
             else:
                 any_act_input = True
-                if not is_min:
-                    depends_only_on_raw_input = False
+
+        # In-place mutation detection (including through views!)
+        in_id_set = {id(t) for t in in_tensors}
+        is_inplace = bool(
+            (short.endswith("_") and not short.endswith("__"))
+            or any(id(ot) in in_id_set for ot in out_tensors)
+        )
+        mut_root: int | None = None
+        if is_inplace and in_infos:
+            mut_root = in_infos[0][0]
+            if (
+                mut_root in self.model_input_roots
+                or mut_root in self.param_root_ids
+                or mut_root in self._buffer_root_ids
+            ):
+                self._mutated_external_roots.add(mut_root)
+            for reader_nid in self._root_readers_since_write.get(mut_root, ()):
+                if reader_nid not in parent_ids:
+                    parent_ids.append(reader_nid)
 
         if kind == "pointwise" and producer_sids:
             sid = max(producer_sids)
@@ -637,8 +963,8 @@ class _DAGTraceMeter(TorchDispatchMode):
         q_in = sum(in_bytes_dedup.values())
         q_fwd = float(q_in + out_bytes)
 
-        req_grad_in = self.input_requires_grad or (any_act_input and not depends_only_on_raw_input)
-        req_grad_param = has_param
+        req_grad_in = bool(op_meta["any_act_carries_grad"])
+        req_grad_param = bool(op_meta["has_trainable_param"])
 
         q_hk_fwd = q_fwd
         q_hk_bwd = q_fwd
@@ -647,26 +973,366 @@ class _DAGTraceMeter(TorchDispatchMode):
         tau_fwd = 1.0
         tau_bwd = 1.0
         node_attrs: dict[str, Any] = {}
-        act_in_roots = [root_id for root_id, _, _, _, is_p, _ in in_infos if not is_p]
-        if act_in_roots:
-            node_attrs["input_root_id"] = act_in_roots[0]
+        if op_meta["input_root_id"] is not None:
+            node_attrs["input_root_id"] = op_meta["input_root_id"]
+            node_attrs["input_root_sig"] = op_meta["input_root_sig"]
+        node_attrs["input_parents"] = op_meta["input_parents"]
+        node_attrs["operand_view_mutated"] = op_meta["operand_view_mutated"]
+        node_attrs["external_inputs"] = op_meta["external_inputs"]
+        node_attrs["input_act_shapes"] = op_meta["input_act_shapes"]
+        node_attrs["param_root_ids"] = op_meta["param_root_ids"]
+        node_attrs["param_root_bytes"] = op_meta["param_root_bytes"]
         node_attrs["act_in_bytes"] = float(sum(nb for _, _, _, nb, is_p, _ in in_infos if not is_p))
         node_attrs["param_bytes"] = float(sum(nb for _, _, _, nb, is_p, _ in in_infos if is_p))
         node_attrs["out_bytes"] = float(out_bytes)
+        node_attrs["eval_param_only"] = bool(has_param and not any_act_input)
+        node_attrs["has_external_input"] = bool(op_meta["external_inputs"])
+        node_attrs["in_shapes"] = tuple(tuple(int(s) for s in t.shape) for t in in_tensors[:4])
+        if is_inplace:
+            node_attrs["is_inplace"] = True
+        if short == "_local_scalar_dense":
+            node_attrs["is_host_sync"] = True
+        if out_tensors:
+            node_attrs["out_shape"] = tuple(int(s) for s in out_tensors[0].shape)
         if any(t.is_complex() for t in in_tensors) or any(t.is_complex() for t in out_tensors):
             node_attrs["is_complex"] = True
 
+        # Softmax axis metadata
+        if "softmax" in short and in_tensors:
+            sm_ndim = int(in_tensors[0].dim())
+            sm_dim = kwargs.get("dim", args[1] if len(args) > 1 and isinstance(args[1], int) else -1)
+            sm_axis = (int(sm_dim) % sm_ndim) if sm_ndim > 0 else 0
+            node_attrs["softmax_dim"] = int(sm_dim)
+            node_attrs["softmax_axis"] = int(sm_axis)
+            node_attrs["softmax_ndim"] = sm_ndim
+            node_attrs["is_last_dim"] = bool(sm_ndim > 0 and sm_axis == sm_ndim - 1)
+
+        # Reduction / Norm axis metadata
+        if short in (
+            "sum", "mean", "amax", "amin", "prod", "var", "std", "var_mean", "std_mean",
+            "norm", "linalg_vector_norm", "argmax", "argmin", "cumsum", "cumprod",
+        ) and in_tensors:
+            r_ndim = int(in_tensors[0].dim())
+            dim_arg = kwargs.get("dim", args[1] if len(args) > 1 and isinstance(args[1], (int, tuple, list)) else None)
+            if dim_arg is None or (isinstance(dim_arg, (tuple, list)) and len(dim_arg) == 0):
+                r_dims = tuple(range(r_ndim))
+            elif isinstance(dim_arg, int):
+                r_dims = (int(dim_arg) % max(1, r_ndim),) if r_ndim > 0 else ()
+            else:
+                r_dims = tuple(sorted({int(d) % max(1, r_ndim) for d in dim_arg})) if r_ndim > 0 else ()
+            node_attrs["reduce_dims"] = r_dims
+            node_attrs["reduce_ndim"] = r_ndim
+        elif short == "native_group_norm":
+            if len(args) > 6 and isinstance(args[6], int):
+                node_attrs["num_groups"] = int(args[6])
+            elif "group" in kwargs:
+                node_attrs["num_groups"] = int(kwargs["group"])
+        elif short in ("native_layer_norm", "rms_norm"):
+            nsh = kwargs.get("normalized_shape", args[1] if len(args) > 1 else ())
+            if isinstance(nsh, (tuple, list)):
+                node_attrs["normalized_shape_len"] = len(nsh)
+        elif short == "native_batch_norm" and len(args) > 5:
+            node_attrs["bn_training"] = bool(args[5])
+
+        # Record captured Python scalar arguments (used for attention scale/softcap & eval-cache invalidation!)
+        scalar_args: list[float | int] = []
+        for a_item in args:
+            if isinstance(a_item, (int, float)) and not isinstance(a_item, bool):
+                scalar_args.append(a_item)
+        for k_item, v_item in kwargs.items():
+            if k_item in ("alpha", "beta", "value", "other", "min", "max", "diagonal") and isinstance(v_item, (int, float)) and not isinstance(v_item, bool):
+                scalar_args.append(v_item)
+        if scalar_args:
+            node_attrs["scalar_args"] = tuple(scalar_args)
+            if short in ("mul", "div", "true_divide", "add", "sub", "rsub") and len(in_tensors) == 1:
+                node_attrs["scalar_val"] = float(scalar_args[0])
+        elif short in ("mul", "div", "true_divide", "add", "sub", "rsub") and len(in_tensors) == 2:
+            for t_s in in_tensors:
+                if t_s.ndim == 0 and id(t_s) in self._const_fill_val:
+                    sv_c = float(self._const_fill_val[id(t_s)])
+                    node_attrs["scalar_val"] = sv_c
+                    node_attrs["scalar_args"] = (sv_c,)
+                    break
+
+        # Track constant-fill tensors and structured triangular mask provenance (orientation, diagonal, polarity, fill)
+        def _is_neginf_val(v: Any) -> bool:
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                return False
+            return float(v) == float("-inf")
+
+        def _get_mprov(t_obj: Any, info_t: tuple[Any, ...] | None = None) -> dict[str, Any] | None:
+            if not torch.is_tensor(t_obj):
+                return None
+            tid_m = id(t_obj)
+            if tid_m in self._mask_provenance:
+                return self._mask_provenance[tid_m]
+            if info_t is not None:
+                if info_t[0] in self._mask_provenance:
+                    return self._mask_provenance[info_t[0]]
+                if info_t[1] is not None:
+                    return self._mask_node_provenance.get(info_t[1])
+            return None
+
+        out_cfill: Any = None
+        if short in ("ones", "ones_like"):
+            out_cfill = 1.0
+        elif short in ("zeros", "zeros_like"):
+            out_cfill = 0.0
+        elif short in ("full", "full_like"):
+            fv = kwargs.get("fill_value", args[1] if len(args) > 1 else None)
+            if isinstance(fv, (int, float, bool)):
+                out_cfill = float(fv) if not isinstance(fv, bool) else (1.0 if fv else 0.0)
+        elif short == "scalar_tensor":
+            fv = args[0] if args else None
+            if isinstance(fv, (int, float, bool)):
+                out_cfill = float(fv) if not isinstance(fv, bool) else (1.0 if fv else 0.0)
+        elif short in ("to", "_to_copy", "type_as", "clone") and in_tensors:
+            in0_fv = self._const_fill_val.get(id(in_tensors[0]))
+            if in0_fv is not None:
+                out_cfill = in0_fv
+
+        out_mprov: dict[str, Any] | None = None
+        is_tri_mask_op = short in ("triu", "tril", "triu_", "tril_")
+        if is_tri_mask_op:
+            diag = int(kwargs.get("diagonal", args[1] if len(args) > 1 and isinstance(args[1], int) else 0))
+            base_v = self._const_fill_val.get(id(in_tensors[0])) if in_tensors else None
+            if short in ("triu", "triu_"):
+                if diag == 1 and _is_neginf_val(base_v):
+                    out_mprov = {"kind": "upper_strict_neginf", "diag": 1, "base_fill": float(base_v)}
+                elif diag == 1 and base_v is not None and base_v != 0:
+                    out_mprov = {"kind": "upper_strict", "diag": 1, "base_fill": base_v}
+                else:
+                    out_mprov = {"kind": "triu", "diag": diag, "base_fill": base_v}
+            else:
+                if diag == 0 and base_v is not None and base_v != 0:
+                    out_mprov = {"kind": "lower_incl", "diag": 0, "base_fill": base_v}
+                else:
+                    out_mprov = {"kind": "tril", "diag": diag, "base_fill": base_v}
+        elif short in ("lt", "le", "gt", "ge") and len(in_tensors) >= 2:
+            a0_ar = id(in_tensors[0]) in self._arange_roots or in_infos[0][0] in self._arange_roots
+            a1_ar = id(in_tensors[1]) in self._arange_roots or in_infos[1][0] in self._arange_roots
+            if a0_ar and a1_ar and in_tensors[0].dim() >= 2 and in_tensors[1].dim() >= 2:
+                sh0, sh1 = in_tensors[0].shape, in_tensors[1].shape
+                row_vs_col = int(sh0[-1]) == 1 and int(sh1[-2]) == 1
+                col_vs_row = int(sh0[-2]) == 1 and int(sh1[-1]) == 1
+                if row_vs_col:
+                    kmap = {"lt": ("upper_strict", 1), "ge": ("lower_incl", 0), "gt": ("lower_strict", -1), "le": ("upper_incl", 0)}
+                    mk, md = kmap[short]
+                    out_mprov = {"kind": mk, "diag": md, "base_fill": 1.0}
+                    is_tri_mask_op = True
+                elif col_vs_row:
+                    kmap = {"gt": ("upper_strict", 1), "le": ("lower_incl", 0), "lt": ("lower_strict", -1), "ge": ("upper_incl", 0)}
+                    mk, md = kmap[short]
+                    out_mprov = {"kind": mk, "diag": md, "base_fill": 1.0}
+                    is_tri_mask_op = True
+        elif short in ("logical_not", "bitwise_not") and in_tensors:
+            mp0 = _get_mprov(in_tensors[0], in_infos[0])
+            if mp0 is not None:
+                flip_map = {
+                    "upper_strict": ("lower_incl", 0),
+                    "lower_incl": ("upper_strict", 1),
+                    "upper_incl": ("lower_strict", -1),
+                    "lower_strict": ("upper_incl", 0),
+                }
+                if mp0.get("kind") in flip_map:
+                    fk, fd = flip_map[mp0["kind"]]
+                    out_mprov = {"kind": fk, "diag": fd, "base_fill": 1.0}
+        elif short in ("eq", "ne") and len(in_tensors) == 1:
+            mp0 = _get_mprov(in_tensors[0], in_infos[0])
+            cmp_val = args[1] if len(args) > 1 else None
+            if (
+                mp0 is not None
+                and mp0.get("base_fill") in (1, 1.0, True)
+                and isinstance(cmp_val, (bool, int, float))
+                and cmp_val in (False, True, 0, 1, 0.0, 1.0)
+            ):
+                is_zero = (cmp_val is False) or (cmp_val == 0)
+                is_one = (cmp_val is True) or (cmp_val == 1)
+                want_flip = (short == "eq" and is_zero) or (short == "ne" and is_one)
+                want_keep = (short == "eq" and is_one) or (short == "ne" and is_zero)
+                if want_flip:
+                    flip_map = {"upper_strict": ("lower_incl", 0), "lower_incl": ("upper_strict", 1)}
+                    if mp0.get("kind") in flip_map:
+                        fk, fd = flip_map[mp0["kind"]]
+                        out_mprov = {"kind": fk, "diag": fd, "base_fill": 1.0}
+                elif want_keep:
+                    out_mprov = dict(mp0)
+        elif short in ("to", "_to_copy", "type_as", "clone") and in_tensors:
+            mp0 = _get_mprov(in_tensors[0], in_infos[0])
+            if mp0 is not None:
+                out_mprov = dict(mp0)
+
+        if out_mprov is not None:
+            node_attrs["mask_provenance"] = dict(out_mprov)
+            if out_mprov.get("kind") in ("upper_strict", "upper_strict_neginf"):
+                node_attrs["is_triangular_mask"] = True
+
+        # Verify exact causal mask polarity, exact spatial shape match (no [1,N]->[N,N] broadcast!), & exact -inf fill
+        is_verified_causal_op = False
+        if short in ("masked_fill", "masked_fill_") and len(args) >= 3 and torch.is_tensor(args[0]) and torch.is_tensor(args[1]):
+            scores_t, mask_t = args[0], args[1]
+            mp_m = _get_mprov(mask_t, in_infos[1] if len(in_infos) > 1 else None)
+            fv = args[2]
+            if torch.is_tensor(fv):
+                fv = self._const_fill_val.get(id(fv))
+            if isinstance(fv, (int, float, bool)):
+                node_attrs["mask_fill_val"] = fv
+            shape_ok = (
+                scores_t.dim() >= 2
+                and mask_t.dim() >= 2
+                and tuple(int(s) for s in mask_t.shape[-2:]) == tuple(int(s) for s in scores_t.shape[-2:])
+            )
+            if shape_ok and mp_m is not None and mp_m.get("kind") == "upper_strict" and _is_neginf_val(fv):
+                is_verified_causal_op = True
+        elif short == "where" and len(args) >= 3 and torch.is_tensor(args[0]):
+            cond_t = args[0]
+            mp_c = _get_mprov(cond_t, in_infos[0] if in_infos else None)
+            x_v = self._const_fill_val.get(id(args[1])) if torch.is_tensor(args[1]) else args[1]
+            y_v = self._const_fill_val.get(id(args[2])) if torch.is_tensor(args[2]) else args[2]
+            if isinstance(y_v, (int, float, bool)):
+                node_attrs["mask_fill_val"] = y_v
+                node_attrs["mask_fill_branch"] = "false"
+            elif isinstance(x_v, (int, float, bool)):
+                node_attrs["mask_fill_val"] = x_v
+                node_attrs["mask_fill_branch"] = "true"
+            if mp_c is not None and cond_t.dim() >= 2:
+                cond_rc = tuple(int(s) for s in cond_t.shape[-2:])
+                if (
+                    mp_c.get("kind") == "lower_incl"
+                    and _is_neginf_val(y_v)
+                    and torch.is_tensor(args[1])
+                    and args[1].dim() >= 2
+                    and tuple(int(s) for s in args[1].shape[-2:]) == cond_rc
+                ) or (
+                    mp_c.get("kind") == "upper_strict"
+                    and _is_neginf_val(x_v)
+                    and torch.is_tensor(args[2])
+                    and args[2].dim() >= 2
+                    and tuple(int(s) for s in args[2].shape[-2:]) == cond_rc
+                ):
+                    is_verified_causal_op = True
+        elif short == "add" and len(in_tensors) >= 2:
+            t_a, t_b = in_tensors[0], in_tensors[1]
+            add_shape_ok = (
+                t_a.dim() >= 2
+                and t_b.dim() >= 2
+                and tuple(int(s) for s in t_a.shape[-2:]) == tuple(int(s) for s in t_b.shape[-2:])
+            )
+            if add_shape_ok:
+                for idx_i, t_in in enumerate(in_tensors[:2]):
+                    mp_a = _get_mprov(t_in, in_infos[idx_i])
+                    if mp_a is not None and mp_a.get("kind") == "upper_strict_neginf":
+                        is_verified_causal_op = True
+                        break
+        if is_verified_causal_op:
+            node_attrs["is_verified_causal_mask_op"] = True
+            node_attrs["has_triangular_mask_input"] = True
+
+        # Strict GQA expansion tracking: ONLY contiguous block-repeat (never arbitrary index_select or non-MQA repeat!)
+        gqa_emitted_src: tuple[int, int] | None = None
+        if short in ("clone", "contiguous", "_to_copy", "copy_") and in_tensors:
+            pend = self._gqa_expand_pending.get(id(in_tensors[0]))
+            if pend is not None:
+                gqa_emitted_src = (pend[0], pend[1])
+                node_attrs["gqa_expand_clone"] = {"h_kv": pend[0], "gqa_group": pend[1]}
+        elif short == "repeat_interleave" and in_tensors and out_tensors:
+            t_in0, t_out0 = in_tensors[0], out_tensors[0]
+            if t_in0.dim() >= 4 and t_out0.dim() >= 4:
+                in_h = int(t_in0.shape[-3])
+                out_h = int(t_out0.shape[-3])
+                if in_h > 0 and out_h > in_h and out_h % in_h == 0:
+                    gqa_emitted_src = (in_h, out_h // in_h)
+                    node_attrs["gqa_expand_clone"] = {"h_kv": in_h, "gqa_group": out_h // in_h}
+        elif short == "repeat" and in_tensors and out_tensors:
+            # repeat() is contiguous block-repeat ONLY for MQA (`in_h == 1`), not interleaved `in_h > 1`
+            t_in0, t_out0 = in_tensors[0], out_tensors[0]
+            if t_in0.dim() >= 4 and t_out0.dim() >= 4 and int(t_in0.shape[-3]) == 1 and int(t_out0.shape[-3]) > 1:
+                out_h = int(t_out0.shape[-3])
+                gqa_emitted_src = (1, out_h)
+                node_attrs["gqa_expand_clone"] = {"h_kv": 1, "gqa_group": out_h}
+        elif short == "index_select" and len(in_tensors) >= 2 and out_tensors:
+            t_in0, idx_t, t_out0 = in_tensors[0], in_tensors[1], out_tensors[0]
+            sel_dim = int(args[1]) if len(args) > 1 and isinstance(args[1], int) else -999
+            norm_sel_dim = (sel_dim % t_in0.dim()) if t_in0.dim() > 0 else -1
+            if (
+                t_in0.dim() >= 4
+                and t_out0.dim() >= 4
+                and norm_sel_dim == t_in0.dim() - 3
+                and idx_t.device.type != "meta"
+                and not getattr(idx_t, "_is_fake_tensor", False)
+            ):
+                in_h = int(t_in0.shape[-3])
+                out_h = int(t_out0.shape[-3])
+                if in_h > 0 and out_h > in_h and out_h % in_h == 0:
+                    g_fac = out_h // in_h
+                    try:
+                        expected_idx = [h for h in range(in_h) for _ in range(g_fac)]
+                        if idx_t.dim() == 1 and idx_t.tolist() == expected_idx:
+                            gqa_emitted_src = (in_h, g_fac)
+                            node_attrs["gqa_expand_clone"] = {"h_kv": in_h, "gqa_group": g_fac}
+                    except Exception:
+                        pass
+
         if kind == "sdpa" and len(in_tensors) >= 2:
             qt, kt = in_tensors[0], in_tensors[1]
+            vt = in_tensors[2] if len(in_tensors) >= 3 else kt
             b_h = torch_meter._prod(qt.shape[:-2]) if qt.dim() >= 2 else 1
-            n_q, d = int(qt.shape[-2]), int(qt.shape[-1])
+            kv_tot = torch_meter._prod(kt.shape[:-2]) if kt.dim() >= 2 else b_h
+            n_q, d_qk = int(qt.shape[-2]), int(qt.shape[-1])
             n_kv = int(kt.shape[-2])
+            d_v = int(vt.shape[-1]) if vt.dim() >= 1 else d_qk
+            h_q = int(qt.shape[-3]) if qt.dim() >= 4 else int(b_h)
+            h_kv = int(kt.shape[-3]) if kt.dim() >= 4 else (int(kv_tot) if kt.dim() >= 3 else int(h_q))
+            bsz_sdpa = torch_meter._prod(qt.shape[:-3]) if qt.dim() >= 4 else 1
+            attn_mask_t = kwargs.get("attn_mask", kwargs.get("attn_bias"))
+            if attn_mask_t is None and len(args) > 3 and torch.is_tensor(args[3]):
+                attn_mask_t = args[3]
+            has_attn_mask = attn_mask_t is not None
+            attn_mask_bytes = torch_meter._tensor_nbytes(attn_mask_t) if torch.is_tensor(attn_mask_t) else 0
             is_causal = bool(kwargs.get("is_causal", False))
-            if not is_causal and len(args) > 5 and isinstance(args[5], bool):
-                is_causal = args[5]
+            if not is_causal:
+                for a_pos in (5, 4, 6):
+                    if len(args) > a_pos and isinstance(args[a_pos], bool):
+                        is_causal = args[a_pos]
+                        break
+            dropout_p = float(kwargs.get("dropout_p", 0.0))
+            if dropout_p == 0.0:
+                for a_pos in (4, 3):
+                    if len(args) > a_pos and isinstance(args[a_pos], float):
+                        dropout_p = float(args[a_pos])
+                        break
+            scale_val = kwargs.get("scale", None)
+            node_attrs.update(
+                {
+                    "batch": int(bsz_sdpa),
+                    "b_heads": int(b_h),
+                    "kv_heads_total": int(kv_tot),
+                    "h_q": h_q,
+                    "h_kv": h_kv,
+                    "n_q": n_q,
+                    "n_kv": n_kv,
+                    "d_head": d_qk,
+                    "d_qk": d_qk,
+                    "d_v": d_v,
+                    "has_attn_mask": has_attn_mask,
+                    "attn_mask_bytes": int(attn_mask_bytes),
+                    "is_causal": is_causal,
+                    "dropout_p": dropout_p,
+                    "scale": float(scale_val) if scale_val is not None else None,
+                }
+            )
+            if op_meta["gqa_hits"]:
+                k_hits = [h for h in op_meta["gqa_hits"] if h[0] == 1]
+                v_hits = [h for h in op_meta["gqa_hits"] if h[0] == 2]
+                if k_hits and v_hits and k_hits[0][1] == v_hits[0][1] and k_hits[0][2] == v_hits[0][2]:
+                    node_attrs["inferred_h_kv"] = k_hits[0][1]
+                    node_attrs["gqa_group_inferred"] = k_hits[0][2]
+                    node_attrs["gqa_expand_node_ids"] = sorted(
+                        {h[3] for h in (*k_hits, *v_hits) if h[3] is not None}
+                    )
             w_bwd_dx = 2.5 * w_fwd if req_grad_in else 0.0
             w_bwd_dw = 0.0
-            q_hk_fwd = _hong_kung_sdpa_io(b_h, n_q, n_kv, d, self.b_elem, q_fwd, self.sm_sram_bytes, is_causal)
+            q_hk_fwd = _hong_kung_sdpa_io(b_h, n_q, n_kv, d_qk, self.b_elem, q_fwd, self.sm_sram_bytes, is_causal)
             q_hk_bwd = 2.5 * q_hk_fwd if req_grad_in else q_fwd
         elif kind == "gemm" and len(in_tensors) >= 2:
             t0, t1 = in_tensors[-2], in_tensors[-1]
@@ -690,35 +1356,155 @@ class _DAGTraceMeter(TorchDispatchMode):
             node_attrs.update({"batch": batch, "m": m, "k": k, "n": n})
             if has_param:
                 node_attrs["is_linear"] = True
+            if op_meta["gqa_hits"]:
+                kv_hits = [h for h in op_meta["gqa_hits"] if h[0] >= 1]
+                if kv_hits:
+                    node_attrs["inferred_h_kv"] = min(h[1] for h in kv_hits)
+                    node_attrs["gqa_group_inferred"] = max(h[2] for h in kv_hits)
+                    node_attrs["gqa_expand_node_ids"] = sorted({h[3] for h in kv_hits if h[3] is not None})
             q_hk_fwd = _hong_kung_gemm_io(m, n, k, batch, self.b_elem, q_fwd, self.sm_sram_bytes)
             q_hk_bwd = (q_hk_fwd if req_grad_in else 0.0) + (q_hk_fwd if req_grad_param else 0.0)
-            if not req_grad_param and short in ("bmm", "mm", "matmul", "baddbmm"):
-                w_bwd_dx = 2.0 * w_fwd if req_grad_in else 0.0
+            w_gemm_only = float(2 * batch * m * n * k)
+            if short == "linear":
+                act_grad = self._tensor_carries_grad.get(id(in_tensors[0]), False)
+                w_grad = self._tensor_trainable_param.get(id(in_tensors[1]), in_infos[1][0] in self._param_requires_grad)
+                b_grad = len(in_tensors) >= 3 and self._tensor_trainable_param.get(
+                    id(in_tensors[2]), in_infos[2][0] in self._param_requires_grad
+                )
+                w_bwd_dx = w_gemm_only if act_grad else 0.0
+                w_bwd_dw = (w_gemm_only if w_grad else 0.0) + (float(batch * m * n) if b_grad else 0.0)
+            elif short in ("addmm", "baddbmm"):
+                bias_t = in_tensors[0] if len(in_tensors) >= 3 else None
+                t0_is_p = bool(in_infos[-2][4])
+                t1_is_p = bool(in_infos[-1][4])
+                t0_p_grad = t0_is_p and self._tensor_trainable_param.get(id(t0), in_infos[-2][0] in self._param_requires_grad)
+                t1_p_grad = t1_is_p and self._tensor_trainable_param.get(id(t1), in_infos[-1][0] in self._param_requires_grad)
+                t0_a_grad = (not t0_is_p) and self._tensor_carries_grad.get(id(t0), False)
+                t1_a_grad = (not t1_is_p) and self._tensor_carries_grad.get(id(t1), False)
+                b_p_grad = bool(
+                    bias_t is not None
+                    and in_infos[0][4]
+                    and self._tensor_trainable_param.get(id(bias_t), in_infos[0][0] in self._param_requires_grad)
+                )
+                n_act_g = int(t0_a_grad) + int(t1_a_grad)
+                n_prm_g = int(t0_p_grad) + int(t1_p_grad)
+                w_bwd_dx = float(n_act_g) * w_gemm_only
+                w_bwd_dw = float(n_prm_g) * w_gemm_only + (float(batch * m * n) if b_p_grad else 0.0)
+                q_hk_bwd = float(n_act_g + n_prm_g) * q_hk_fwd if (n_act_g + n_prm_g) > 0 else q_fwd
+            elif not req_grad_param and short in ("bmm", "mm", "matmul"):
+                n_grad_ops = sum(1 for t_op in (t0, t1) if self._tensor_carries_grad.get(id(t_op), False))
+                grad_mult = float(n_grad_ops) if n_grad_ops > 0 else (1.0 if req_grad_in else 0.0)
+                w_bwd_dx = grad_mult * w_gemm_only if req_grad_in else 0.0
                 w_bwd_dw = 0.0
-                q_hk_bwd = 2.0 * q_hk_fwd if req_grad_in else q_fwd
+                q_hk_bwd = grad_mult * q_hk_fwd if req_grad_in else q_fwd
         elif kind == "conv" and len(in_tensors) >= 2:
             q_hk_bwd = (q_fwd if req_grad_in else 0.0) + (q_fwd if req_grad_param else 0.0)
             x, w = in_tensors[0], in_tensors[1]
             ot = out_tensors[0] if out_tensors else None
-            if x.dim() == 4 and w.dim() == 4 and ot is not None and ot.dim() == 4:
-                stride = kwargs.get("stride", args[3] if len(args) > 3 else (1, 1))
-                if isinstance(stride, int):
-                    sh = sw = stride
-                elif isinstance(stride, (tuple, list)) and len(stride) >= 2:
-                    sh, sw = int(stride[0]), int(stride[1])
+            if x.dim() >= 3 and w.dim() == x.dim() and ot is not None and ot.dim() == x.dim():
+                sp_ndim = x.dim() - 2
+
+                def _norm_sp(val: Any, default_v: int) -> tuple[int, ...]:
+                    if isinstance(val, int):
+                        return (int(val),) * sp_ndim
+                    if isinstance(val, (tuple, list)):
+                        if len(val) >= sp_ndim:
+                            return tuple(int(val[i]) for i in range(sp_ndim))
+                        if len(val) == 1:
+                            return (int(val[0]),) * sp_ndim
+                    return (default_v,) * sp_ndim
+
+                transposed = bool(
+                    kwargs.get("transposed", args[6] if len(args) > 6 and isinstance(args[6], bool) else ("transpose" in short))
+                )
+                stride_t = _norm_sp(kwargs.get("stride", args[3] if len(args) > 3 else 1), 1)
+                pad_t = _norm_sp(kwargs.get("padding", args[4] if len(args) > 4 else 0), 0)
+                dil_t = _norm_sp(kwargs.get("dilation", args[5] if len(args) > 5 else 1), 1)
+                c_in_v = int(x.shape[1])
+                c_out_v = int(ot.shape[1])
+                if "groups" in kwargs:
+                    groups_int = max(1, int(kwargs["groups"]))
+                elif len(args) > 8 and isinstance(args[8], int):
+                    groups_int = max(1, int(args[8]))
+                elif transposed:
+                    groups_int = max(1, c_out_v // max(1, int(w.shape[1])))
                 else:
-                    sh = sw = 1
-                node_attrs.update({
+                    groups_int = max(1, c_in_v // max(1, int(w.shape[1])))
+                k_sizes = tuple(int(k_d) for k_d in w.shape[2:])
+                is_dw = bool(
+                    (not transposed)
+                    and groups_int > 1
+                    and groups_int == c_in_v
+                    and (c_out_v % max(1, c_in_v) == 0)
+                    and int(w.shape[1]) == 1
+                )
+                is_pw_1x1 = bool(
+                    (not transposed)
+                    and groups_int == 1
+                    and all(k_d == 1 for k_d in k_sizes)
+                    and all(s_d == 1 for s_d in stride_t)
+                    and all(p_d == 0 for p_d in pad_t)
+                )
+                conv_attrs: dict[str, Any] = {
                     "batch": int(x.shape[0]),
-                    "c_in": int(x.shape[1]),
-                    "c_out": int(w.shape[0]),
-                    "kh": int(w.shape[2]),
-                    "kw": int(w.shape[3]),
-                    "h_out": int(ot.shape[2]),
-                    "w_out": int(ot.shape[3]),
-                    "stride_h": sh,
-                    "stride_w": sw,
-                })
+                    "c_in": c_in_v,
+                    "c_out": c_out_v,
+                    "spatial_ndim": sp_ndim,
+                    "kernel_size": k_sizes,
+                    "stride": stride_t,
+                    "padding": pad_t,
+                    "dilation": dil_t,
+                    "transposed": transposed,
+                    "groups": groups_int,
+                    "is_depthwise": is_dw,
+                    "is_pointwise_1x1": is_pw_1x1,
+                }
+                if sp_ndim == 2:
+                    conv_attrs.update(
+                        {
+                            "kh": k_sizes[0],
+                            "kw": k_sizes[1],
+                            "h_out": int(ot.shape[2]),
+                            "w_out": int(ot.shape[3]),
+                            "stride_h": stride_t[0],
+                            "stride_w": stride_t[1],
+                            "padding_h": pad_t[0],
+                            "padding_w": pad_t[1],
+                            "dilation_h": dil_t[0],
+                            "dilation_w": dil_t[1],
+                        }
+                    )
+                elif sp_ndim == 1:
+                    conv_attrs.update(
+                        {
+                            "kh": 1,
+                            "kw": k_sizes[0],
+                            "h_out": 1,
+                            "w_out": int(ot.shape[2]),
+                            "stride_h": 1,
+                            "stride_w": stride_t[0],
+                            "padding_h": 0,
+                            "padding_w": pad_t[0],
+                            "dilation_h": 1,
+                            "dilation_w": dil_t[0],
+                        }
+                    )
+                elif sp_ndim == 3:
+                    conv_attrs.update(
+                        {
+                            "kd": k_sizes[0],
+                            "kh": k_sizes[1],
+                            "kw": k_sizes[2],
+                            "d_out": int(ot.shape[2]),
+                            "h_out": int(ot.shape[3]),
+                            "w_out": int(ot.shape[4]),
+                            "stride_h": stride_t[1],
+                            "stride_w": stride_t[2],
+                            "dilation_h": dil_t[1],
+                            "dilation_w": dil_t[2],
+                        }
+                    )
+                node_attrs.update(conv_attrs)
         elif kind == "reduce":
             w_bwd_dx = 1.5 * w_fwd if req_grad_in else 0.0
             w_bwd_dw = (0.5 * w_fwd) if req_grad_param else 0.0
@@ -754,6 +1540,14 @@ class _DAGTraceMeter(TorchDispatchMode):
         q_bwd_remat = float(out_bytes) * (2.0 if req_grad_in else 1.0) + (param_in_b if req_grad_param else 0.0)
 
         nid = len(self.nodes)
+        for idx_in, (root_id, _, _, _, _, _) in enumerate(in_infos):
+            if not (is_inplace and idx_in == 0):
+                self._root_readers_since_write.setdefault(root_id, []).append(nid)
+        if out_mprov is not None:
+            self._mask_node_provenance[nid] = dict(out_mprov)
+            if out_mprov.get("kind") in ("upper_strict", "upper_strict_neginf"):
+                self._causal_mask_nodes.add(nid)
+
         self.nodes.append(
             OpNode(
                 id=nid,
@@ -778,13 +1572,63 @@ class _DAGTraceMeter(TorchDispatchMode):
             )
         )
 
+        out_carries_grad = bool(req_grad_in or req_grad_param)
+        if is_inplace and mut_root is not None:
+            self._root_latest_writer[mut_root] = (nid, sid)
+            self._root_readers_since_write[mut_root] = []
         for ot in out_tensors:
             oid = id(ot)
             self._live_tensors.append(ot)
             nb_o = torch_meter._tensor_nbytes(ot)
-            self._tinfo[oid] = (oid, nid, sid, nb_o, False, False)
-            self._tensor_range[oid] = (0, nb_o)
-            self._root_bytes[oid] = nb_o
+            if is_inplace and mut_root is not None and (oid in in_id_set or len(out_tensors) == 1):
+                prev_info = self._tinfo.get(oid)
+                is_p_prev = prev_info[4] if prev_info is not None else False
+                is_min_prev = prev_info[5] if prev_info is not None else False
+                self._tinfo[oid] = (mut_root, nid, sid, nb_o, is_p_prev, is_min_prev)
+                self._tensor_carries_grad[oid] = out_carries_grad
+            else:
+                self._tinfo[oid] = (oid, nid, sid, nb_o, False, False)
+                self._tensor_range[oid] = (0, nb_o)
+                self._root_bytes[oid] = nb_o
+                self._root_latest_writer[oid] = (nid, sid)
+                self._root_readers_since_write[oid] = []
+                self._tensor_carries_grad[oid] = out_carries_grad
+                self._tensor_trainable_param[oid] = False
+                try:
+                    self._tensor_view_sig[oid] = (
+                        0,
+                        tuple(int(s) for s in ot.shape),
+                        tuple(int(s) for s in ot.stride()),
+                        int(ot.element_size()),
+                    )
+                except Exception:
+                    self._tensor_view_sig[oid] = (0, tuple(int(s) for s in ot.shape), (), int(ot.element_size()))
+            if out_mprov is not None:
+                self._mask_provenance[oid] = dict(out_mprov)
+                if out_mprov.get("kind") in ("upper_strict", "upper_strict_neginf"):
+                    self._causal_mask_roots.add(oid)
+            if out_cfill is not None:
+                self._const_fill_val[oid] = out_cfill
+            if short == "arange":
+                if len(args) == 1:
+                    ar_start, ar_step = kwargs.get("start", 0), kwargs.get("step", 1)
+                elif len(args) == 2:
+                    ar_start, ar_step = args[0], kwargs.get("step", 1)
+                elif len(args) >= 3:
+                    ar_start, ar_step = args[0], args[2]
+                else:
+                    ar_start, ar_step = kwargs.get("start", 0), kwargs.get("step", 1)
+                if (
+                    isinstance(ar_start, (int, float))
+                    and not isinstance(ar_start, bool)
+                    and ar_start == 0
+                    and isinstance(ar_step, (int, float))
+                    and not isinstance(ar_step, bool)
+                    and ar_step == 1
+                ):
+                    self._arange_roots.add(oid)
+            if gqa_emitted_src is not None:
+                self._gqa_source[oid] = (gqa_emitted_src[0], gqa_emitted_src[1], nid)
         return out
 
 
@@ -797,13 +1641,14 @@ def dag_from_torch_module(
     custom_ops: Any = None,
     custom_modules: Any = None,
     enable_custom_ops: bool = True,
+    eval_mode: bool = True,
 ) -> ComputeDAG:
-    """Build exact forward + reverse-mode AD DAG from any PyTorch nn.Module on meta/FakeTensor."""
+    """Build exact forward + reverse-mode AD DAG from a traceable PyTorch nn.Module on meta/FakeTensor."""
     g = gpu or GPU_PRESETS["rtx5090_measured"]
     target_dtype = torch_meter._parse_dtype(dtype)
     b_elem = dtype_bytes(target_dtype)
 
-    m_trace = cast_module_for_meta(model, target_dtype)
+    m_trace = cast_module_for_meta(model, target_dtype, training=(not eval_mode))
 
     hbm_fast_bytes = max(float(g.sram_bytes), float(g.sm_sram_bytes))
     meter = _DAGTraceMeter(sm_sram_bytes=hbm_fast_bytes, b_elem=b_elem, input_requires_grad=input_requires_grad)
@@ -817,7 +1662,8 @@ def dag_from_torch_module(
         with FakeTensorMode(allow_non_fake_inputs=True):
             pos_in, kw_in = materialize_meta_inputs(example_input, target_dtype)
             meter.register_model_inputs((pos_in, kw_in))
-            with bind_active_tracer(meter), meter, torch.no_grad():
+            grad_ctx = torch.no_grad() if eval_mode else torch.enable_grad()
+            with bind_active_tracer(meter), meter, grad_ctx:
                 try:
                     out_val = m_trace(*pos_in, **kw_in)
                 except Exception as exc:
@@ -829,7 +1675,8 @@ def dag_from_torch_module(
             err = None
             pos_m, kw_m = materialize_meta_inputs(example_input, target_dtype)
             meter.register_model_inputs((pos_m, kw_m))
-            with bind_active_tracer(meter), meter, torch.no_grad():
+            grad_ctx = torch.no_grad() if eval_mode else torch.enable_grad()
+            with bind_active_tracer(meter), meter, grad_ctx:
                 try:
                     out_val = m_trace(*pos_m, **kw_m)
                 except Exception as exc:
@@ -838,6 +1685,17 @@ def dag_from_torch_module(
     out_bytes = meter.finalize_outputs(out_val)
     in_bytes = float(sum(meter.ext_inputs_bytes.values())) if meter.nodes else 0.0
     dt_str = str(target_dtype).replace("torch.", "")
+    trace_warnings: list[str] = []
+    if "_local_scalar_dense" in meter.host_sync_ops or "item_scalar" in meter.dynamic_ops_used:
+        trace_warnings.append(
+            "Host-sync scalar extraction (_local_scalar_dense / .item()) encountered during trace; "
+            "data-dependent control flow was specialized to the single taken branch."
+        )
+    if any(k in meter.dynamic_ops_used for k in ("nonzero", "nonzero_numpy", "bool_mask_index")):
+        trace_warnings.append(
+            "Data-dependent dynamic shape op (nonzero/bool mask indexing) encountered during trace; "
+            "output sizes depend on DynamicTracePolicy."
+        )
     return ComputeDAG(
         name=model.__class__.__name__,
         nodes=meter.nodes,
@@ -848,6 +1706,12 @@ def dag_from_torch_module(
         notes={
             "n_view_ops": meter.n_views,
             "trace_error": err,
+            "eval_mode": bool(eval_mode),
+            "output_node_ids": list(meter.output_node_ids),
+            "mutated_external_node_ids": list(meter.mutated_external_node_ids),
+            "model_outputs": list(meter.model_outputs),
+            "host_sync_ops": dict(meter.host_sync_ops),
+            "warnings": trace_warnings,
             "custom_ops_used": dict(meter.custom_ops_used),
             "auto_inferred_ops": dict(meter.auto_inferred_ops),
             "dynamic_ops_used": dict(meter.dynamic_ops_used),

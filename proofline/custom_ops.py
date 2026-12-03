@@ -300,7 +300,12 @@ def materialize_meta_inputs(input_spec: Any, target_dtype: torch.dtype) -> tuple
     return (input_spec,), {}
 
 
-def cast_module_for_meta(model: nn.Module, target_dtype: torch.dtype) -> nn.Module:
+def cast_module_for_meta(
+    model: nn.Module,
+    target_dtype: torch.dtype,
+    *,
+    training: bool = False,
+) -> nn.Module:
     """Zero-copy deep-copy of a module onto `meta` while preserving weight tying, complex, and integer dtypes.
 
     Pre-populates `deepcopy`'s memo table with zero-byte `meta` clones of every parameter,
@@ -308,9 +313,11 @@ def cast_module_for_meta(model: nn.Module, target_dtype: torch.dtype) -> nn.Modu
     - Real CPU/GPU weights are NEVER duplicated in RAM (0-byte clone even for 70B+ models);
     - Weight tying (`lm_head.weight is embed.weight`) is preserved identically;
     - Real floating-point tensors convert to `target_dtype`, complex stays `complex64`/`complex128`,
-      and integer/boolean index tensors stay untouched.
+      and integer/boolean index tensors stay untouched;
+    - Sets module mode via `.train(bool(training))` (`training=False` preserves legacy `.eval()` behavior).
     """
     m_src = getattr(model, "_orig_mod", model)
+    want_train = bool(training)
     complex_target = torch.complex128 if target_dtype == torch.float64 else torch.complex64
 
     def _target_dt(t: torch.Tensor) -> torch.dtype:
@@ -350,12 +357,12 @@ def cast_module_for_meta(model: nn.Module, target_dtype: torch.dtype) -> nn.Modu
                 _prime_meta(val)
 
     try:
-        m_copy = copy.deepcopy(m_src, memo).eval()
+        m_copy = copy.deepcopy(m_src, memo).train(want_train)
     except Exception:
         try:
-            m_copy = copy.deepcopy(model, memo).eval()
+            m_copy = copy.deepcopy(model, memo).train(want_train)
         except Exception:
-            m_copy = copy.deepcopy(model).eval()
+            m_copy = copy.deepcopy(model).train(want_train)
 
     try:
         for mod in m_copy.modules():
@@ -391,9 +398,9 @@ def cast_module_for_meta(model: nn.Module, target_dtype: torch.dtype) -> nn.Modu
         return m_copy
     except Exception:
         try:
-            return copy.deepcopy(m_src, memo).eval().to(device="meta", dtype=target_dtype)
+            return copy.deepcopy(m_src, memo).train(want_train).to(device="meta", dtype=target_dtype)
         except Exception:
-            return copy.deepcopy(model).eval()
+            return copy.deepcopy(model).train(want_train)
 
 
 @contextlib.contextmanager
@@ -1079,6 +1086,83 @@ def _flash_attn_meta(
     return out
 
 
+def _causal_valid_pairs(n_q: int, n_kv: int, alignment: str = "top_left") -> int:
+    """Exact number of unmasked (i, j) pairs under causal masking.
+
+    - `alignment == "top_left"` (PyTorch SDPA / standard `triu(..., 1)`): `j <= i`
+      -> `m*(m+1)//2 + max(0, n_q - n_kv)*n_kv` where `m = min(n_q, n_kv)`.
+    - `alignment == "bottom_right"` (FlashAttention 2.1+ `flash_attn_func`): `j <= i + (n_kv - n_q)`
+      -> `m*(m+1)//2 + max(0, n_kv - n_q)*n_q` where `m = min(n_q, n_kv)`.
+    """
+    if n_q <= 0 or n_kv <= 0:
+        return 0
+    m = min(int(n_q), int(n_kv))
+    if alignment == "bottom_right":
+        return m * (m + 1) // 2 + max(0, int(n_kv) - int(n_q)) * int(n_q)
+    return m * (m + 1) // 2 + max(0, int(n_q) - int(n_kv)) * int(n_kv)
+
+
+def _sdpa_validate_and_broadcast_shape(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attn_mask: torch.Tensor | None = None,
+    is_causal: bool = False,
+    enable_gqa: bool = False,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Validate PyTorch SDPA operand shapes, mask dtype/broadcasting, and GQA divisibility; return `(out_lead, out_shape)`."""
+    if query.dim() < 2 or key.dim() < 2 or value.dim() < 2:
+        raise RuntimeError(
+            f"scaled_dot_product_attention expects >=2D query/key/value tensors, got dims "
+            f"Q={query.dim()}, K={key.dim()}, V={value.dim()}"
+        )
+    if is_causal and attn_mask is not None:
+        raise RuntimeError("Explicit attn_mask should not be set when is_causal=True")
+    if int(query.shape[-1]) != int(key.shape[-1]):
+        raise RuntimeError(
+            f"SDPA query/key head dim mismatch: query.shape[-1]={int(query.shape[-1])} != key.shape[-1]={int(key.shape[-1])}"
+        )
+    if int(key.shape[-2]) != int(value.shape[-2]):
+        raise RuntimeError(
+            f"SDPA key/value sequence length mismatch: key.shape[-2]={int(key.shape[-2])} != value.shape[-2]={int(value.shape[-2])}"
+        )
+    if enable_gqa:
+        if query.dim() < 3 or key.dim() < 3 or value.dim() < 3:
+            raise RuntimeError("SDPA enable_gqa=True requires >=3D query, key, and value tensors")
+        h_q = int(query.shape[-3])
+        h_k = int(key.shape[-3])
+        h_v = int(value.shape[-3])
+        if h_k <= 0 or h_v <= 0 or (h_q % h_k != 0) or (h_q % h_v != 0):
+            raise RuntimeError(
+                f"SDPA GQA head count mismatch: H_q={h_q}, H_k={h_k}, H_v={h_v} (require H_q % H_k == 0 and H_q % H_v == 0)"
+            )
+        batch_lead = tuple(int(s) for s in torch.broadcast_shapes(query.shape[:-3], key.shape[:-3], value.shape[:-3]))
+        out_lead = (*batch_lead, h_q)
+    else:
+        out_lead = tuple(int(s) for s in torch.broadcast_shapes(query.shape[:-2], key.shape[:-2], value.shape[:-2]))
+
+    n_q = int(query.shape[-2])
+    n_kv = int(key.shape[-2])
+    d_v = int(value.shape[-1])
+    if attn_mask is not None and torch.is_tensor(attn_mask):
+        if attn_mask.dtype not in (torch.bool, torch.float32, query.dtype):
+            raise RuntimeError(
+                f"SDPA attn_mask dtype must be torch.bool, torch.float32, or match query dtype ({query.dtype}), got {attn_mask.dtype}"
+            )
+        score_shape = (*out_lead, n_q, n_kv)
+        if attn_mask.dim() < 1 or attn_mask.dim() > len(score_shape):
+            raise RuntimeError(
+                f"SDPA attn_mask shape {tuple(attn_mask.shape)} cannot broadcast into score shape {score_shape}"
+            )
+        bc_mask = tuple(int(s) for s in torch.broadcast_shapes(tuple(int(s) for s in attn_mask.shape), score_shape))
+        if bc_mask != score_shape:
+            raise RuntimeError(
+                f"SDPA attn_mask shape {tuple(attn_mask.shape)} expands score shape {score_shape} to {bc_mask}"
+            )
+    out_shape = (*out_lead, n_q, d_v)
+    return out_lead, out_shape
+
+
 def _flash_attn_cost(
     q: torch.Tensor,
     k: torch.Tensor | None = None,
@@ -1090,19 +1174,39 @@ def _flash_attn_cost(
     causal = bool(kwargs.get("causal", False))
     if not causal and len(rest) >= 3 and isinstance(rest[2], bool):
         causal = rest[2]
+    dropout_p = float(kwargs.get("dropout_p", rest[0] if len(rest) >= 1 and isinstance(rest[0], (int, float)) else 0.0))
+    scale_raw = kwargs.get("softmax_scale", rest[1] if len(rest) >= 2 and isinstance(rest[1], (int, float)) else None)
+    scale = float(scale_raw) if scale_raw is not None else None
     if q.dim() == 5:
         # qkvpacked: (B, N, 3, H, D)
         b_sz, n_q, _, heads, d_head = (int(s) for s in q.shape)
         n_kv = n_q
+        h_k = heads
+        h_v = heads
+        h_kv = heads
         d_v = d_head
+        layout = "qkvpacked"
+        q_sh = tuple(int(s) for s in q.shape)
+        k_sh = (b_sz, n_kv, h_k, d_head)
+        v_sh = (b_sz, n_kv, h_v, d_v)
+        o_sh = (b_sz, n_q, heads, d_v)
     else:
         # q: (B, N_q, H_q, D)
         b_sz, n_q, heads, d_head = (int(s) for s in q.shape)
         n_kv = int(k.shape[1]) if k is not None else n_q
+        h_k = int(k.shape[2]) if (k is not None and k.dim() >= 3) else heads
+        h_v = int(v.shape[2]) if (v is not None and v.dim() >= 3) else h_k
+        h_kv = h_k if h_k == h_v else heads
         d_v = int(v.shape[-1]) if v is not None else d_head
-    factor = 1.0 if causal else 2.0
-    flops_tc = factor * float(b_sz * heads * n_q * n_kv * (d_head + d_v))
-    flops_sm = (0.5 if causal else 1.0) * float(6 * b_sz * heads * n_q * n_kv)
+        layout = "bshd"
+        q_sh = (b_sz, n_q, heads, d_head)
+        k_sh = (b_sz, n_kv, h_k, d_head)
+        v_sh = (b_sz, n_kv, h_v, d_v)
+        o_sh = (b_sz, n_q, heads, d_v)
+    # FlashAttention 2.1+ uses bottom-right causal alignment (`j <= i + n_kv - n_q`)
+    valid_pairs = _causal_valid_pairs(n_q, n_kv, alignment="bottom_right") if causal else max(0, n_q) * max(0, n_kv)
+    flops_tc = 2.0 * float(b_sz * heads * valid_pairs * (d_head + d_v))
+    flops_sm = 6.0 * float(b_sz * heads * valid_pairs)
     flops = flops_tc + flops_sm
     in_ts = list(_iter_tensors((q, k, v)))
     out_ts = list(_iter_tensors(out))
@@ -1117,7 +1221,36 @@ def _flash_attn_cost(
         bwd_dx_ratio=2.5,
         bwd_dw_ratio=0.0,
         unit_flops={"tensor": flops_tc, "alu": 0.4 * flops_sm, "sfu": 0.6 * flops_sm},
-        extra_attrs={"b_heads": b_sz * heads, "m": n_q, "n": n_kv, "d": d_head, "is_causal": causal},
+        extra_attrs={
+            "batch": b_sz,
+            "b_heads": b_sz * heads,
+            "kv_heads_total": b_sz * h_kv,
+            "k_heads_total": b_sz * h_k,
+            "v_heads_total": b_sz * h_v,
+            "h_q": heads,
+            "h_k": h_k,
+            "h_v": h_v,
+            "h_kv": h_kv,
+            "m": n_q,
+            "n": n_kv,
+            "n_q": n_q,
+            "n_kv": n_kv,
+            "d": d_head,
+            "d_head": d_head,
+            "d_qk": d_head,
+            "d_v": d_v,
+            "has_attn_mask": False,
+            "attn_mask_bytes": 0,
+            "is_causal": causal,
+            "causal_alignment": "bottom_right",
+            "dropout_p": dropout_p,
+            "scale": scale,
+            "layout": layout,
+            "q_shape": q_sh,
+            "k_shape": k_sh,
+            "v_shape": v_sh,
+            "out_shape": o_sh,
+        },
     )
 
 
@@ -1131,8 +1264,10 @@ def _sdpa_meta(
     scale: float | None = None,
     enable_gqa: bool = False,
 ) -> torch.Tensor:
-    del key, attn_mask, dropout_p, is_causal, scale, enable_gqa
-    out_shape = (*query.shape[:-1], value.shape[-1])
+    del dropout_p, scale
+    _, out_shape = _sdpa_validate_and_broadcast_shape(
+        query, key, value, attn_mask=attn_mask, is_causal=bool(is_causal), enable_gqa=bool(enable_gqa)
+    )
     return torch.empty(out_shape, device=query.device, dtype=query.dtype)
 
 
@@ -1148,21 +1283,40 @@ def _sdpa_cost(
     *,
     out: Any = None,
 ) -> CustomOpCost:
-    del dropout_p, scale, enable_gqa
+    out_lead, out_shape = _sdpa_validate_and_broadcast_shape(
+        query, key, value, attn_mask=attn_mask, is_causal=bool(is_causal), enable_gqa=bool(enable_gqa)
+    )
     b_heads = 1
-    for s in query.shape[:-2]:
+    for s in out_lead:
         b_heads *= int(s)
+    k_heads_total = 1
+    for s in key.shape[:-2]:
+        k_heads_total *= int(s)
+    v_heads_total = 1
+    for s in value.shape[:-2]:
+        v_heads_total *= int(s)
+    batch_prod = 1
+    if len(out_lead) >= 2:
+        for s in out_lead[:-1]:
+            batch_prod *= int(s)
+    h_q = int(out_lead[-1]) if len(out_lead) >= 2 else int(b_heads)
+    h_k = int(key.shape[-3]) if key.dim() >= 3 else 1
+    h_v = int(value.shape[-3]) if value.dim() >= 3 else 1
+    h_kv = h_k if h_k == h_v else h_q
+    kv_heads_total = k_heads_total if (h_k == h_v and k_heads_total == v_heads_total) else b_heads
     n_q = int(query.shape[-2])
     d_qk = int(query.shape[-1])
     n_kv = int(key.shape[-2])
     d_v = int(value.shape[-1])
     causal = bool(is_causal)
+    mask_is_tensor = torch.is_tensor(attn_mask)
+    mask_bytes = int(_tensor_nbytes(attn_mask)) if mask_is_tensor else 0
 
-    factor = 1.0 if causal else 2.0
-    flops_tc = factor * float(b_heads * n_q * n_kv * (d_qk + d_v))
-    flops_sm = (0.5 if causal else 1.0) * float(6 * b_heads * n_q * n_kv)
+    valid_pairs = _causal_valid_pairs(n_q, n_kv, alignment="top_left") if causal else max(0, n_q) * max(0, n_kv)
+    flops_tc = 2.0 * float(b_heads * valid_pairs * (d_qk + d_v))
+    flops_sm = 6.0 * float(b_heads * valid_pairs)
     if attn_mask is not None:
-        flops_sm += float(b_heads * n_q * n_kv)
+        flops_sm += float(b_heads * valid_pairs)
     flops = flops_tc + flops_sm
 
     in_ts = [t for t in (query, key, value, attn_mask) if torch.is_tensor(t)]
@@ -1179,7 +1333,38 @@ def _sdpa_cost(
         bwd_dw_ratio=0.0,
         unit_flops={"tensor": flops_tc, "alu": 0.4 * flops_sm, "sfu": 0.6 * flops_sm},
         is_builtin_aten=True,
-        extra_attrs={"b_heads": b_heads, "m": n_q, "n": n_kv, "d": d_qk, "is_causal": causal},
+        extra_attrs={
+            "batch": batch_prod,
+            "b_heads": b_heads,
+            "kv_heads_total": kv_heads_total,
+            "k_heads_total": k_heads_total,
+            "v_heads_total": v_heads_total,
+            "h_q": h_q,
+            "h_k": h_k,
+            "h_v": h_v,
+            "h_kv": h_kv,
+            "m": n_q,
+            "n": n_kv,
+            "n_q": n_q,
+            "n_kv": n_kv,
+            "d": d_qk,
+            "d_head": d_qk,
+            "d_qk": d_qk,
+            "d_v": d_v,
+            "has_attn_mask": bool(attn_mask is not None),
+            "attn_mask_bytes": mask_bytes,
+            "attn_mask_shape": tuple(int(s) for s in attn_mask.shape) if mask_is_tensor else (),
+            "is_causal": causal,
+            "causal_alignment": "top_left",
+            "dropout_p": float(dropout_p),
+            "scale": float(scale) if scale is not None else None,
+            "enable_gqa": bool(enable_gqa),
+            "layout": "bhsd",
+            "q_shape": tuple(int(s) for s in query.shape),
+            "k_shape": tuple(int(s) for s in key.shape),
+            "v_shape": tuple(int(s) for s in value.shape),
+            "out_shape": out_shape,
+        },
     )
 
 

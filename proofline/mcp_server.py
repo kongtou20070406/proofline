@@ -13,6 +13,7 @@ Antigravity) without shelling out to fragile CLI text parsing:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 from typing import Any
@@ -130,6 +131,28 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "dtype": {"type": "string", "default": "bf16"},
             },
             "required": ["target"],
+        },
+    },
+    {
+        "name": "proofline_blueprint",
+        "description": (
+            "Zero-GPU Roofline kernel fusion partitioner: synthesizes multi-kernel Mermaid blueprint, "
+            "2D SRAM Halo tiles, FlashAttention/FlashDecoding online-softmax tiling, Min-Cut L2 edges, "
+            "eval static caches, PipeLink SM resource contracts, and D2K-Bench L1/L2/L3 coding prompt."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "'file.py:Class(k=v)' or 'module:factory'"},
+                "input_spec": {"type": "string", "description": "Input shape/spec e.g. '2,64,128,128' or '1,1024,512'"},
+                "gpu": {"type": "string", "default": "rtx5090_measured"},
+                "dtype": {"type": "string", "default": "bf16"},
+                "eval_mode": {"type": "boolean", "default": True},
+                "max_regs_per_thread": {"type": "integer", "default": 128, "minimum": 1},
+                "max_halo_radius": {"type": "integer", "minimum": 0},
+            },
+            "required": ["target", "input_spec"],
+            "additionalProperties": False,
         },
     },
 ]
@@ -369,17 +392,131 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             gpu=gpu,
         )
 
+    if name == "proofline_blueprint":
+        from .fusion_blueprint import plan_fusion_blueprint
+
+        target, input_spec, gpu_spec, dtype, eval_mode, max_regs, max_halo_radius = _parse_blueprint_args(args)
+        inp = parse_input_spec(input_spec, default_dtype=dtype)
+        try:
+            gpu, _ = parse_device_spec(gpu_spec)
+        except KeyError as exc:
+            raise ValueError(exc.args[0] if exc.args else str(exc)) from exc
+        _lbl, model = _instantiate_model(target, meta_init=True)
+        return plan_fusion_blueprint(
+            model,
+            inp,
+            gpu=gpu,
+            dtype=dtype,
+            eval_mode=eval_mode,
+            max_regs_per_thread=max_regs,
+            max_halo_radius=max_halo_radius,
+        )
+
     raise KeyError(f"unknown tool: {name}")
 
 
-def handle_mcp_message(msg: dict[str, Any]) -> dict[str, Any] | None:
-    """Process one JSON-RPC 2.0 MCP request dict and return the response dict (or None for notifications)."""
-    method = msg.get("method")
-    req_id = msg.get("id")
-    params = msg.get("params") or {}
+def _parse_blueprint_args(args: dict[str, Any]) -> tuple[str, str, str, str, bool, int, int | None]:
+    from .meter import _parse_dtype
 
-    if method == "notifications/initialized" or (req_id is None and str(method or "").startswith("notifications/")):
+    allowed_keys = {
+        "target",
+        "input_spec",
+        "gpu",
+        "dtype",
+        "eval_mode",
+        "max_regs_per_thread",
+        "max_halo_radius",
+    }
+    unknown = set(args.keys()) - allowed_keys
+    if unknown:
+        raise ValueError(f"unknown argument(s) for proofline_blueprint: {', '.join(sorted(unknown))}")
+
+    target = args.get("target")
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError("'target' must be a non-empty string")
+    input_spec = args.get("input_spec")
+    if not isinstance(input_spec, str) or not input_spec.strip():
+        raise ValueError("'input_spec' must be a non-empty string")
+
+    gpu_spec = args.get("gpu", "rtx5090_measured")
+    if not isinstance(gpu_spec, str) or not gpu_spec.strip():
+        raise ValueError("'gpu' must be a non-empty string")
+
+    dtype = args.get("dtype", "bf16")
+    if not isinstance(dtype, str) or not dtype.strip():
+        raise ValueError("'dtype' must be a non-empty string")
+    _parse_dtype(dtype.strip())
+
+    eval_mode = args.get("eval_mode", True)
+    if not isinstance(eval_mode, bool):
+        raise ValueError(f"'eval_mode' must be a boolean, got {type(eval_mode).__name__}: {eval_mode!r}")
+
+    max_regs = args.get("max_regs_per_thread", 128)
+    if isinstance(max_regs, bool) or not isinstance(max_regs, int):
+        raise ValueError(
+            f"'max_regs_per_thread' must be an integer, got {type(max_regs).__name__}: {max_regs!r}"
+        )
+    if max_regs <= 0:
+        raise ValueError(f"'max_regs_per_thread' must be > 0, got {max_regs}")
+
+    raw_halo = args.get("max_halo_radius", None)
+    max_halo_radius: int | None = None
+    if raw_halo is not None:
+        if isinstance(raw_halo, bool) or not isinstance(raw_halo, int):
+            raise ValueError(
+                f"'max_halo_radius' must be an integer, got {type(raw_halo).__name__}: {raw_halo!r}"
+            )
+        if raw_halo < 0:
+            raise ValueError(f"'max_halo_radius' must be >= 0, got {raw_halo}")
+        max_halo_radius = raw_halo
+
+    return target.strip(), input_spec.strip(), gpu_spec.strip(), dtype.strip(), eval_mode, max_regs, max_halo_radius
+
+
+def handle_mcp_message(msg: Any) -> dict[str, Any] | None:
+    """Process one JSON-RPC 2.0 MCP request dict and return the response dict (or None for notifications)."""
+    if not isinstance(msg, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request: expected JSON object"},
+        }
+
+    has_id = "id" in msg
+    raw_id = msg.get("id")
+    if has_id and raw_id is not None and (isinstance(raw_id, bool) or not isinstance(raw_id, (str, int))):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request: invalid 'id'"},
+        }
+    req_id = raw_id if has_id else None
+
+    if msg.get("jsonrpc") != "2.0":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32600, "message": "Invalid Request: 'jsonrpc' must be '2.0'"},
+        }
+
+    method = msg.get("method")
+    if not isinstance(method, str) or not method:
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32600, "message": "Invalid Request: 'method' must be a non-empty string"},
+        }
+
+    if not has_id or (req_id is None and method.startswith("notifications/")):
         return None
+
+    if "params" in msg and not isinstance(msg["params"], dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32602, "message": "Invalid params: expected JSON object"},
+        }
+    params: dict[str, Any] = msg.get("params") or {}
 
     if method == "initialize":
         return {
@@ -399,19 +536,34 @@ def handle_mcp_message(msg: dict[str, Any]) -> dict[str, Any] | None:
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
 
     if method == "tools/call":
-        tname = str(params.get("name") or "")
-        targs = params.get("arguments") or {}
+        tname = params.get("name")
+        if not isinstance(tname, str) or not tname.strip():
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: 'name' must be a non-empty string"},
+            }
+        if "arguments" in params and not isinstance(params["arguments"], dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: 'arguments' must be an object"},
+            }
+        targs: dict[str, Any] = params.get("arguments") or {}
         try:
-            res = _execute_tool(tname, targs)
+            with contextlib.redirect_stdout(sys.stderr):
+                res = _execute_tool(tname, targs)
+            is_err = bool(isinstance(res, dict) and res.get("trace_error"))
+            text = json.dumps(res, indent=2, ensure_ascii=False, default=str, allow_nan=False)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False, default=str)}],
-                    "isError": False,
+                    "content": [{"type": "text", "text": text}],
+                    "isError": is_err,
                 },
             }
-        except Exception as exc:
+        except (Exception, SystemExit) as exc:
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -435,7 +587,7 @@ def serve_mcp_stdio() -> None:
     use_content_length = False
 
     def _send(obj: dict[str, Any]) -> None:
-        raw = json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8")
+        raw = json.dumps(obj, ensure_ascii=False, default=str, allow_nan=False).encode("utf-8")
         if use_content_length:
             hdr = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
             stdout_buf.write(hdr + raw)
@@ -452,13 +604,32 @@ def serve_mcp_stdio() -> None:
             continue
         if stripped.lower().startswith(b"content-length:"):
             use_content_length = True
-            length = int(stripped.split(b":", 1)[1].strip())
+            try:
+                length = int(stripped.split(b":", 1)[1].strip())
+            except ValueError as exc:
+                while True:
+                    h = stdin_buf.readline()
+                    if not h or h in (b"\r\n", b"\n"):
+                        break
+                _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}})
+                continue
             # Drain remaining header lines until blank line
             while True:
                 h = stdin_buf.readline()
                 if not h or h in (b"\r\n", b"\n"):
                     break
+            if length < 0:
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32600, "message": f"Invalid Request: negative Content-Length ({length})"},
+                    }
+                )
+                continue
             body = stdin_buf.read(length)
+            if not body:
+                break
         else:
             body = stripped
         try:
@@ -466,6 +637,14 @@ def serve_mcp_stdio() -> None:
         except Exception as exc:
             _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}})
             continue
-        resp = handle_mcp_message(msg)
+        try:
+            resp = handle_mcp_message(msg)
+        except (Exception, SystemExit) as exc:
+            safe_id = msg.get("id") if isinstance(msg, dict) and isinstance(msg.get("id"), (str, int)) else None
+            resp = {
+                "jsonrpc": "2.0",
+                "id": safe_id,
+                "error": {"code": -32603, "message": f"Internal error: {type(exc).__name__}: {exc}"},
+            }
         if resp is not None:
             _send(resp)

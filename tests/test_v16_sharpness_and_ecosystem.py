@@ -90,7 +90,7 @@ def test_version_and_hardware_catalog() -> None:
     import proofline
     from proofline.devices import GPU_PRESETS, parse_device_spec
 
-    assert proofline.__version__ == "1.6.0"
+    assert tuple(int(x) for x in proofline.__version__.split(".")[:2]) >= (1, 6)
     for key in (
         "h200",
         "gb200",
@@ -336,8 +336,10 @@ def test_html_report_diff_gate_and_mcp_server(tmp_path: Path) -> None:
     assert html_out.is_file() and "renderRoofline" in doc and "Fuse epilogue" in doc
 
     # 2. MCP JSON-RPC 2.0 protocol end-to-end
+    import proofline
+
     r_init = handle_mcp_message({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
-    assert r_init["result"]["serverInfo"]["version"] == "1.6.0"
+    assert r_init["result"]["serverInfo"]["version"] == proofline.__version__
     assert handle_mcp_message({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
     r_list = handle_mcp_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     tool_names = {t["name"] for t in r_list["result"]["tools"]}

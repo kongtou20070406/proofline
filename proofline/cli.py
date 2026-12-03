@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import importlib
 import importlib.util
 import json
@@ -30,12 +31,12 @@ def _split_spec_and_call(spec: str) -> tuple[str, str, tuple[Any, ...], dict[str
         elif ch == ":" and depth == 0:
             split_idx = i
     if split_idx <= 0:
-        raise SystemExit("model spec must be 'module:factory', 'file.py:factory', or 'file.py:Class(k=v)'")
+        raise ValueError("model spec must be 'module:factory', 'file.py:factory', or 'file.py:Class(k=v)'")
 
     target = spec[:split_idx].strip()
     rhs = spec[split_idx + 1 :].strip()
     if not rhs:
-        raise SystemExit("model spec must include a symbol after ':'")
+        raise ValueError("model spec must include a symbol after ':'")
 
     if "(" not in rhs:
         return target, rhs, (), {}, rhs
@@ -43,9 +44,9 @@ def _split_spec_and_call(spec: str) -> tuple[str, str, tuple[Any, ...], dict[str
     try:
         node = ast.parse(rhs, mode="eval").body
     except SyntaxError as exc:
-        raise SystemExit(f"invalid model call expression {rhs!r}: {exc}") from exc
+        raise ValueError(f"invalid model call expression {rhs!r}: {exc}") from exc
     if not isinstance(node, ast.Call):
-        raise SystemExit(f"model spec right-hand side must be a symbol or call, got {rhs!r}")
+        raise ValueError(f"model spec right-hand side must be a symbol or call, got {rhs!r}")
 
     # Resolve dotted function/class name (e.g. `nn.Linear` or `MyModel`)
     parts: list[str] = []
@@ -54,7 +55,7 @@ def _split_spec_and_call(spec: str) -> tuple[str, str, tuple[Any, ...], dict[str
         parts.append(cur.attr)
         cur = cur.value
     if not isinstance(cur, ast.Name):
-        raise SystemExit(f"unsupported callable expression in model spec: {rhs!r}")
+        raise ValueError(f"unsupported callable expression in model spec: {rhs!r}")
     parts.append(cur.id)
     sym_name = ".".join(reversed(parts))
 
@@ -63,16 +64,16 @@ def _split_spec_and_call(spec: str) -> tuple[str, str, tuple[Any, ...], dict[str
         try:
             pos_args.append(ast.literal_eval(arg))
         except Exception as exc:
-            raise SystemExit(f"model spec positional args must be Python literals: {rhs!r}") from exc
+            raise ValueError(f"model spec positional args must be Python literals: {rhs!r}") from exc
 
     kw_args: dict[str, Any] = {}
     for kw in node.keywords:
         if kw.arg is None:
-            raise SystemExit(f"**kwargs unpacking is not supported in CLI model spec: {rhs!r}")
+            raise ValueError(f"**kwargs unpacking is not supported in CLI model spec: {rhs!r}")
         try:
             kw_args[kw.arg] = ast.literal_eval(kw.value)
         except Exception as exc:
-            raise SystemExit(f"model spec keyword arg {kw.arg!r} must be a Python literal: {rhs!r}") from exc
+            raise ValueError(f"model spec keyword arg {kw.arg!r} must be a Python literal: {rhs!r}") from exc
 
     display = rhs.replace(" ", "")
     return target, sym_name, tuple(pos_args), kw_args, display
@@ -82,18 +83,29 @@ def load_target(spec: str):
     """Load `'pkg.module:factory'`, `'path/to/file.py:factory'`, or `'file.py:Class(d=512)'` as a zero-arg callable."""
     target, sym_name, pos_args, kw_args, _ = _split_spec_and_call(spec)
     if target.endswith(".py"):
+        if not os.path.isfile(target):
+            raise ValueError(f"cannot load module from file: {target!r} (file not found)")
         name = os.path.splitext(os.path.basename(target))[0]
         s = importlib.util.spec_from_file_location(name, target)
         if s is None or s.loader is None:
-            raise SystemExit(f"cannot load module from file: {target!r}")
+            raise ValueError(f"cannot load module from file: {target!r}")
         m = importlib.util.module_from_spec(s)
-        s.loader.exec_module(m)
+        try:
+            s.loader.exec_module(m)
+        except ImportError as exc:
+            raise ValueError(f"cannot load module from file {target!r}: {exc}") from exc
     else:
-        m = importlib.import_module(target)
+        try:
+            m = importlib.import_module(target)
+        except ModuleNotFoundError as exc:
+            raise ValueError(f"cannot import module {target!r}: {exc}") from exc
 
     obj: Any = m
     for attr in sym_name.split("."):
-        obj = getattr(obj, attr)
+        try:
+            obj = getattr(obj, attr)
+        except AttributeError as exc:
+            raise ValueError(f"symbol {sym_name!r} not found in {target!r}: {exc}") from exc
     if pos_args or kw_args:
         return lambda: obj(*pos_args, **kw_args)
     return obj
@@ -155,22 +167,29 @@ def parse_input_spec(spec: str, default_dtype: str = "fp32") -> Any:
 
     raw = spec.strip()
     if not raw:
-        raise SystemExit("--input cannot be empty")
+        raise ValueError("--input cannot be empty")
     parts = [seg.strip() for seg in raw.split(";") if seg.strip()]
+    if not parts:
+        raise ValueError("--input cannot be empty")
 
     # Preserve exact tuple[int, ...] for the classic single bare shape case
     if len(parts) == 1 and "=" not in parts[0] and ":" not in parts[0]:
         try:
-            return tuple(int(x.strip()) for x in parts[0].split(",") if x.strip())
+            dims = tuple(int(x.strip()) for x in parts[0].split(",") if x.strip())
         except ValueError as exc:
-            raise SystemExit(f"invalid --input shape {raw!r}: {exc}") from exc
+            raise ValueError(f"invalid --input shape {raw!r}: {exc}") from exc
+        if not dims:
+            raise ValueError(f"empty --input shape {raw!r}")
+        if any(d < 0 for d in dims):
+            raise ValueError(f"tensor shape dimensions must be >= 0, got {dims}")
+        return dims
 
     def _build_tensor(shape_dtype: str) -> torch.Tensor:
         if ":" in shape_dtype:
             sh_str, dt_tok = shape_dtype.rsplit(":", 1)
             dt_norm = _CLI_DTYPE_MAP.get(dt_tok.strip().lower())
             if dt_norm is None:
-                raise SystemExit(
+                raise ValueError(
                     f"unknown input tensor dtype {dt_tok!r}; supported: {', '.join(sorted(_CLI_DTYPE_MAP))}"
                 )
             dt = getattr(torch, dt_norm)
@@ -180,9 +199,11 @@ def parse_input_spec(spec: str, default_dtype: str = "fp32") -> Any:
         try:
             dims = tuple(int(x.strip()) for x in sh_str.split(",") if x.strip())
         except ValueError as exc:
-            raise SystemExit(f"invalid tensor shape {sh_str!r} in --input") from exc
+            raise ValueError(f"invalid tensor shape {sh_str!r} in --input") from exc
         if not dims:
-            raise SystemExit(f"empty tensor shape in --input segment {shape_dtype!r}")
+            raise ValueError(f"empty tensor shape in --input segment {shape_dtype!r}")
+        if any(d < 0 for d in dims):
+            raise ValueError(f"tensor shape dimensions must be >= 0, got {dims} in {shape_dtype!r}")
         return torch.empty(dims, device="meta", dtype=dt)
 
     pos_items: list[torch.Tensor] = []
@@ -192,7 +213,7 @@ def parse_input_spec(spec: str, default_dtype: str = "fp32") -> Any:
             k, v = seg.split("=", 1)
             key = k.strip()
             if not key:
-                raise SystemExit(f"empty kwarg name in --input segment {seg!r}")
+                raise ValueError(f"empty kwarg name in --input segment {seg!r}")
             kw_items[key] = _build_tensor(v.strip())
         else:
             pos_items.append(_build_tensor(seg))
@@ -331,11 +352,14 @@ def _resolve_llm_config(spec: str, *, allow_hub: bool = False) -> LLMConfig:
                 continue
             rk, sep, rv = part.partition("=")
             if not sep:
-                raise SystemExit(f"invalid --llm spec {part!r}; use preset name, HF config.json, or key=val pairs")
+                raise ValueError(f"invalid --llm spec {part!r}; use preset name, HF config.json, or key=val pairs")
             fk = aliases.get(rk.strip(), rk.strip())
             kwargs[fk] = rv.strip() if fk in ("name", "mlp_type") else int(rv.strip())
-        return LLMConfig(**kwargs)
-    raise SystemExit(
+        try:
+            return LLMConfig(**kwargs)
+        except TypeError as exc:
+            raise ValueError(f"invalid --llm option in {spec!r}: {exc}") from exc
+    raise ValueError(
         f"unknown --llm preset {spec!r}; choose from: {', '.join(sorted(presets))}, pass a config.json / HF repo ID, or key=val pairs"
     )
 
@@ -524,7 +548,7 @@ def _print_llm_summary(rep: dict[str, Any], offload: dict[str, Any] | None = Non
             )
 
 
-def main(argv: list[str] | None = None) -> None:
+def _main_impl(argv: list[str] | None = None) -> None:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     from .subcommands import run_subcommand
 
@@ -534,7 +558,7 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(
         description=(
             "Zero-GPU PyTorch, LLM, GGUF, and ONNX Roofline profiler with Z3 + Lean 4 certificates. "
-            "Subcommands: check | fit | diff | gap | plan | calibrate | lint-triton | mcp"
+            "Subcommands: check | fit | diff | gap | plan | blueprint | calibrate | lint-triton | mcp"
         )
     )
     p.add_argument("--model", nargs="+", default=None, help="one or more 'module:factory' or 'file.py:Class(k=v)' specs")
@@ -663,12 +687,12 @@ def main(argv: list[str] | None = None) -> None:
     if a.symbolic:
         from . import formal_prover
 
-        print(json.dumps(formal_prover.derive_symbolic_bounds(a.symbolic), indent=2, ensure_ascii=False))
+        print(json.dumps(formal_prover.derive_symbolic_bounds(a.symbolic), indent=2, ensure_ascii=False, allow_nan=False))
         return
 
     if a.list_gpus:
         if a.json:
-            print(json.dumps({k: str(v) for k, v in GPU_PRESETS.items()}, indent=2))
+            print(json.dumps({k: str(v) for k, v in GPU_PRESETS.items()}, indent=2, allow_nan=False))
         else:
             for k, v in GPU_PRESETS.items():
                 print("%-22s -> %s" % (k, v))
@@ -678,8 +702,8 @@ def main(argv: list[str] | None = None) -> None:
         gpu, _parsed_n = parse_device_spec(a.gpu)
         if a.gpu.endswith(".json") or os.path.isfile(a.gpu):
             print("using calibrated profile: %s" % gpu, file=info_stream)
-    except KeyError:
-        raise SystemExit("unknown gpu %r; pass a preset (--list-gpus) or path to a profile .json" % a.gpu)
+    except KeyError as exc:
+        raise ValueError("unknown gpu %r; pass a preset (--list-gpus) or path to a profile .json" % a.gpu) from exc
     if a.profile:
         gpu, a0, _ = load_profile(a.profile)
         print("using calibrated profile: %s  a0=%.3fms" % (gpu, a0 * 1e3), file=info_stream)
@@ -704,7 +728,7 @@ def main(argv: list[str] | None = None) -> None:
             spec_tokens=a.spec_tokens,
         )
         if a.json:
-            print(json.dumps(rep_g, indent=2, ensure_ascii=False))
+            print(json.dumps(rep_g, indent=2, ensure_ascii=False, allow_nan=False))
         else:
             print_graph_advice(rep_g)
         return
@@ -745,7 +769,7 @@ def main(argv: list[str] | None = None) -> None:
                     quant=a.quant,
                 )
             if a.json:
-                print(json.dumps(rep_d, indent=2, ensure_ascii=False))
+                print(json.dumps(rep_d, indent=2, ensure_ascii=False, allow_nan=False))
             else:
                 _print_distributed_summary(cfg.name, rep_d, is_recommend=bool(a.recommend_parallel))
             return
@@ -781,7 +805,7 @@ def main(argv: list[str] | None = None) -> None:
                 payload["moe_offload"] = off_rep
             if sw_rep is not None:
                 payload["quantization_sweep"] = sw_rep
-            print(json.dumps(payload, indent=2, ensure_ascii=False))
+            print(json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False))
         else:
             _print_llm_summary(gen_rep, offload=off_rep, sweep=sw_rep)
         return
@@ -789,84 +813,100 @@ def main(argv: list[str] | None = None) -> None:
     if a.from_trace and not a.model and not a.input:
         from .recurrent_and_gap import attribute_from_profiler_trace
 
-        print(json.dumps(attribute_from_profiler_trace(a.from_trace, gpu=gpu, dtype=a.dtype), indent=2, ensure_ascii=False))
+        print(json.dumps(attribute_from_profiler_trace(a.from_trace, gpu=gpu, dtype=a.dtype), indent=2, ensure_ascii=False, allow_nan=False))
         return
     if a.from_trace and bool(a.model) != bool(a.input):
-        raise SystemExit("--from-trace requires BOTH --model and --input when providing a model baseline, or NEITHER for trace-only mode")
+        raise ValueError("--from-trace requires BOTH --model and --input when providing a model baseline, or NEITHER for trace-only mode")
     if not a.model or not a.input:
-        raise SystemExit("--model and --input are required (or use --list-gpus / --llm / --symbolic / --advise-gguf / --from-trace)")
+        raise ValueError("--model and --input are required (or use --list-gpus / --llm / --symbolic / --advise-gguf / --from-trace)")
 
-    if a.custom_ops:
-        for hook_spec in a.custom_ops:
-            if ":" in os.path.basename(hook_spec) or (not hook_spec.endswith(".py") and ":" in hook_spec):
-                hook_fn = load_target(hook_spec)
-                hook_fn()
-            elif hook_spec.endswith(".py"):
-                name = os.path.splitext(os.path.basename(hook_spec))[0]
-                s = importlib.util.spec_from_file_location(name, hook_spec)
-                if s is None or s.loader is None:
-                    raise SystemExit(f"cannot load custom op hook: {hook_spec!r}")
-                m = importlib.util.module_from_spec(s)
-                s.loader.exec_module(m)
-            else:
-                importlib.import_module(hook_spec)
+    json_out = sys.stdout
+    with (contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext()):
+        if a.custom_ops:
+            for hook_spec in a.custom_ops:
+                if ":" in os.path.basename(hook_spec) or (not hook_spec.endswith(".py") and ":" in hook_spec):
+                    hook_fn = load_target(hook_spec)
+                    hook_fn()
+                elif hook_spec.endswith(".py"):
+                    name = os.path.splitext(os.path.basename(hook_spec))[0]
+                    s = importlib.util.spec_from_file_location(name, hook_spec)
+                    if s is None or s.loader is None:
+                        raise ValueError(f"cannot load custom op hook: {hook_spec!r}")
+                    m = importlib.util.module_from_spec(s)
+                    s.loader.exec_module(m)
+                else:
+                    importlib.import_module(hook_spec)
 
-    input_spec = parse_input_spec(a.input, default_dtype=a.dtype)
-    lead_batch = _infer_leading_batch(input_spec)
-    use_meta_init = (not a.no_meta_init) and (not a.profile_gap)
+        input_spec = parse_input_spec(a.input, default_dtype=a.dtype)
+        lead_batch = _infer_leading_batch(input_spec)
+        use_meta_init = (not a.no_meta_init) and (not a.profile_gap)
 
-    models: dict[str, Any] = {}
-    for spec in a.model:
-        name, mod = _instantiate_model(spec, meta_init=use_meta_init)
-        uniq = name
-        suffix = 2
-        while uniq in models:
-            uniq = f"{name}#{suffix}"
-            suffix += 1
-        models[uniq] = mod
+        models: dict[str, Any] = {}
+        for spec in a.model:
+            name, mod = _instantiate_model(spec, meta_init=use_meta_init)
+            uniq = name
+            suffix = 2
+            while uniq in models:
+                uniq = f"{name}#{suffix}"
+                suffix += 1
+            models[uniq] = mod
 
-    if a.dist or a.recommend_parallel:
-        from .distributed import (
-            analyze_distributed_module,
-            emit_distributed_lean4_certificate,
-            infer_interconnect,
-            prove_distributed_step_z3,
-            recommend_optimal_parallelism,
-        )
+        if a.dist or a.recommend_parallel:
+            from .distributed import (
+                analyze_distributed_module,
+                emit_distributed_lean4_certificate,
+                infer_interconnect,
+                prove_distributed_step_z3,
+                recommend_optimal_parallelism,
+            )
 
-        try:
-            fabric = infer_interconnect(gpu, a.interconnect)
-        except ValueError as exc:
-            p.error(str(exc))
-        phase = "forward" if a.phase == "forward" else "train"
-        options = {"interconnect": fabric, "phase": phase, "dtype": a.dtype}
-        reports = {}
-        for name, model in models.items():
-            if a.recommend_parallel:
-                report = recommend_optimal_parallelism(
-                    world_size=a.recommend_parallel,
-                    gpu=gpu,
-                    model=model,
-                    example_input=input_spec,
-                    global_batch_size=lead_batch,
-                    **options,
+            try:
+                fabric = infer_interconnect(gpu, a.interconnect)
+            except ValueError as exc:
+                p.error(str(exc))
+            phase = "forward" if a.phase == "forward" else "train"
+            options = {"interconnect": fabric, "phase": phase, "dtype": a.dtype}
+            reports = {}
+            for name, model in models.items():
+                if a.recommend_parallel:
+                    report = recommend_optimal_parallelism(
+                        world_size=a.recommend_parallel,
+                        gpu=gpu,
+                        model=model,
+                        example_input=input_spec,
+                        global_batch_size=lead_batch,
+                        **options,
+                    )
+                else:
+                    report = analyze_distributed_module(model, input_spec, gpu, a.dist, **options)
+                    if a.formal_z3:
+                        report["z3"] = prove_distributed_step_z3(model, input_spec, gpu, a.dist, **options)
+                    if a.emit_lean:
+                        output = a.emit_lean if len(models) == 1 else f"{a.emit_lean}.{name}.lean"
+                        report["lean"] = emit_distributed_lean4_certificate(
+                            model, input_spec, gpu, a.dist, output, verify=True, **options
+                        )
+                reports[name] = report
+            if a.json:
+                print(
+                    json.dumps(
+                        next(iter(reports.values())) if len(reports) == 1 else reports,
+                        indent=2,
+                        ensure_ascii=False,
+                        allow_nan=False,
+                    ),
+                    file=json_out,
                 )
             else:
-                report = analyze_distributed_module(model, input_spec, gpu, a.dist, **options)
-                if a.formal_z3:
-                    report["z3"] = prove_distributed_step_z3(model, input_spec, gpu, a.dist, **options)
-                if a.emit_lean:
-                    output = a.emit_lean if len(models) == 1 else f"{a.emit_lean}.{name}.lean"
-                    report["lean"] = emit_distributed_lean4_certificate(
-                        model, input_spec, gpu, a.dist, output, verify=True, **options
-                    )
-            reports[name] = report
-        if a.json:
-            print(json.dumps(next(iter(reports.values())) if len(reports) == 1 else reports, indent=2, ensure_ascii=False))
-        else:
-            for name, rep in reports.items():
-                _print_distributed_summary(name, rep, is_recommend=bool(a.recommend_parallel))
-        return
+                for name, rep in reports.items():
+                    _print_distributed_summary(name, rep, is_recommend=bool(a.recommend_parallel))
+            return
+
+        _run_model_analyses(a, models, input_spec, gpu, json_out)
+
+
+def _run_model_analyses(a: argparse.Namespace, models: dict[str, Any], input_spec: Any, gpu: Any, json_out: Any) -> None:
+    from .meter import compare_models, print_compare
 
     json_bundle: dict[str, Any] = {}
     all_failed = False
@@ -1143,10 +1183,18 @@ def main(argv: list[str] | None = None) -> None:
             _print_pack_jobs_summary(mp_c, pk_c)
 
     if a.json:
-        print(json.dumps(json_bundle, indent=2, ensure_ascii=False))
+        print(json.dumps(json_bundle, indent=2, ensure_ascii=False, allow_nan=False), file=json_out)
 
     if all_failed:
         raise SystemExit(1)
+
+
+def main(argv: list[str] | None = None) -> None:
+    try:
+        _main_impl(argv)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
 
 
 if __name__ == "__main__":

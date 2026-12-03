@@ -947,7 +947,7 @@ def compare_models(
     ok_vals = [r["sort_val"] for r in rows if r.get("ok", True)]
     best = max(ok_vals[0], 1e-12) if ok_vals else (max(rows[0]["sort_val"], 1e-12) if rows else 1.0)
     for r in rows:
-        r["vs_best"] = (r["sort_val"] / best) if r.get("ok", True) else float("nan")
+        r["vs_best"] = (r["sort_val"] / best) if r.get("ok", True) else None
     return rows
 
 
