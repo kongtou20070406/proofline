@@ -76,7 +76,7 @@ cmds = emit_launch_configs(deepseek_v3_config(), "8xh200", quant="fp8")
 
 ## 命令入口与多格式前端
 
-Proofline 提供 9 个面向任务的动词子命令（同时 100% 向下兼容全部历史 `--model` / `--llm` 扁平参数）：
+Proofline 提供 10 个面向任务的动词子命令（同时 100% 向下兼容全部历史 `--model` / `--llm` 扁平参数）：
 
 | 子命令 | 用途 | 支持对象 |
 | --- | --- | --- |
@@ -85,10 +85,11 @@ Proofline 提供 9 个面向任务的动词子命令（同时 100% 向下兼容�
 | `proofline diff <A> <B>` | 双模型或双硬件（`--gpu-b`）并排对比、PR Markdown 表格、`--fail-on-regression PCT` | 任意 `check` 对象 |
 | `proofline gap [target]` | 实测校准记分卡（`--scorecard`）、TorchInductor `output_code.py` 融合断层对比（`--inductor-code`）、Chrome Trace 四桶归因（`--from-trace`） | PyTorch 模型 / profiler JSON / Inductor 目录 |
 | `proofline plan <target>` | `--mode lora`（LoRA/QLoRA）、`grpo`（RLVR 后训练）、`diffusion`（多步去噪/CFG）、`train`（6 阶段训练饱和）、`parallel`（6D 并行推荐）、`fuse`（融合蓝图） | PyTorch 模块、LLM 预设、HF `config.json` |
-| `proofline blueprint <target> --input SHAPE` | 零 GPU 启发式融合蓝图规划器：2D SRAM Halo 分块、Min-Cut L2 粗尺度割边、FlashAttention/FlashDecoding（`Br, Bc, split_kv, GQA`）、Eval 静态缓存（`Cached 2D FFT`）、Mermaid 拓扑与 D2K L1/L2/L3 代理任务单 | 可追踪 PyTorch `nn.Module`（`file.py:Class`） |
+| `proofline blueprint <target> --input SHAPE` | 零 GPU 启发式融合蓝图规划器：2D SRAM Halo 分块、Min-Cut L2 粗尺度割边、FlashAttention/FlashDecoding（`Br, Bc, split_kv, GQA`）、Eval 静态缓存（`Cached 2D FFT`）、Mermaid 拓扑、D2K L1/L2/L3 代理任务单与 `--emit-tensorlean` Lean 4 `KernelSpec` | 可追踪 PyTorch `nn.Module`（`file.py:Class`） |
+| `proofline verify-ptx <target>` | 静态/符号 PTX 与 Triton 规则审计：HB 屏障顺序、SMEM/TMA/`wgmma` 数据竞争、分支死锁、Z3 `int32`/循环/TMA 反例与归纳浮点舍入界（`--strict`、`--json`） | `.ptx` 文件或 `@triton.jit`（`file.py:kernel`） |
 | `proofline lint-triton <fn>` | 上卡前静态审计 `@triton.jit` 核的 Roofline、SM 波次填充、SMEM 上限、2 的幂、原子操作与掩码 | `@triton.jit` 核函数（`file.py:kernel`） |
 | `proofline calibrate` | `--measure` 15 秒实机标定、`--inspect <json>` 核验、`--submit <json>` 生成社区脱敏提交片段 | 本地 CUDA / MPS / CPU |
-| `proofline mcp` | 零外部依赖的 JSON-RPC 2.0 stdio MCP 服务，向编码代理暴露 7 个零显存诊断与蓝图工具 | Claude Code、Codex、Cursor、Antigravity |
+| `proofline mcp` | 纯标准库协议实现的 JSON-RPC 2.0 stdio MCP 服务，向编码代理暴露 8 个零显存诊断、蓝图与 PTX 审计工具 | Claude Code、Codex、Cursor、Antigravity |
 
 融合蓝图运行示例：
 
@@ -185,9 +186,14 @@ proofline calibrate --submit profiles/my-gpu.json
 
 - **零 GPU GitHub Actions PR 性能回归门禁**（[`.github/actions/proofline-gate/action.yml`](.github/actions/proofline-gate/action.yml)）：在免费 CPU runner 上几秒跑完基线与候选分支对比，自动输出 Markdown 表格至 `$GITHUB_STEP_SUMMARY`，延迟下界退化超过 `max-regression-pct` 即返回非零退出码。
 - **单文件离线交互式 HTML 报告（`--html report.html`）**：零外部 CDN 依赖，内嵌对数坐标 Roofline 散点图（悬停/点击算子查看 FLOPs、访存与算术强度）、优化瀑布图、启动命令块与硬件/对比表。
-- **内置编码代理 MCP Server（`proofline mcp`）**：零依赖 JSON-RPC 2.0 stdio 服务，向编码代理暴露 `proofline_check`、`proofline_fit`、`proofline_diff`、`proofline_advise`、`proofline_plan`、`proofline_lint_triton` 与 `proofline_blueprint` 7 个工具。
-- **零 GPU 融合蓝图规划器（`proofline blueprint`、`plan_fusion_blueprint`）**：自动把可追踪 PyTorch 计算图划分为启发式融合蓝图，输出 SM 资源合约（SMEM + 寄存器压力与 Occupancy 护栏）、2D 重叠 SRAM Halo 分块（识别循环步 `k=0..3` 寄存器复用）、Min-Cut 粗尺度 L2 驻留割边（自动将 `BilinearUp` 融进下游消费核）、`eval, no_grad` 静态权重缓存（`Cached 2D FFT`）以及 **Online-Softmax FlashAttention / Split-KV FlashDecoding + GQA** 分块方案（`Br, Bc, split_kv` 及 `causal/softcap/bias` 在线融合），直接产出 Mermaid 流程图与 D2K-Bench L1/L2/L3 写核任务单。
+- **内置编码代理 MCP Server（`proofline mcp`）**：纯标准库实现的 JSON-RPC 2.0 stdio MCP 传输（无需额外安装 MCP SDK），向编码代理暴露 `proofline_check`、`proofline_fit`、`proofline_diff`、`proofline_advise`、`proofline_plan`、`proofline_lint_triton`、`proofline_blueprint` 与 `proofline_verify_ptx` 8 个工具。
+- **零 GPU 融合蓝图规划器（`proofline blueprint`、`plan_fusion_blueprint`）**：自动把可追踪 PyTorch 计算图划分为启发式融合蓝图，输出 SM 资源合约（SMEM + 寄存器压力与 Occupancy 护栏）、2D 重叠 SRAM Halo 分块（识别循环步 `k=0..3` 寄存器复用）、Min-Cut 粗尺度 L2 驻留割边（自动将 `BilinearUp` 融进下游消费核）、`eval, no_grad` 静态权重缓存（`Cached 2D FFT`）以及 **Online-Softmax FlashAttention / Split-KV FlashDecoding + GQA** 分块方案（`Br, Bc, split_kv` 及 `causal/softcap/bias` 在线融合），直接产出 Mermaid 流程图、D2K-Bench L1/L2/L3 写核任务单与可选 Lean 4 `KernelSpec` 骨架（`--emit-tensorlean`）。
 - **TorchInductor 融合断层对比与 `@triton.jit` 静态体检**：`analyze_inductor_gap` 解析 TorchInductor `output_code.py` 与规范最优图 $G^*$ 对拍额外核启动与中间 HBM 溢写；`proofline lint-triton` 在上卡前静态检查 SM 波次填充率、SMEM 超限、非 2 次幂 `BLOCK_*`、全局原子操作与缺掩码加载。
+
+### 受 TensorLean 启发的 PTX 与 Triton 静态/符号规则审计（`proofline verify-ptx`）
+
+受 [TensorLean（arXiv:2612.05654）](https://arxiv.org/abs/2612.05654) 启发，`proofline/ptx_verify.py`（`proofline verify-ptx` 与 MCP `proofline_verify_ptx`）对 `.ptx` 汇编与 `@triton.jit` 核执行**上卡前静态与符号规则审计**，并提供 Lean 4 `KernelSpec` 桥接（`emit_tensorlean_spec`、`run_tensorlean_bridge`）：
+- **能力边界**：覆盖所列静态 happens-before 屏障/同步/竞争/死锁规则（缺失 `bar.sync`、Hopper `mbarrier`/`wgmma`/`cp.async.bulk` 序关系、分支不一致屏障、循环相互等待）、Z3 符号反例搜索（`int32` 偏移溢出、循环回绕、非对齐 TMA 覆写；安装可选 `proofline[formal]` / `z3-solver` 时启用 Z3，未安装或 `--no-z3` 时自动回退到确定性纯 Python `static_fallback`）、归纳浮点舍入界（`infer_fp_error_bound`）与候选半环循环不变量（`status="candidate"`）。对 `file.py:kernel` 目标，Proofline 会导入受信任的 Python 模块，并一并审计附带的 `.asm["ptx"]`。`pass` 仅表示所执行的规则集未报出问题——它**并非**全自动 PTX 定理证明器或硬件仿真器。（`run_tensorlean_bridge(..., build=True)` 仅在 Lean 卫生检查通过后，在受信任的本地仓库内运行 `verify.py` 或 `lake build`。）
 
 ## 微架构约束、多精度改图、优化瀑布与多卡并行
 

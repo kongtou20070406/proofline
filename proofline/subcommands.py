@@ -1,6 +1,6 @@
 """
 subcommands -- Task-oriented verb CLI subcommands for Proofline (`check`, `fit`, `diff`,
-               `gap`, `plan`, `blueprint`, `calibrate`, `lint-triton`, `mcp`).
+               `gap`, `plan`, `blueprint`, `verify-ptx`, `calibrate`, `lint-triton`, `mcp`).
 
 Dispatched seamlessly from `proofline.cli:main` whenever argv[0] is a known verb while
 preserving 100% backwards compatibility with all legacy flat `--flag` invocations.
@@ -16,7 +16,7 @@ import sys
 from typing import Any
 
 KNOWN_SUBCOMMANDS = frozenset(
-    {"check", "fit", "diff", "gap", "plan", "blueprint", "calibrate", "lint-triton", "mcp"}
+    {"check", "fit", "diff", "gap", "plan", "blueprint", "verify-ptx", "calibrate", "lint-triton", "mcp"}
 )
 
 
@@ -542,6 +542,7 @@ def _cmd_plan(argv: list[str]) -> None:
     p.add_argument("--world-size", type=int, default=0)
     p.add_argument("--train", action="store_true", help="plan in training mode for --mode fuse")
     p.add_argument("--max-regs", type=int, default=128, help="per-thread register ceiling for --mode fuse")
+    p.add_argument("--emit-tensorlean", action="store_true", help="emit Lean 4 KernelSpec skeleton for --mode fuse")
     p.add_argument("--online", action="store_true")
     p.add_argument("--json", action="store_true")
     a = p.parse_args(argv)
@@ -559,6 +560,8 @@ def _cmd_plan(argv: list[str]) -> None:
         ]
         if a.train:
             fwd_args.append("--train")
+        if a.emit_tensorlean:
+            fwd_args.append("--emit-tensorlean")
         if a.json:
             fwd_args.append("--json")
         _cmd_blueprint(fwd_args)
@@ -665,6 +668,7 @@ def _cmd_blueprint(argv: list[str]) -> None:
     p.add_argument("--max-regs", type=int, default=128, help="per-thread register ceiling before cutting a fused kernel")
     p.add_argument("--mermaid", action="store_true", help="print only the Mermaid flowchart")
     p.add_argument("--d2k", action="store_true", help="print the D2K-Bench L1/L2/L3 coding-agent kernel prompt")
+    p.add_argument("--emit-tensorlean", action="store_true", help="emit Lean 4 TensorLean-style KernelSpec skeleton")
     p.add_argument("--json", action="store_true")
     a = p.parse_args(argv)
 
@@ -681,6 +685,7 @@ def _cmd_blueprint(argv: list[str]) -> None:
             dtype=a.dtype,
             eval_mode=(not a.train),
             max_regs_per_thread=a.max_regs,
+            emit_tensorlean=bool(a.emit_tensorlean),
         )
     if bp.get("trace_error"):
         print(f"error: fusion blueprint trace failed: {bp['trace_error']}", file=sys.stderr)
@@ -710,6 +715,185 @@ def _cmd_blueprint(argv: list[str]) -> None:
             f"occ~{kc['est_occupancy_pct']:.0f}% ({kc['register_spill_risk']}) | {kc['T_fused_us']:.1f} us"
         )
     print("\n```mermaid\n" + bp["mermaid"] + "\n```")
+    if a.emit_tensorlean:
+        tl = bp.get("tensorlean_spec") or bp.get("tensorlean")
+        if tl:
+            print("\n```lean\n" + str(tl).rstrip() + "\n```")
+
+
+def _cmd_verify_ptx(argv: list[str]) -> None:
+    import math
+    from pathlib import Path
+
+    from .cli import load_target
+    from .devices import GPU_PRESETS
+    from .ptx_verify import _normalize_fp_dtype, is_ptx_file_path, verify_ptx_kernel, verify_triton_kernel
+
+    p = argparse.ArgumentParser(
+        prog="proofline verify-ptx",
+        description="Static/symbolic PTX & Triton kernel verification (HB/sync/race/deadlock, Z3 bounds, FP round-off).",
+    )
+    p.add_argument("target", help="'.ptx' file path OR 'file.py:triton_kernel' / 'module:kernel'")
+    p.add_argument("--arch", default=None, help="Target GPU arch (e.g. 'sm_90a', 'sm_100a', 'sm_120') or preset")
+    p.add_argument("--max-dim", type=int, default=131072, help="Symbolic dimension bound for Z3 index/loop checks")
+    p.add_argument("--dtype", default="bf16", help="Element dtype (bf16|fp16|fp32|fp8|tf32)")
+    p.add_argument("--rtol", type=float, default=None, help="Relative numerical specification tolerance")
+    p.add_argument("--atol", type=float, default=None, help="Absolute numerical specification tolerance")
+    p.add_argument("--tol-mode", choices=("allclose", "scaled", "equal"), default=None, help="Tolerance comparison mode")
+    p.add_argument("--input-bound", type=float, default=6.0, help="Bounded input magnitude [-B, B] for FP error bounds")
+    p.add_argument("--no-z3", action="store_true", help="Disable Z3 symbolic offset/loop checks")
+    p.add_argument("--json", action="store_true", help="Emit strict JSON report")
+    p.add_argument("--strict", action="store_true", help="Exit 1 on high-severity findings or fail/parse_error status")
+    a = p.parse_args(argv)
+
+    if a.max_dim <= 0:
+        raise ValueError(f"--max-dim must be > 0, got {a.max_dim}")
+    _normalize_fp_dtype(str(a.dtype), "--dtype")
+    if not math.isfinite(a.input_bound) or a.input_bound <= 0.0:
+        raise ValueError(f"--input-bound must be finite and > 0, got {a.input_bound}")
+    if a.rtol is not None and (not math.isfinite(a.rtol) or a.rtol < 0.0):
+        raise ValueError(f"--rtol must be finite and >= 0, got {a.rtol}")
+    if a.atol is not None and (not math.isfinite(a.atol) or a.atol < 0.0):
+        raise ValueError(f"--atol must be finite and >= 0, got {a.atol}")
+
+    spec_tol: dict[str, Any] | None = None
+    if a.rtol is not None or a.atol is not None or a.tol_mode is not None:
+        spec_tol = {}
+        if a.tol_mode is not None:
+            spec_tol["mode"] = a.tol_mode
+        if a.rtol is not None:
+            spec_tol["rtol"] = float(a.rtol)
+        if a.atol is not None:
+            spec_tol["atol"] = float(a.atol)
+
+    target_str = str(a.target).strip()
+    if not target_str or "\x00" in target_str:
+        raise ValueError("target must be a non-empty '.ptx' path or 'file.py:kernel' spec")
+
+    preset_by_low = {k.lower(): k for k in GPU_PRESETS}
+    sm_to_preset = {
+        "sm_80": "a100",
+        "sm80": "a100",
+        "sm_89": "l40s",
+        "sm89": "l40s",
+        "sm_90": "h100",
+        "sm90": "h100",
+        "sm_90a": "h100",
+        "sm90a": "h100",
+        "sm_100": "b200",
+        "sm100": "b200",
+        "sm_100a": "b200",
+        "sm100a": "b200",
+        "sm_120": "rtx5090_measured",
+        "sm120": "rtx5090_measured",
+        "sm_120a": "rtx5090_measured",
+        "sm120a": "rtx5090_measured",
+    }
+
+    use_z3 = not a.no_z3
+    is_ptx_file = is_ptx_file_path(target_str)
+    s_ptx = target_str.lstrip()
+    while True:
+        if s_ptx.startswith("/*"):
+            end_c = s_ptx.find("*/", 2)
+            if end_c < 0:
+                break
+            s_ptx = s_ptx[end_c + 2 :].lstrip()
+        elif s_ptx.startswith("//"):
+            nl_c = s_ptx.find("\n")
+            if nl_c < 0:
+                s_ptx = ""
+                break
+            s_ptx = s_ptx[nl_c + 1 :].lstrip()
+        else:
+            break
+    is_raw_ptx = (
+        not is_ptx_file
+        and (
+            "\n" in target_str
+            or "\r" in target_str
+            or s_ptx.startswith((".version", ".target", ".entry", ".visible", ".func", ".address_size"))
+        )
+    )
+    if is_ptx_file or is_raw_ptx:
+        if is_ptx_file:
+            if not os.path.isfile(target_str):
+                raise ValueError(f"PTX file not found: {target_str!r}")
+            try:
+                ptx_src = Path(target_str).read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
+                raise ValueError(f"cannot read PTX file {target_str!r}: {exc}") from exc
+        else:
+            ptx_src = target_str
+        ptx_arch = a.arch
+        if ptx_arch is not None:
+            p_key = preset_by_low.get(ptx_arch.strip().lower())
+            if p_key is not None and str(GPU_PRESETS[p_key].arch).startswith("sm"):
+                ptx_arch = GPU_PRESETS[p_key].arch
+        with (contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext()):
+            rep = verify_ptx_kernel(
+                ptx_src,
+                arch=ptx_arch,
+                spec_tol=spec_tol,
+                max_dim=a.max_dim,
+                use_z3=use_z3,
+                input_bound=a.input_bound,
+            )
+    else:
+        triton_gpu = a.arch
+        if triton_gpu is not None:
+            low_arch = triton_gpu.strip().lower()
+            if low_arch in sm_to_preset:
+                triton_gpu = sm_to_preset[low_arch]
+            elif low_arch in preset_by_low:
+                triton_gpu = preset_by_low[low_arch]
+            _parse_gpu_spec(triton_gpu)
+        with (contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext()):
+            fn = load_target(target_str)
+            rep = verify_triton_kernel(
+                fn,
+                dtype=a.dtype,
+                gpu=triton_gpu,
+                max_dim=a.max_dim,
+                use_z3=use_z3,
+                spec_tol=spec_tol,
+                input_bound=a.input_bound,
+            )
+
+    if a.json:
+        print(json.dumps(rep, indent=2, ensure_ascii=False, default=str, allow_nan=False))
+    else:
+        status = rep.get("status", "unknown")
+        arch_lbl = rep.get("target_arch") or rep.get("arch") or rep.get("device") or a.arch or "auto"
+        findings = rep.get("findings") or rep.get("warnings") or []
+        print(
+            f"[Verify-PTX] {target_str} (arch={arch_lbl}) | status={status} | "
+            f"findings={len(findings)} | z3={'on' if use_z3 else 'off'}"
+        )
+        for item in findings:
+            if isinstance(item, dict):
+                sev = str(item.get("severity", "info")).upper()
+                code = str(item.get("code", item.get("bug_class", "CHECK")))
+                msg = str(item.get("message", item.get("detail", "")))
+                print(f"  [{sev} {code}] {msg}")
+            else:
+                print(f"  - {item}")
+
+    if a.strict:
+        findings = rep.get("findings") or rep.get("warnings") or []
+        has_high = any(
+            isinstance(f, dict) and str(f.get("severity", "")).lower() in ("high", "critical", "error")
+            for f in findings
+        )
+        incomplete = (
+            (rep.get("analysis_complete") is False)
+            or (isinstance(rep.get("ptx_audit"), dict) and rep["ptx_audit"].get("analysis_complete") is False)
+            or any(
+                isinstance(k, dict) and k.get("analysis_complete") is False for k in (rep.get("kernels") or [])
+            )
+        )
+        if rep.get("status") in ("fail", "parse_error", "inconclusive") or has_high or incomplete:
+            raise SystemExit(1)
 
 
 def _cmd_calibrate(argv: list[str]) -> None:
@@ -786,6 +970,8 @@ def run_subcommand(argv: list[str]) -> bool:
         _cmd_plan(rest)
     elif cmd == "blueprint":
         _cmd_blueprint(rest)
+    elif cmd == "verify-ptx":
+        _cmd_verify_ptx(rest)
     elif cmd == "calibrate":
         _cmd_calibrate(rest)
     elif cmd == "lint-triton":

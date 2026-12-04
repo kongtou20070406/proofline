@@ -1034,24 +1034,51 @@ class _DAGTraceMeter(TorchDispatchMode):
         elif short == "native_batch_norm" and len(args) > 5:
             node_attrs["bn_training"] = bool(args[5])
 
-        # Record captured Python scalar arguments (used for attention scale/softcap & eval-cache invalidation!)
+        # Record captured Python scalar arguments, operand positions, alpha, and rounding_mode (#72 #5!)
+        node_attrs["n_tensor_inputs"] = len(in_tensors)
+        pos_scalars: list[tuple[int, float | int]] = []
         scalar_args: list[float | int] = []
-        for a_item in args:
+        for pos_i, a_item in enumerate(args):
             if isinstance(a_item, (int, float)) and not isinstance(a_item, bool):
                 scalar_args.append(a_item)
+                pos_scalars.append((pos_i, a_item))
         for k_item, v_item in kwargs.items():
             if k_item in ("alpha", "beta", "value", "other", "min", "max", "diagonal") and isinstance(v_item, (int, float)) and not isinstance(v_item, bool):
                 scalar_args.append(v_item)
+                if k_item == "alpha":
+                    node_attrs["kw_alpha"] = float(v_item)
+                elif k_item == "beta":
+                    node_attrs["kw_beta"] = float(v_item)
+        rm_val = kwargs.get("rounding_mode")
+        if rm_val is None and short in ("div", "divide"):
+            for a_item in args[2:]:
+                if isinstance(a_item, str):
+                    rm_val = a_item
+                    break
+        if rm_val is not None:
+            node_attrs["rounding_mode"] = str(rm_val)
+        if pos_scalars:
+            node_attrs["pos_scalar_idx"] = int(pos_scalars[0][0])
+            node_attrs["pos_scalar_val"] = float(pos_scalars[0][1])
+            if short in ("addmm", "baddbmm"):
+                # Positional `(input, mat1, mat2, beta, alpha)` fallback if passed positionally
+                for pos_i, p_val in pos_scalars:
+                    if pos_i == 3 and "kw_beta" not in node_attrs:
+                        node_attrs["kw_beta"] = float(p_val)
+                    elif pos_i == 4 and "kw_alpha" not in node_attrs:
+                        node_attrs["kw_alpha"] = float(p_val)
         if scalar_args:
             node_attrs["scalar_args"] = tuple(scalar_args)
-            if short in ("mul", "div", "true_divide", "add", "sub", "rsub") and len(in_tensors) == 1:
-                node_attrs["scalar_val"] = float(scalar_args[0])
+            if short in ("mul", "div", "true_divide", "add", "sub", "rsub") and len(in_tensors) == 1 and pos_scalars:
+                node_attrs["scalar_val"] = float(pos_scalars[0][1])
         elif short in ("mul", "div", "true_divide", "add", "sub", "rsub") and len(in_tensors) == 2:
-            for t_s in in_tensors:
+            for t_pos, t_s in enumerate(in_tensors):
                 if t_s.ndim == 0 and id(t_s) in self._const_fill_val:
                     sv_c = float(self._const_fill_val[id(t_s)])
                     node_attrs["scalar_val"] = sv_c
                     node_attrs["scalar_args"] = (sv_c,)
+                    node_attrs["const_tensor_pos"] = int(t_pos)
+                    node_attrs["const_tensor_val"] = sv_c
                     break
 
         # Track constant-fill tensors and structured triangular mask provenance (orientation, diagonal, polarity, fill)

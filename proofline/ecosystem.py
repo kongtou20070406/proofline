@@ -23,6 +23,7 @@ import json
 import math
 import os
 import re
+import textwrap
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -762,23 +763,24 @@ def lint_triton_kernel(
     tensor_bytes_written: float | None = None,
     dtype: str = "bf16",
     gpu: GPU | str | None = None,
+    verify_symbolic: bool = True,
+    max_dim: int = 131072,
 ) -> dict[str, Any]:
-    """Static pre-GPU Roofline, SM-wave, SMEM-tile, and coalescing audit for a `@triton.jit` (or Triton-style) kernel."""
-    from .auto_custom import _parse_triton_kernel_ast, _unwrap_triton_jit
+    """Static pre-GPU Roofline, SM-wave, SMEM-tile, coalescing, and optional Z3 symbolic safety audit for a `@triton.jit` kernel."""
+    from .ptx_verify import _extract_triton_ast_unwrapped
+
+    if not isinstance(verify_symbolic, bool):
+        raise ValueError(f"verify_symbolic must be a bool, got {verify_symbolic!r}")
+    if isinstance(max_dim, bool) or not isinstance(max_dim, int) or max_dim <= 0:
+        raise ValueError(f"max_dim must be a positive integer, got {max_dim!r}")
 
     if isinstance(gpu, str):
         device, _ = parse_device_spec(gpu)
     else:
         device = gpu or GPU_PRESETS["rtx5090_measured"]
 
-    jf, meta_defaults = _unwrap_triton_jit(kernel_obj)
-    parsed = _parse_triton_kernel_ast(jf)
-    if parsed.tree is None and inspect.isfunction(kernel_obj):
-        src = inspect.getsource(kernel_obj)
-        tree = ast.parse(src)
-        fn_def = next((n for n in tree.body if isinstance(n, ast.FunctionDef)), None)
-    else:
-        fn_def = parsed.tree
+    # Always resolve source strictly from the unwrapped kernel `jf`, never an outer wrapper's `_src`! (#72 #6)
+    jf, meta_defaults, fn_def, parsed_fn_name = _extract_triton_ast_unwrapped(kernel_obj)
 
     meta = dict(meta_defaults)
     if block_sizes:
@@ -908,8 +910,51 @@ def lint_triton_kernel(
             }
         )
 
+    kernel_name = parsed_fn_name or getattr(jf, "__name__", None) or getattr(kernel_obj, "__name__", "triton_kernel")
+    symbolic_findings: list[dict[str, Any]] = []
+    if not verify_symbolic:
+        symbolic_status = "disabled"
+    elif fn_def is None:
+        symbolic_status = "unavailable"
+        warnings.append(
+            {
+                "code": "TRITON-SYMBOLIC-UNAVAILABLE",
+                "severity": "medium",
+                "message": (
+                    f"Requested symbolic safety audit could not run for '{kernel_name}': "
+                    "Python AST source is unavailable."
+                ),
+            }
+        )
+    else:
+        from .ptx_verify import _audit_triton_ast_symbolic
+
+        symbolic_status = "checked"
+        int_meta = {str(k): int(v) for k, v in meta.items() if isinstance(v, int) and not isinstance(v, bool)}
+        symbolic_findings, _sym_solver, _sym_stats = _audit_triton_ast_symbolic(
+            fn_def,
+            kernel_name,
+            meta=int_meta,
+            max_dim=max_dim,
+            use_z3=True,
+            grid=grid,
+        )
+        seen_warn = {(w["code"], w["message"]) for w in warnings}
+        for sf in symbolic_findings:
+            if sf.get("severity") == "high":
+                w_key = (str(sf["code"]), str(sf["message"]))
+                if w_key not in seen_warn:
+                    seen_warn.add(w_key)
+                    warnings.append(
+                        {
+                            "code": str(sf["code"]),
+                            "severity": str(sf["severity"]),
+                            "message": str(sf["message"]),
+                        }
+                    )
+
     return {
-        "kernel": parsed.fn_name or getattr(kernel_obj, "__name__", "triton_kernel"),
+        "kernel": kernel_name,
         "device": device.name,
         "dtype": dtype,
         "n_programs": n_programs,
@@ -931,6 +976,8 @@ def lint_triton_kernel(
         "binding": binding,
         "T_floor_us": round(t_floor_us, 3),
         "warnings": warnings,
+        "symbolic_status": symbolic_status,
+        "symbolic_findings": symbolic_findings,
     }
 
 

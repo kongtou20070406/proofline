@@ -78,7 +78,7 @@ cmds = emit_launch_configs(deepseek_v3_config(), "8xh200", quant="fp8")
 
 ## Task Commands & Frontends
 
-Proofline provides 9 task-oriented CLI subcommands (while retaining 100% backwards compatibility with all legacy `--model` / `--llm` flags):
+Proofline provides 10 task-oriented CLI subcommands (while retaining 100% backwards compatibility with all legacy `--model` / `--llm` flags):
 
 | Command | Purpose | Supported Targets |
 | --- | --- | --- |
@@ -87,10 +87,11 @@ Proofline provides 9 task-oriented CLI subcommands (while retaining 100% backwar
 | `proofline diff <A> <B>` | Side-by-side model or hardware diff (`--gpu-b`), PR Markdown table, `--fail-on-regression PCT` | Any `check` target |
 | `proofline gap [target]` | Calibration scorecard (`--scorecard`), TorchInductor `output_code.py` fusion-break diff (`--inductor-code`), Chrome trace attribution (`--from-trace`) | PyTorch model / profiler JSON / Inductor dir |
 | `proofline plan <target>` | `--mode lora` (LoRA/QLoRA), `grpo` (RLVR post-training), `diffusion` (multi-step DiT/CFG), `train` (6-stage saturation), `parallel` (6D search), `fuse` (fusion blueprint) | PyTorch module, LLM preset, HF `config.json` |
-| `proofline blueprint <target> --input SHAPE` | Zero-GPU heuristic multi-kernel fusion planner: 2D SRAM Halo tiles, Min-Cut L2 coarse edges, FlashAttention/FlashDecoding (`Br, Bc, split_kv, GQA`), Eval Static Cache (`Cached 2D FFT`), Mermaid & D2K L1/L2/L3 prompt | Traceable PyTorch `nn.Module` (`file.py:Class`) |
+| `proofline blueprint <target> --input SHAPE` | Zero-GPU heuristic multi-kernel fusion planner: 2D SRAM Halo tiles, Min-Cut L2 coarse edges, FlashAttention/FlashDecoding (`Br, Bc, split_kv, GQA`), Eval Static Cache (`Cached 2D FFT`), Mermaid, D2K L1/L2/L3 prompt & `--emit-tensorlean` Lean 4 `KernelSpec` | Traceable PyTorch `nn.Module` (`file.py:Class`) |
+| `proofline verify-ptx <target>` | Static/symbolic PTX & Triton audit: HB barriers, SMEM/TMA/`wgmma` races, divergence deadlocks, Z3 int32/loop/TMA counterexamples & inductive FP error bounds (`--strict`, `--json`) | `.ptx` file or `@triton.jit` (`file.py:kernel`) |
 | `proofline lint-triton <fn>` | Pre-GPU static Roofline, SM-wave fill, SMEM limit, pow2, atomic & mask audit | `@triton.jit` kernel (`file.py:kernel`) |
 | `proofline calibrate` | `--measure` 15-second live benchmark, `--inspect <json>`, `--submit <json>` for community profiles | Local CUDA / MPS / CPU |
-| `proofline mcp` | Zero-dependency JSON-RPC 2.0 stdio MCP server exposing 7 diagnostic & blueprint tools to coding agents | Claude Code, Codex, Cursor, Antigravity |
+| `proofline mcp` | Pure-stdlib JSON-RPC 2.0 stdio MCP server exposing 8 diagnostic, blueprint & PTX-audit tools to coding agents | Claude Code, Codex, Cursor, Antigravity |
 
 Example fusion blueprint run:
 
@@ -187,9 +188,14 @@ proofline calibrate --submit profiles/my-gpu.json
 
 - **Zero-GPU GitHub Actions PR Regression Gate** ([`.github/actions/proofline-gate/action.yml`](.github/actions/proofline-gate/action.yml)): Runs on standard free CPU runners in seconds, posts a Markdown delta table to `$GITHUB_STEP_SUMMARY`, and exits non-zero when latency floor regresses beyond `max-regression-pct`.
 - **Single-File Offline HTML Reports (`--html report.html`)**: Generates a zero-dependency interactive HTML document with an SVG Log-Log Roofline scatter plot (hover/click each stage for FLOPs, Q bytes, and arithmetic intensity), Optimization Waterfall bar chart, launch commands, and economics/diff tables.
-- **Built-in Coding-Agent MCP Server (`proofline mcp`)**: Zero-dependency JSON-RPC 2.0 stdio server exposing `proofline_check`, `proofline_fit`, `proofline_diff`, `proofline_advise`, `proofline_plan`, `proofline_lint_triton`, and `proofline_blueprint` directly to coding agents.
-- **Roofline Kernel Fusion Blueprint (`proofline blueprint`, `plan_fusion_blueprint`)**: Automatically partitions traceable PyTorch `nn.Module` graphs into heuristic fused kernels with PipeLink-style SM resource contracts (SMEM + register-pressure occupancy guard), 2D overlapped SRAM halo tiling (`k=0..3` rolled loops), Min-Cut L2-resident coarse edges (`BilinearUp` fused into consumer), `eval, no_grad` static weight caching (`Cached 2D FFT`), and **Online-Softmax FlashAttention / Split-KV FlashDecoding + GQA** tiling (`Br, Bc, split_kv, causal/softcap/bias` fused on-the-fly) — emitting both a Mermaid topology diagram and a D2K-Bench L1/L2/L3 agent prompt.
+- **Built-in Coding-Agent MCP Server (`proofline mcp`)**: Pure-stdlib JSON-RPC 2.0 stdio MCP transport (requires no external MCP SDK) exposing `proofline_check`, `proofline_fit`, `proofline_diff`, `proofline_advise`, `proofline_plan`, `proofline_lint_triton`, `proofline_blueprint`, and `proofline_verify_ptx` directly to coding agents.
+- **Roofline Kernel Fusion Blueprint (`proofline blueprint`, `plan_fusion_blueprint`)**: Automatically partitions traceable PyTorch `nn.Module` graphs into heuristic fused kernels with PipeLink-style SM resource contracts (SMEM + register-pressure occupancy guard), 2D overlapped SRAM halo tiling (`k=0..3` rolled loops), Min-Cut L2-resident coarse edges (`BilinearUp` fused into consumer), `eval, no_grad` static weight caching (`Cached 2D FFT`), and **Online-Softmax FlashAttention / Split-KV FlashDecoding + GQA** tiling (`Br, Bc, split_kv, causal/softcap/bias` fused on-the-fly) — emitting a Mermaid topology diagram, a D2K-Bench L1/L2/L3 agent prompt, and an optional Lean 4 `KernelSpec` skeleton (`--emit-tensorlean`).
 - **TorchInductor Fusion-Break Diff & `@triton.jit` Pre-Flight Linter**: `analyze_inductor_gap` parses TorchInductor `output_code.py` to count extra launches and intermediate HBM spills vs. canonical $G^*$; `proofline lint-triton` statically flags SM wave starvation, SMEM overflow, non-power-of-two `BLOCK_*` dims, global atomics, and unmasked loads before launching on GPU.
+
+### TensorLean-Inspired PTX & Triton Static/Symbolic Audit (`proofline verify-ptx`)
+
+Inspired by [TensorLean (arXiv:2612.05654)](https://arxiv.org/abs/2612.05654), `proofline/ptx_verify.py` (`proofline verify-ptx` and MCP `proofline_verify_ptx`) runs a **static and symbolic pre-GPU rule audit** on `.ptx` assembly and `@triton.jit` kernels, plus an optional Lean 4 `KernelSpec` bridge (`emit_tensorlean_spec`, `run_tensorlean_bridge`):
+- **Scope**: Static happens-before barrier/sync/race/deadlock rules (missing `bar.sync`, Hopper `mbarrier`/`wgmma`/`cp.async.bulk` ordering, divergent barriers, cyclic waits), Z3 counterexample search (`int32` offset overflow, loop wraparound, unaligned TMA overwrites — uses optional `proofline[formal]` / `z3-solver` with deterministic pure-Python `static_fallback` when absent), inductive floating-point round-off bounds (`infer_fp_error_bound`), and candidate semiring loop invariants (`status="candidate"`). For `file.py:kernel` targets, Proofline imports the trusted Python module and also audits any attached `.asm["ptx"]`. `pass` indicates that the executed rule set reported no issues—it is **not** a full automated PTX theorem prover or hardware simulator. (`run_tensorlean_bridge(..., build=True)` executes a trusted local repo's `verify.py` or `lake build` only after Lean hygiene checks pass.)
 
 ## Microarchitecture, Precision, Graph Advisor & Multi-GPU Parallelism
 

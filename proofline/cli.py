@@ -20,16 +20,39 @@ if TYPE_CHECKING:
 
 def _split_spec_and_call(spec: str) -> tuple[str, str, tuple[Any, ...], dict[str, Any], str]:
     """Parse `'module_or_file:symbol'` or `'module_or_file:Symbol(arg1, k=v)'` safely via `ast.literal_eval`."""
-    # Split on the LAST ':' that is outside parentheses so Windows drive colons and kwargs stay intact
-    depth = 0
+    def _is_valid_rhs(rhs_txt: str) -> bool:
+        if not rhs_txt:
+            return False
+        if "(" not in rhs_txt:
+            return all(part.isidentifier() for part in rhs_txt.split("."))
+        try:
+            node = ast.parse(rhs_txt, mode="eval").body
+        except SyntaxError:
+            return False
+        return isinstance(node, ast.Call)
+
+    # Validate callable RHS before treating `x:` as a Windows drive-relative prefix (`x:C(s="foo.py:bar")` vs `D:rel.py:fn`)
+    is_drive_colon = False
+    if len(spec) > 2 and spec[0].isalpha() and spec[1] == ":":
+        if spec[2] in ("\\", "/"):
+            is_drive_colon = True
+        elif not _is_valid_rhs(spec[2:].strip()):
+            for j in range(2, len(spec)):
+                if spec[j] == ":" and not any(q in spec[2:j] for q in ('"', "'", "(", ")")) and spec[:j].casefold().endswith(".py"):
+                    is_drive_colon = True
+                    break
+    start_idx = 2 if is_drive_colon else 0
+    cand_indices = [i for i in range(start_idx, len(spec)) if spec[i] == ":"]
+    if not cand_indices:
+        raise ValueError("model spec must be 'module:factory', 'file.py:factory', or 'file.py:Class(k=v)'")
+
     split_idx = -1
-    for i, ch in enumerate(spec):
-        if ch in "([{":
-            depth += 1
-        elif ch in ")]}":
-            depth = max(0, depth - 1)
-        elif ch == ":" and depth == 0:
+    for i in cand_indices:
+        if _is_valid_rhs(spec[i + 1 :].strip()):
             split_idx = i
+            break
+    if split_idx < 0:
+        split_idx = cand_indices[-1]
     if split_idx <= 0:
         raise ValueError("model spec must be 'module:factory', 'file.py:factory', or 'file.py:Class(k=v)'")
 
@@ -81,24 +104,27 @@ def _split_spec_and_call(spec: str) -> tuple[str, str, tuple[Any, ...], dict[str
 
 def load_target(spec: str):
     """Load `'pkg.module:factory'`, `'path/to/file.py:factory'`, or `'file.py:Class(d=512)'` as a zero-arg callable."""
+    import importlib.machinery
+
     target, sym_name, pos_args, kw_args, _ = _split_spec_and_call(spec)
-    if target.endswith(".py"):
+    if target.casefold().endswith(".py"):
         if not os.path.isfile(target):
             raise ValueError(f"cannot load module from file: {target!r} (file not found)")
         name = os.path.splitext(os.path.basename(target))[0]
-        s = importlib.util.spec_from_file_location(name, target)
+        loader = importlib.machinery.SourceFileLoader(name, target)
+        s = importlib.util.spec_from_file_location(name, target, loader=loader)
         if s is None or s.loader is None:
             raise ValueError(f"cannot load module from file: {target!r}")
         m = importlib.util.module_from_spec(s)
         try:
             s.loader.exec_module(m)
-        except ImportError as exc:
-            raise ValueError(f"cannot load module from file {target!r}: {exc}") from exc
+        except (ImportError, SyntaxError, OSError, KeyError, SystemExit) as exc:
+            raise ValueError(f"cannot load module from file {target!r}: {type(exc).__name__}: {exc}") from exc
     else:
         try:
             m = importlib.import_module(target)
-        except ModuleNotFoundError as exc:
-            raise ValueError(f"cannot import module {target!r}: {exc}") from exc
+        except (ImportError, SyntaxError, OSError, KeyError, SystemExit) as exc:
+            raise ValueError(f"cannot import module {target!r}: {type(exc).__name__}: {exc}") from exc
 
     obj: Any = m
     for attr in sym_name.split("."):
@@ -558,7 +584,7 @@ def _main_impl(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(
         description=(
             "Zero-GPU PyTorch, LLM, GGUF, and ONNX Roofline profiler with Z3 + Lean 4 certificates. "
-            "Subcommands: check | fit | diff | gap | plan | blueprint | calibrate | lint-triton | mcp"
+            "Subcommands: check | fit | diff | gap | plan | blueprint | verify-ptx | calibrate | lint-triton | mcp"
         )
     )
     p.add_argument("--model", nargs="+", default=None, help="one or more 'module:factory' or 'file.py:Class(k=v)' specs")

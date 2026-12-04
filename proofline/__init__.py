@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 
 from .advisor import (
     GraphPrescription,
@@ -98,6 +98,14 @@ from .microarch import (
     print_hardware_compare,
 )
 from .precision import PrecisionSpec, precision_sweep, print_precision_sweep
+from .ptx_verify import (
+    emit_tensorlean_spec,
+    infer_fp_error_bound,
+    parse_ptx_kernels,
+    run_tensorlean_bridge,
+    verify_ptx_kernel,
+    verify_triton_kernel,
+)
 from .recurrent_and_gap import (
     analyze_recurrent_rollout,
     attribute_from_profiler_trace,
@@ -216,6 +224,12 @@ __all__ = [
     "PrecisionSpec",
     "precision_sweep",
     "print_precision_sweep",
+    "parse_ptx_kernels",
+    "verify_ptx_kernel",
+    "verify_triton_kernel",
+    "infer_fp_error_bound",
+    "emit_tensorlean_spec",
+    "run_tensorlean_bridge",
     "RewriteGroup",
     "RewriteVariant",
     "enumerate_rewrite_candidates",

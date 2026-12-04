@@ -9,12 +9,16 @@ Antigravity) without shelling out to fragile CLI text parsing:
   - `proofline_advise`     : Ranked computation-graph optimization waterfall
   - `proofline_plan`       : Training saturation, LoRA/QLoRA, GRPO, and multi-GPU parallelism
   - `proofline_lint_triton`: Pre-GPU static Roofline & SM-wave audit for `@triton.jit` kernels
+  - `proofline_blueprint`  : Zero-GPU Roofline kernel fusion partitioner & D2K prompt
+  - `proofline_verify_ptx` : Static/symbolic PTX & Triton HB/race/deadlock, Z3, and FP error audit
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
+import math
+import os
 import sys
 from typing import Any
 
@@ -150,8 +154,37 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "eval_mode": {"type": "boolean", "default": True},
                 "max_regs_per_thread": {"type": "integer", "default": 128, "minimum": 1},
                 "max_halo_radius": {"type": "integer", "minimum": 0},
+                "emit_tensorlean": {"type": "boolean", "default": False},
             },
             "required": ["target", "input_spec"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "proofline_verify_ptx",
+        "description": (
+            "Static and symbolic PTX / Triton kernel soundness audit: checks happens-before barriers, "
+            "SMEM/TMA/wgmma races, warp divergence deadlocks, Z3 int32/loop/TMA counterexamples, "
+            "and inductive FP round-off bounds."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ptx_source": {"type": "string", "description": "Raw PTX source text or path to a .ptx file"},
+                "target": {"type": "string", "description": "'file.py:kernel_fn' or 'module:kernel_fn' for a @triton.jit kernel"},
+                "arch": {"type": "string", "description": "Target GPU arch (e.g. 'sm_90a', 'sm_100a', 'sm_120') or preset name"},
+                "max_dim": {"type": "integer", "default": 131072, "minimum": 1},
+                "dtype": {"type": "string", "default": "bf16"},
+                "rtol": {"type": "number", "minimum": 0.0},
+                "atol": {"type": "number", "minimum": 0.0},
+                "tol_mode": {"type": "string", "enum": ["allclose", "scaled", "equal"], "default": "allclose"},
+                "input_bound": {"type": "number", "default": 6.0, "exclusiveMinimum": 0.0},
+                "use_z3": {"type": "boolean", "default": True},
+            },
+            "oneOf": [
+                {"required": ["ptx_source"]},
+                {"required": ["target"]},
+            ],
             "additionalProperties": False,
         },
     },
@@ -395,7 +428,7 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "proofline_blueprint":
         from .fusion_blueprint import plan_fusion_blueprint
 
-        target, input_spec, gpu_spec, dtype, eval_mode, max_regs, max_halo_radius = _parse_blueprint_args(args)
+        target, input_spec, gpu_spec, dtype, eval_mode, max_regs, max_halo_radius, emit_tensorlean = _parse_blueprint_args(args)
         inp = parse_input_spec(input_spec, default_dtype=dtype)
         try:
             gpu, _ = parse_device_spec(gpu_spec)
@@ -410,12 +443,71 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             eval_mode=eval_mode,
             max_regs_per_thread=max_regs,
             max_halo_radius=max_halo_radius,
+            emit_tensorlean=emit_tensorlean,
         )
+
+    if name == "proofline_verify_ptx":
+        from .devices import GPU_PRESETS
+        from .ptx_verify import verify_ptx_kernel, verify_triton_kernel
+
+        parsed = _parse_verify_ptx_args(args)
+        arch_val = parsed["arch"]
+        preset_by_low = {k.lower(): k for k in GPU_PRESETS}
+        if parsed["ptx_source"] is not None:
+            if arch_val is not None:
+                p_key = preset_by_low.get(arch_val.strip().lower())
+                if p_key is not None and str(GPU_PRESETS[p_key].arch).startswith("sm"):
+                    arch_val = GPU_PRESETS[p_key].arch
+            return verify_ptx_kernel(
+                parsed["ptx_source"],
+                arch=arch_val,
+                spec_tol=parsed["spec_tol"],
+                max_dim=parsed["max_dim"],
+                use_z3=parsed["use_z3"],
+                input_bound=parsed["input_bound"],
+            )
+        if arch_val is not None:
+            sm_to_preset = {
+                "sm_80": "a100",
+                "sm80": "a100",
+                "sm_89": "l40s",
+                "sm89": "l40s",
+                "sm_90": "h100",
+                "sm90": "h100",
+                "sm_90a": "h100",
+                "sm90a": "h100",
+                "sm_100": "b200",
+                "sm100": "b200",
+                "sm_100a": "b200",
+                "sm100a": "b200",
+                "sm_120": "rtx5090_measured",
+                "sm120": "rtx5090_measured",
+                "sm_120a": "rtx5090_measured",
+                "sm120a": "rtx5090_measured",
+            }
+            low_arch = arch_val.strip().lower()
+            if low_arch in sm_to_preset:
+                arch_val = sm_to_preset[low_arch]
+            elif low_arch in preset_by_low:
+                arch_val = preset_by_low[low_arch]
+        fn = load_target(parsed["target"])
+        try:
+            return verify_triton_kernel(
+                fn,
+                dtype=parsed["dtype"],
+                gpu=arch_val,
+                max_dim=parsed["max_dim"],
+                use_z3=parsed["use_z3"],
+                spec_tol=parsed["spec_tol"],
+                input_bound=parsed["input_bound"],
+            )
+        except KeyError as exc:
+            raise ValueError(exc.args[0] if exc.args else str(exc)) from exc
 
     raise KeyError(f"unknown tool: {name}")
 
 
-def _parse_blueprint_args(args: dict[str, Any]) -> tuple[str, str, str, str, bool, int, int | None]:
+def _parse_blueprint_args(args: dict[str, Any]) -> tuple[str, str, str, str, bool, int, int | None, bool]:
     from .meter import _parse_dtype
 
     allowed_keys = {
@@ -426,6 +518,7 @@ def _parse_blueprint_args(args: dict[str, Any]) -> tuple[str, str, str, str, boo
         "eval_mode",
         "max_regs_per_thread",
         "max_halo_radius",
+        "emit_tensorlean",
     }
     unknown = set(args.keys()) - allowed_keys
     if unknown:
@@ -459,9 +552,9 @@ def _parse_blueprint_args(args: dict[str, Any]) -> tuple[str, str, str, str, boo
     if max_regs <= 0:
         raise ValueError(f"'max_regs_per_thread' must be > 0, got {max_regs}")
 
-    raw_halo = args.get("max_halo_radius", None)
     max_halo_radius: int | None = None
-    if raw_halo is not None:
+    if "max_halo_radius" in args:
+        raw_halo = args["max_halo_radius"]
         if isinstance(raw_halo, bool) or not isinstance(raw_halo, int):
             raise ValueError(
                 f"'max_halo_radius' must be an integer, got {type(raw_halo).__name__}: {raw_halo!r}"
@@ -470,7 +563,160 @@ def _parse_blueprint_args(args: dict[str, Any]) -> tuple[str, str, str, str, boo
             raise ValueError(f"'max_halo_radius' must be >= 0, got {raw_halo}")
         max_halo_radius = raw_halo
 
-    return target.strip(), input_spec.strip(), gpu_spec.strip(), dtype.strip(), eval_mode, max_regs, max_halo_radius
+    emit_tensorlean = args.get("emit_tensorlean", False)
+    if not isinstance(emit_tensorlean, bool):
+        raise ValueError(
+            f"'emit_tensorlean' must be a boolean, got {type(emit_tensorlean).__name__}: {emit_tensorlean!r}"
+        )
+
+    return (
+        target.strip(),
+        input_spec.strip(),
+        gpu_spec.strip(),
+        dtype.strip(),
+        eval_mode,
+        max_regs,
+        max_halo_radius,
+        emit_tensorlean,
+    )
+
+
+def _parse_verify_ptx_args(args: dict[str, Any]) -> dict[str, Any]:
+    from .ptx_verify import _normalize_fp_dtype, is_ptx_file_path
+
+    allowed_keys = {
+        "ptx_source",
+        "target",
+        "arch",
+        "max_dim",
+        "dtype",
+        "rtol",
+        "atol",
+        "tol_mode",
+        "input_bound",
+        "use_z3",
+    }
+    unknown = set(args.keys()) - allowed_keys
+    if unknown:
+        raise ValueError(f"unknown argument(s) for proofline_verify_ptx: {', '.join(sorted(unknown))}")
+
+    has_ptx = "ptx_source" in args
+    has_target = "target" in args
+    if has_ptx and has_target:
+        raise ValueError("pass either 'ptx_source' or 'target', not both")
+    if not has_ptx and not has_target:
+        raise ValueError("one of 'ptx_source' or 'target' is required")
+
+    ptx_text: str | None = None
+    target_str: str | None = None
+    if has_ptx:
+        raw_ptx = args["ptx_source"]
+        if not isinstance(raw_ptx, str) or not raw_ptx.strip():
+            raise ValueError("'ptx_source' must be a non-empty string")
+        s_ptx = raw_ptx.strip()
+        if is_ptx_file_path(s_ptx):
+            if "\x00" in s_ptx:
+                raise ValueError(f"invalid PTX file path: {s_ptx!r}")
+            if not os.path.isfile(s_ptx):
+                raise ValueError(f"PTX file not found: {s_ptx!r}")
+            try:
+                with open(s_ptx, "r", encoding="utf-8") as fh:
+                    ptx_text = fh.read()
+            except (OSError, UnicodeError) as exc:
+                raise ValueError(f"cannot read PTX file {s_ptx!r}: {exc}") from exc
+        else:
+            ptx_text = raw_ptx
+    else:
+        raw_target = args["target"]
+        if not isinstance(raw_target, str) or not raw_target.strip():
+            raise ValueError("'target' must be a non-empty string")
+        target_str = raw_target.strip()
+
+    arch: str | None = None
+    if "arch" in args:
+        raw_arch = args["arch"]
+        if not isinstance(raw_arch, str) or not raw_arch.strip():
+            raise ValueError("'arch' must be a non-empty string")
+        arch = raw_arch.strip()
+
+    max_dim = args.get("max_dim", 131072)
+    if isinstance(max_dim, bool) or not isinstance(max_dim, int):
+        raise ValueError(f"'max_dim' must be an integer, got {type(max_dim).__name__}: {max_dim!r}")
+    if max_dim < 1:
+        raise ValueError(f"'max_dim' must be >= 1, got {max_dim}")
+
+    dtype = args.get("dtype", "bf16")
+    if not isinstance(dtype, str) or not dtype.strip():
+        raise ValueError("'dtype' must be a non-empty string")
+    dtype = dtype.strip()
+    _normalize_fp_dtype(dtype, "dtype")
+
+    rtol: float | None = None
+    if "rtol" in args:
+        raw_rtol = args["rtol"]
+        if isinstance(raw_rtol, bool) or not isinstance(raw_rtol, (int, float)):
+            raise ValueError(f"'rtol' must be a number, got {type(raw_rtol).__name__}: {raw_rtol!r}")
+        rtol = float(raw_rtol)
+        if not math.isfinite(rtol) or rtol < 0.0:
+            raise ValueError(f"'rtol' must be finite and >= 0, got {raw_rtol!r}")
+
+    atol: float | None = None
+    if "atol" in args:
+        raw_atol = args["atol"]
+        if isinstance(raw_atol, bool) or not isinstance(raw_atol, (int, float)):
+            raise ValueError(f"'atol' must be a number, got {type(raw_atol).__name__}: {raw_atol!r}")
+        atol = float(raw_atol)
+        if not math.isfinite(atol) or atol < 0.0:
+            raise ValueError(f"'atol' must be finite and >= 0, got {raw_atol!r}")
+
+    tol_mode: str | None = None
+    if "tol_mode" in args:
+        raw_tol_mode = args["tol_mode"]
+        if not isinstance(raw_tol_mode, str) or raw_tol_mode not in ("allclose", "scaled", "equal"):
+            raise ValueError(
+                f"'tol_mode' must be one of 'allclose', 'scaled', 'equal', got {raw_tol_mode!r}"
+            )
+        tol_mode = raw_tol_mode
+
+    spec_tol: dict[str, Any] | None = None
+    if rtol is not None or atol is not None or tol_mode is not None:
+        spec_tol = {}
+        if tol_mode is not None:
+            spec_tol["mode"] = tol_mode
+        if rtol is not None:
+            spec_tol["rtol"] = rtol
+        if atol is not None:
+            spec_tol["atol"] = atol
+
+    input_bound = args.get("input_bound", 6.0)
+    if isinstance(input_bound, bool) or not isinstance(input_bound, (int, float)):
+        raise ValueError(f"'input_bound' must be a number, got {type(input_bound).__name__}: {input_bound!r}")
+    input_bound_f = float(input_bound)
+    if not math.isfinite(input_bound_f) or input_bound_f <= 0.0:
+        raise ValueError(f"'input_bound' must be finite and > 0, got {input_bound!r}")
+
+    use_z3 = args.get("use_z3", True)
+    if not isinstance(use_z3, bool):
+        raise ValueError(f"'use_z3' must be a boolean, got {type(use_z3).__name__}: {use_z3!r}")
+
+    return {
+        "ptx_source": ptx_text,
+        "target": target_str,
+        "arch": arch,
+        "max_dim": max_dim,
+        "dtype": dtype,
+        "spec_tol": spec_tol,
+        "input_bound": input_bound_f,
+        "use_z3": use_z3,
+    }
+
+
+def _reject_nonfinite_json(token: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token!r}")
+
+
+def _has_lone_surrogate(text: str) -> bool:
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
 
 
 def handle_mcp_message(msg: Any) -> dict[str, Any] | None:
@@ -484,7 +730,11 @@ def handle_mcp_message(msg: Any) -> dict[str, Any] | None:
 
     has_id = "id" in msg
     raw_id = msg.get("id")
-    if has_id and raw_id is not None and (isinstance(raw_id, bool) or not isinstance(raw_id, (str, int))):
+    if has_id and raw_id is not None and (
+        isinstance(raw_id, bool)
+        or not isinstance(raw_id, (str, int))
+        or (isinstance(raw_id, str) and _has_lone_surrogate(raw_id))
+    ):
         return {
             "jsonrpc": "2.0",
             "id": None,
@@ -500,7 +750,7 @@ def handle_mcp_message(msg: Any) -> dict[str, Any] | None:
         }
 
     method = msg.get("method")
-    if not isinstance(method, str) or not method:
+    if not isinstance(method, str) or not method or _has_lone_surrogate(method):
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -587,7 +837,10 @@ def serve_mcp_stdio() -> None:
     use_content_length = False
 
     def _send(obj: dict[str, Any]) -> None:
-        raw = json.dumps(obj, ensure_ascii=False, default=str, allow_nan=False).encode("utf-8")
+        try:
+            raw = json.dumps(obj, ensure_ascii=False, default=str, allow_nan=False).encode("utf-8")
+        except UnicodeEncodeError:
+            raw = json.dumps(obj, ensure_ascii=True, default=str, allow_nan=False).encode("ascii")
         if use_content_length:
             hdr = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
             stdout_buf.write(hdr + raw)
@@ -633,7 +886,7 @@ def serve_mcp_stdio() -> None:
         else:
             body = stripped
         try:
-            msg = json.loads(body.decode("utf-8"))
+            msg = json.loads(body.decode("utf-8"), parse_constant=_reject_nonfinite_json)
         except Exception as exc:
             _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}})
             continue
