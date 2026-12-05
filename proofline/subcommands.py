@@ -11,9 +11,23 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import logging
+import math
 import os
 import sys
 from typing import Any
+
+
+@contextlib.contextmanager
+def _suppress_faketensor_logs():
+    """Suppress verbose PyTorch FakeTensor stack traces during guarded CLI tracing."""
+    logger = logging.getLogger("torch._subclasses.fake_tensor")
+    prev_disabled = logger.disabled
+    logger.disabled = True
+    try:
+        yield
+    finally:
+        logger.disabled = prev_disabled
 
 KNOWN_SUBCOMMANDS = frozenset(
     {"check", "fit", "diff", "gap", "plan", "blueprint", "verify-ptx", "calibrate", "lint-triton", "mcp"}
@@ -33,8 +47,6 @@ def _is_llm_like(target: str) -> bool:
     low = target.strip().lower()
     if low.endswith(".json"):
         return True
-    if os.path.isdir(target) and os.path.isfile(os.path.join(target, "config.json")):
-        return True
     if low in (
         "qwen3.8-flash-next",
         "qwen3.5-122b-a10b",
@@ -44,6 +56,8 @@ def _is_llm_like(target: str) -> bool:
         "deepseek-v3",
         "gemma3-27b",
     ):
+        return True
+    if os.path.isdir(target) and os.path.isfile(os.path.join(target, "config.json")):
         return True
     if "=" in target and ":" not in target:
         return True
@@ -122,14 +136,24 @@ def _cmd_check(argv: list[str]) -> None:
     p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--quant", default="w4a16")
     p.add_argument("--advise", action="store_true", help="include ranked optimization waterfall")
+    p.add_argument("--backward", action="store_true", help="include backward-pass and rematerialization advice with --advise")
     p.add_argument("--formal-z3", action="store_true", help="verify lower bound with Z3 SMT")
     p.add_argument("--online", action="store_true", help="allow fetching config.json from HuggingFace Hub")
     p.add_argument("--html", default=None, help="write standalone interactive HTML report to path")
     p.add_argument("--json", action="store_true")
     a = p.parse_args(argv)
 
+    if a.backward:
+        if not a.advise:
+            raise ValueError("--backward on 'proofline check' requires --advise")
+        low_t = a.target.strip().lower()
+        if low_t.endswith((".onnx", ".gguf")) or _is_llm_like(a.target):
+            raise ValueError(
+                "--backward on 'proofline check --advise' is only supported for PyTorch modules"
+            )
+
     gpu, _ = _parse_gpu_spec(a.gpu)
-    with (contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext()):
+    with (contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext()), _suppress_faketensor_logs():
         rep, kind = _evaluate_any_target(
             a.target,
             gpu_spec=a.gpu,
@@ -141,13 +165,21 @@ def _cmd_check(argv: list[str]) -> None:
             quant=a.quant,
             online=a.online,
         )
+        if a.backward and kind != "torch":
+            raise ValueError(f"--backward on 'proofline check --advise' is only supported for PyTorch modules, got {kind}")
 
         advice_rep = None
         if a.advise:
             if kind == "torch":
                 _lbl, mod = _instantiate_model(a.target, meta_init=True)
                 inp = parse_input_spec(a.input, default_dtype=a.dtype)
-                advice_rep = advise_torch_graph(mod, inp, gpu=gpu, dtype=a.dtype)
+                advice_rep = advise_torch_graph(
+                    mod,
+                    inp,
+                    gpu=gpu,
+                    dtype=a.dtype,
+                    include_backward=bool(a.backward),
+                )
             elif kind == "gguf":
                 advice_rep = advise_gguf_graph(a.target, gpu=gpu)
 
@@ -164,6 +196,8 @@ def _cmd_check(argv: list[str]) -> None:
         payload = {k: v for k, v in rep.items() if k not in ("rec",)}
         if advice_rep is not None:
             payload["prescriptions"] = advice_rep.get("prescriptions", [])
+            if advice_rep.get("backward_summary") is not None:
+                payload["backward_summary"] = advice_rep["backward_summary"]
         if z3_rep is not None:
             payload["z3_certificate"] = z3_rep
 
@@ -541,11 +575,28 @@ def _cmd_plan(argv: list[str]) -> None:
     p.add_argument("--steps", type=int, default=28, help="Denoising steps for --mode diffusion")
     p.add_argument("--world-size", type=int, default=0)
     p.add_argument("--train", action="store_true", help="plan in training mode for --mode fuse")
+    p.add_argument("--backward", action="store_true", help="include joint forward+backward blueprint for --mode fuse")
+    p.add_argument(
+        "--recompute",
+        choices=("auto", "store_all", "recompute_cheap"),
+        default=None,
+        help="activation rematerialization policy for --mode fuse --backward",
+    )
+    p.add_argument(
+        "--mem-budget-mb",
+        type=float,
+        default=None,
+        help="saved-activation memory budget in MB (> 0) for --mode fuse --backward",
+    )
     p.add_argument("--max-regs", type=int, default=128, help="per-thread register ceiling for --mode fuse")
     p.add_argument("--emit-tensorlean", action="store_true", help="emit Lean 4 KernelSpec skeleton for --mode fuse")
     p.add_argument("--online", action="store_true")
     p.add_argument("--json", action="store_true")
     a = p.parse_args(argv)
+
+    _validate_mem_budget_mb(a.mem_budget_mb)
+    if a.mode != "fuse" and (a.backward or a.recompute is not None or a.mem_budget_mb is not None):
+        raise ValueError("--backward, --recompute, and --mem-budget-mb are only supported with --mode fuse")
 
     gpu, n_gpu = _parse_gpu_spec(a.gpu)
     if a.mode == "fuse":
@@ -560,6 +611,12 @@ def _cmd_plan(argv: list[str]) -> None:
         ]
         if a.train:
             fwd_args.append("--train")
+        if a.backward:
+            fwd_args.append("--backward")
+        if a.recompute is not None:
+            fwd_args.extend(["--recompute", a.recompute])
+        if a.mem_budget_mb is not None:
+            fwd_args.append(f"--mem-budget-mb={a.mem_budget_mb}")
         if a.emit_tensorlean:
             fwd_args.append("--emit-tensorlean")
         if a.json:
@@ -652,19 +709,40 @@ def _cmd_plan(argv: list[str]) -> None:
         _print_train_saturation_summary(a.target, rep)
 
 
+def _validate_mem_budget_mb(val: float | None) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, bool) or not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"--mem-budget-mb must be finite and > 0, got {val}")
+    return float(val)
+
+
 def _cmd_blueprint(argv: list[str]) -> None:
     from .cli import _instantiate_model, parse_input_spec
     from .fusion_blueprint import plan_fusion_blueprint
 
     p = argparse.ArgumentParser(
         prog="proofline blueprint",
-        description="Zero-GPU Roofline kernel fusion partitioner (2D SRAM Halo, FlashAttention/Decode, Min-Cut L2, Mermaid & D2K prompt).",
+        description="Zero-GPU Roofline kernel fusion partitioner (2D SRAM Halo, FlashAttention/Decode, Min-Cut L2, Backward & Remat, Mermaid & D2K prompt).",
     )
     p.add_argument("target", help="PyTorch module spec ('file.py:Class(k=v)' or 'module:factory')")
     p.add_argument("--input", required=True, help="Input shape/spec, e.g. '2,64,128,128' or '1,1024,512'")
     p.add_argument("--gpu", default="rtx5090_measured")
     p.add_argument("--dtype", default="bf16")
     p.add_argument("--train", action="store_true", help="plan in training mode (disables eval-only static weight cache)")
+    p.add_argument("--backward", action="store_true", help="include joint forward+backward blueprint and activation rematerialization plan")
+    p.add_argument(
+        "--recompute",
+        choices=("auto", "store_all", "recompute_cheap"),
+        default=None,
+        help="activation rematerialization policy for --backward (default: auto)",
+    )
+    p.add_argument(
+        "--mem-budget-mb",
+        type=float,
+        default=None,
+        help="saved-activation memory budget in MB (> 0) for --backward",
+    )
     p.add_argument("--max-regs", type=int, default=128, help="per-thread register ceiling before cutting a fused kernel")
     p.add_argument("--mermaid", action="store_true", help="print only the Mermaid flowchart")
     p.add_argument("--d2k", action="store_true", help="print the D2K-Bench L1/L2/L3 coding-agent kernel prompt")
@@ -674,9 +752,20 @@ def _cmd_blueprint(argv: list[str]) -> None:
 
     if a.max_regs <= 0:
         raise ValueError(f"--max-regs must be > 0, got {a.max_regs}")
+    mem_budget_mb = _validate_mem_budget_mb(a.mem_budget_mb)
+    if not a.backward and (a.recompute is not None or mem_budget_mb is not None):
+        raise ValueError("--recompute and --mem-budget-mb require --backward")
+    fmt_flags = [nm for nm, flag in (("--json", a.json), ("--mermaid", a.mermaid), ("--d2k", a.d2k)) if flag]
+    if len(fmt_flags) > 1:
+        raise ValueError(f"conflicting output format flags: {', '.join(fmt_flags)}")
+    if a.emit_tensorlean and (a.mermaid or a.d2k):
+        which = "--mermaid" if a.mermaid else "--d2k"
+        raise ValueError(f"--emit-tensorlean cannot be combined with {which} (use --json or default human-readable output)")
+
+    recompute_policy = a.recompute or "auto"
     gpu, _ = _parse_gpu_spec(a.gpu)
     inp = parse_input_spec(a.input, default_dtype=a.dtype)
-    with contextlib.redirect_stdout(sys.stderr):
+    with contextlib.redirect_stdout(sys.stderr), _suppress_faketensor_logs():
         _lbl, mod = _instantiate_model(a.target, meta_init=True)
         bp = plan_fusion_blueprint(
             mod,
@@ -685,6 +774,9 @@ def _cmd_blueprint(argv: list[str]) -> None:
             dtype=a.dtype,
             eval_mode=(not a.train),
             max_regs_per_thread=a.max_regs,
+            include_backward=bool(a.backward),
+            recompute_policy=recompute_policy,
+            memory_budget_mb=mem_budget_mb,
             emit_tensorlean=bool(a.emit_tensorlean),
         )
     if bp.get("trace_error"):
@@ -709,11 +801,52 @@ def _cmd_blueprint(argv: list[str]) -> None:
         ec = bp["eval_cached_subgraphs"][0]
         print(f"  [Eval Cache] hoist {', '.join(ec['op_names'])} (saves {ec['saved_HBM_MB']:.2f} MB/step)")
     for kc in bp["kernels"]:
+        inf_tag = " [INFEASIBLE]" if kc.get("infeasible") else ""
         print(
-            f"  {kc['kernel_id']:<4} [{kc['backend']:<19}] {kc['title']} | "
+            f"  {kc['kernel_id']:<4} [{kc['backend']:<19}] {kc['title']}{inf_tag} | "
             f"SMEM={kc['est_smem_kb']:.1f}/{kc['smem_limit_kb']:.0f}KB regs~{kc['est_regs_per_thread']} "
             f"occ~{kc['est_occupancy_pct']:.0f}% ({kc['register_spill_risk']}) | {kc['T_fused_us']:.1f} us"
         )
+    if a.backward:
+        bwd_kernels = bp.get("backward_kernels") or []
+        saved_acts = bp.get("saved_activations") or []
+        tsum = bp.get("training_step_summary")
+        acyclic_flag = tsum.get("all_kernels_acyclic", True) if isinstance(tsum, dict) else True
+        print(f"\n[Backward Blueprint] {len(bwd_kernels)} kernels (recompute={recompute_policy}, acyclic={acyclic_flag})")
+        for bk in bwd_kernels:
+            role = bk.get("bwd_role", "bwd")
+            crit = "crit" if bk.get("critical_path", True) else "parallel"
+            ov = f" || {bk['overlappable_with']}" if bk.get("overlappable_with") else ""
+            inf_tag = " [INFEASIBLE]" if bk.get("infeasible") else ""
+            print(
+                f"  {bk['kernel_id']:<10} [{bk['backend']:<22}] {bk['title']} ({role}, {crit}{ov}){inf_tag} | "
+                f"SMEM={bk['est_smem_kb']:.1f}/{bk['smem_limit_kb']:.0f}KB regs~{bk['est_regs_per_thread']} "
+                f"occ~{bk['est_occupancy_pct']:.0f}% ({bk['register_spill_risk']}) | {bk['T_fused_us']:.1f} us"
+            )
+        if isinstance(tsum, dict):
+            budget_str = ""
+            b_val = tsum.get("memory_budget_mb")
+            if b_val is not None:
+                b_fmt = f"{b_val:.2f}" if float(b_val) >= 0.01 else f"{float(b_val):.4g}"
+                budget_str = f" | budget={b_fmt} MB (exceeded={tsum.get('memory_budget_exceeded', False)})"
+            print(
+                f"  [Saved Activations] store_all={tsum['saved_activations_store_all_mb']:.3f} MB -> "
+                f"planned={tsum['saved_activations_planned_mb']:.3f} MB "
+                f"(saved={tsum['activation_memory_saved_mb']:.3f} MB, extra_recompute={tsum['recompute_extra_gflop']:.4f} GF)"
+                f"{budget_str}"
+            )
+            for sa in saved_acts:
+                sh = "x".join(str(d) for d in (sa.get("shape") or ())) or "scalar"
+                mb = float(sa.get("bytes", 0.0)) / 1e6
+                print(f"    - {sa['tensor_id']} [{sh}] ({mb:.3f} MB): {sa['decision']} ({sa.get('reason', '')})")
+            print(
+                f"  [Joint Step Summary] HBM {tsum['total_hbm_unfused_mb']:.2f} -> {tsum['total_hbm_fused_mb']:.2f} MB "
+                f"({tsum['total_hbm_reduction_x']:.2f}x) | "
+                f"dX_crit={tsum['t_bwd_dx_critical_us']:.1f} us | dW_par={tsum['t_bwd_dw_parallel_us']:.1f} us | "
+                f"bwd serial(dX+dW)={tsum['t_bwd_fused_serial_us']:.1f} us | "
+                f"overlapped(dX||dW)={tsum['t_bwd_fused_overlapped_us']:.1f} us | "
+                f"step {tsum['t_step_unfused_us']:.1f} -> {tsum['t_step_fused_us']:.1f} us ({tsum['est_step_speedup_x']:.2f}x)"
+            )
     print("\n```mermaid\n" + bp["mermaid"] + "\n```")
     if a.emit_tensorlean:
         tl = bp.get("tensorlean_spec") or bp.get("tensorlean")

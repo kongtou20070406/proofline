@@ -68,8 +68,9 @@ def _wrap_ptx(
 def test_version_and_public_exports() -> None:
     import proofline
 
-    assert _read_pyproject_version() == "1.8.0"
-    assert proofline.__version__ == "1.8.0"
+    pkg_ver = _read_pyproject_version()
+    assert tuple(int(x) for x in pkg_ver.split(".")[:2]) >= (1, 8)
+    assert proofline.__version__ == pkg_ver
     expected = (
         "parse_ptx_kernels",
         "verify_ptx_kernel",
@@ -1813,7 +1814,7 @@ def test_cli_verify_ptx_blueprint_tensorlean_and_live_mcp(tmp_path: Path) -> Non
     assert len(lines) == len(mcp_reqs) + len(raw_extra)
     resps = {r["id"]: r for r in (_strict_json_loads(ln) for ln in lines) if r.get("id") is not None}
 
-    assert resps[1]["result"]["serverInfo"]["version"] == "1.8.0"
+    assert resps[1]["result"]["serverInfo"]["version"] == _read_pyproject_version()
     tools = {t["name"]: t for t in resps[2]["result"]["tools"]}
     assert len(tools) == 8
     assert "proofline_verify_ptx" in tools

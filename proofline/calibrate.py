@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from dataclasses import replace
 
@@ -151,6 +152,21 @@ def _infer_apple_topology_defaults(low_name: str) -> tuple[int, float, float]:
 
 
 def save_profile(gpu, a0, path, costs=None):
+    def _require_finite(val: Any, label: str) -> float:
+        if val is None or isinstance(val, bool):
+            raise ValueError(f"required hardware parameter {label!r} must be a finite number, got {val!r}")
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError(f"required hardware parameter {label!r} must be finite, got {val!r}")
+        return fval
+
+    _require_finite(gpu.F, "F")
+    _require_finite(gpu.BW, "BW")
+    _require_finite(gpu.t, "t")
+    _require_finite(gpu.eager_tau, "tau_eager")
+    _require_finite(gpu.tau_graph, "tau_graph")
+    _require_finite(a0, "a0")
+
     d = {
         "name": gpu.name,
         "F": gpu.F,
@@ -179,8 +195,9 @@ def save_profile(gpu, a0, path, costs=None):
     }
     if costs:
         d["costs"] = costs
+    text = json.dumps(d, indent=2, allow_nan=False)
     with open(path, "w", encoding="utf-8", newline="\n") as f:
-        json.dump(d, f, indent=2)
+        f.write(text + "\n")
     return path
 
 
@@ -214,10 +231,23 @@ def load_profile(path):
     else:
         arch = "generic"
 
-    t_val = float(d.get("t") if d.get("t") is not None else d["tau_eager"])
-    tau_e = float(d["tau_eager"]) if d.get("tau_eager") is not None else t_val
-    tau_g = float(d["tau_graph"]) if d.get("tau_graph") is not None else max(0.2e-6, tau_e * 0.25)
-    bw_val = float(d["BW"])
+    def _finite_req(raw_val: Any, label: str) -> float:
+        if raw_val is None or isinstance(raw_val, bool):
+            raise ValueError(f"profile {path!r} has invalid required field {label!r}: {raw_val!r}")
+        fv = float(raw_val)
+        if not math.isfinite(fv):
+            raise ValueError(f"profile {path!r} has non-finite required field {label!r}: {raw_val!r}")
+        return fv
+
+    if "t" not in d and "tau_eager" not in d:
+        raise ValueError(f"profile {path!r} missing required timing field 't' or 'tau_eager'")
+    t_explicit = _finite_req(d["t"], "t") if "t" in d else None
+    tau_e_explicit = _finite_req(d["tau_eager"], "tau_eager") if "tau_eager" in d else None
+    t_val = t_explicit if t_explicit is not None else float(tau_e_explicit)
+    tau_e = tau_e_explicit if tau_e_explicit is not None else t_val
+    tau_g = _finite_req(d["tau_graph"], "tau_graph") if "tau_graph" in d else max(0.2e-6, tau_e * 0.25)
+    bw_val = _finite_req(d.get("BW"), "BW")
+    f_val = _finite_req(d.get("F"), "F")
     unified = bool(d["unified_memory"]) if d.get("unified_memory") is not None else (vendor == "apple")
     host_bw = float(d["host_bw_gbs"]) if d.get("host_bw_gbs") is not None else ((bw_val / 1e9) if unified else 56.0)
     ic_bw = float(d["interconnect_bw_gbs"]) if d.get("interconnect_bw_gbs") is not None else (host_bw if unified else 0.0)
@@ -253,7 +283,7 @@ def load_profile(path):
 
     gpu = GPU(
         name=name,
-        F=float(d["F"]),
+        F=f_val,
         BW=bw_val,
         t=t_val,
         F_fp32=f_fp32,

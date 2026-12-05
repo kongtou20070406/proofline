@@ -1145,14 +1145,35 @@ def format_profile_submission(profile_path: str | Path) -> dict[str, Any]:
         "tensor_gemm_dtype",
         "torch_version",
     )
-    sanitized = {k: raw[k] for k in safe_keys if k in raw}
+    for req_k in ("F", "BW"):
+        rv = raw.get(req_k)
+        if rv is None or isinstance(rv, bool) or not math.isfinite(float(rv)):
+            raise ValueError(f"profile {p!r} has invalid or non-finite required field {req_k!r}: {rv!r}")
+    if "t" not in raw and "tau_eager" not in raw:
+        raise ValueError(f"profile {p!r} missing required timing field 't' or 'tau_eager'")
+    for tk in ("t", "tau_eager", "tau_graph"):
+        if tk in raw:
+            tv = raw[tk]
+            if tv is None or isinstance(tv, bool) or not math.isfinite(float(tv)):
+                raise ValueError(f"profile {p!r} has invalid or non-finite timing field {tk!r}: {tv!r}")
+
+    def _sanitize_json_val(v: Any) -> Any:
+        if isinstance(v, float) and not math.isfinite(v):
+            return None
+        if isinstance(v, dict):
+            return {k: _sanitize_json_val(val) for k, val in v.items()}
+        if isinstance(v, list):
+            return [_sanitize_json_val(val) for val in v]
+        return v
+
+    sanitized = {k: _sanitize_json_val(raw[k]) for k in safe_keys if k in raw}
     slug = re.sub(r"[^a-z0-9]+", "-", gpu.name.lower()).strip("-") or "custom-device"
     suggested_file = f"profiles/{slug}.json"
     markdown = (
         f"### Hardware Calibration Profile: `{gpu.name}`\n\n"
         f"- Suggested path: `{suggested_file}`\n"
         f"- Summary: `{gpu}` | SMs/Cores={gpu.sm_count} | VRAM={gpu.vram_gb:.2f} GiB | unified={gpu.unified_memory}\n\n"
-        f"```json\n{json.dumps(sanitized, indent=2)}\n```\n"
+        f"```json\n{json.dumps(sanitized, indent=2, allow_nan=False)}\n```\n"
     )
     return {
         "suggested_file": suggested_file,

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "proofline"
-version = "1.8.0"
+version = "1.9.0"
 description = "Zero-GPU PyTorch, HuggingFace LLM/MoE, GGUF, and ONNX Roofline profiler with SLO economics, launch emitters, MCP server, and Z3 + Lean 4 certificates."
 readme = "README.md"
 license = { file = "LICENSE" }

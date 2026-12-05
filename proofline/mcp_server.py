@@ -95,12 +95,32 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string"},
-                "input_spec": {"type": "string"},
-                "gpu": {"type": "string", "default": "rtx5090_measured"},
-                "dtype": {"type": "string", "default": "bf16"},
+                "target": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                "input_spec": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "\\S",
+                    "description": "Required for PyTorch module targets (e.g. '1,256,512')",
+                },
+                "gpu": {"type": "string", "minLength": 1, "pattern": "\\S", "default": "rtx5090_measured"},
+                "dtype": {"type": "string", "minLength": 1, "pattern": "\\S", "default": "bf16"},
+                "include_backward": {"type": "boolean", "default": False},
             },
             "required": ["target"],
+            "if": {
+                "properties": {
+                    "target": {"not": {"pattern": "\\.[gG][gG][uU][fF]\\s*$"}},
+                },
+            },
+            "then": {
+                "required": ["target", "input_spec"],
+            },
+            "else": {
+                "properties": {
+                    "include_backward": {"const": False},
+                },
+            },
+            "additionalProperties": False,
         },
     },
     {
@@ -142,7 +162,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "description": (
             "Zero-GPU Roofline kernel fusion partitioner: synthesizes multi-kernel Mermaid blueprint, "
             "2D SRAM Halo tiles, FlashAttention/FlashDecoding online-softmax tiling, Min-Cut L2 edges, "
-            "eval static caches, PipeLink SM resource contracts, and D2K-Bench L1/L2/L3 coding prompt."
+            "eval static caches, joint forward+backward & rematerialization planning, PipeLink SM resource contracts, "
+            "and D2K-Bench L1/L2/L3 coding prompt."
         ),
         "inputSchema": {
             "type": "object",
@@ -152,11 +173,25 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "gpu": {"type": "string", "default": "rtx5090_measured"},
                 "dtype": {"type": "string", "default": "bf16"},
                 "eval_mode": {"type": "boolean", "default": True},
+                "include_backward": {"type": "boolean", "default": False},
+                "recompute_policy": {
+                    "type": "string",
+                    "enum": ["auto", "store_all", "recompute_cheap"],
+                    "description": "Allowed only when include_backward=true (defaults to 'auto')",
+                },
+                "memory_budget_mb": {"type": "number", "exclusiveMinimum": 0.0},
                 "max_regs_per_thread": {"type": "integer", "default": 128, "minimum": 1},
                 "max_halo_radius": {"type": "integer", "minimum": 0},
                 "emit_tensorlean": {"type": "boolean", "default": False},
             },
             "required": ["target", "input_spec"],
+            "if": {
+                "properties": {"include_backward": {"const": True}},
+                "required": ["include_backward"],
+            },
+            "else": {
+                "not": {"anyOf": [{"required": ["recompute_policy"]}, {"required": ["memory_budget_mb"]}]},
+            },
             "additionalProperties": False,
         },
     },
@@ -355,17 +390,17 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return d
 
     if name == "proofline_advise":
-        target = str(args["target"]).strip()
-        gpu, _ = parse_device_spec(str(args.get("gpu", "rtx5090_measured")))
-        dtype = str(args.get("dtype", "bf16"))
+        target, input_spec, gpu_spec, dtype, include_backward = _parse_advise_args(args)
+        try:
+            gpu, _ = parse_device_spec(gpu_spec)
+        except KeyError as exc:
+            raise ValueError(exc.args[0] if exc.args else str(exc)) from exc
         if target.lower().endswith(".gguf"):
             return advise_gguf_graph(target, gpu=gpu)
-        input_spec = args.get("input_spec")
-        if not input_spec:
-            raise ValueError("input_spec is required for PyTorch advise targets")
+        assert input_spec is not None
         _lbl, model = _instantiate_model(target, meta_init=True)
-        inp = parse_input_spec(str(input_spec), default_dtype=dtype)
-        return advise_torch_graph(model, inp, gpu=gpu, dtype=dtype)
+        inp = parse_input_spec(input_spec, default_dtype=dtype)
+        return advise_torch_graph(model, inp, gpu=gpu, dtype=dtype, include_backward=include_backward)
 
     if name == "proofline_plan":
         mode = str(args.get("mode", "lora"))
@@ -428,7 +463,19 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "proofline_blueprint":
         from .fusion_blueprint import plan_fusion_blueprint
 
-        target, input_spec, gpu_spec, dtype, eval_mode, max_regs, max_halo_radius, emit_tensorlean = _parse_blueprint_args(args)
+        (
+            target,
+            input_spec,
+            gpu_spec,
+            dtype,
+            eval_mode,
+            max_regs,
+            max_halo_radius,
+            emit_tensorlean,
+            include_backward,
+            recompute_policy,
+            memory_budget_mb,
+        ) = _parse_blueprint_args(args)
         inp = parse_input_spec(input_spec, default_dtype=dtype)
         try:
             gpu, _ = parse_device_spec(gpu_spec)
@@ -443,6 +490,9 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             eval_mode=eval_mode,
             max_regs_per_thread=max_regs,
             max_halo_radius=max_halo_radius,
+            include_backward=include_backward,
+            recompute_policy=recompute_policy,
+            memory_budget_mb=memory_budget_mb,
             emit_tensorlean=emit_tensorlean,
         )
 
@@ -507,7 +557,54 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     raise KeyError(f"unknown tool: {name}")
 
 
-def _parse_blueprint_args(args: dict[str, Any]) -> tuple[str, str, str, str, bool, int, int | None, bool]:
+def _parse_advise_args(args: dict[str, Any]) -> tuple[str, str | None, str, str, bool]:
+    from .meter import _parse_dtype
+
+    allowed_keys = {"target", "input_spec", "gpu", "dtype", "include_backward"}
+    unknown = set(args.keys()) - allowed_keys
+    if unknown:
+        raise ValueError(f"unknown argument(s) for proofline_advise: {', '.join(sorted(unknown))}")
+
+    target = args.get("target")
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError("'target' must be a non-empty string")
+    target = target.strip()
+
+    gpu_spec = args.get("gpu", "rtx5090_measured")
+    if not isinstance(gpu_spec, str) or not gpu_spec.strip():
+        raise ValueError("'gpu' must be a non-empty string")
+
+    dtype = args.get("dtype", "bf16")
+    if not isinstance(dtype, str) or not dtype.strip():
+        raise ValueError("'dtype' must be a non-empty string")
+    _parse_dtype(dtype.strip())
+
+    include_backward = args.get("include_backward", False)
+    if not isinstance(include_backward, bool):
+        raise ValueError(
+            f"'include_backward' must be a boolean, got {type(include_backward).__name__}: {include_backward!r}"
+        )
+
+    is_gguf = target.lower().endswith(".gguf")
+    if is_gguf and include_backward:
+        raise ValueError("'include_backward=True' is not supported for .gguf targets")
+
+    input_spec: str | None = None
+    if "input_spec" in args:
+        raw_inp = args["input_spec"]
+        if not isinstance(raw_inp, str) or not raw_inp.strip():
+            raise ValueError("'input_spec' must be a non-empty string")
+        input_spec = raw_inp.strip()
+
+    if not is_gguf and not input_spec:
+        raise ValueError("'input_spec' is required for PyTorch advise targets")
+
+    return target, input_spec, gpu_spec.strip(), dtype.strip(), include_backward
+
+
+def _parse_blueprint_args(
+    args: dict[str, Any],
+) -> tuple[str, str, str, str, bool, int, int | None, bool, bool, str, float | None]:
     from .meter import _parse_dtype
 
     allowed_keys = {
@@ -516,6 +613,9 @@ def _parse_blueprint_args(args: dict[str, Any]) -> tuple[str, str, str, str, boo
         "gpu",
         "dtype",
         "eval_mode",
+        "include_backward",
+        "recompute_policy",
+        "memory_budget_mb",
         "max_regs_per_thread",
         "max_halo_radius",
         "emit_tensorlean",
@@ -543,6 +643,32 @@ def _parse_blueprint_args(args: dict[str, Any]) -> tuple[str, str, str, str, boo
     eval_mode = args.get("eval_mode", True)
     if not isinstance(eval_mode, bool):
         raise ValueError(f"'eval_mode' must be a boolean, got {type(eval_mode).__name__}: {eval_mode!r}")
+
+    include_backward = args.get("include_backward", False)
+    if not isinstance(include_backward, bool):
+        raise ValueError(
+            f"'include_backward' must be a boolean, got {type(include_backward).__name__}: {include_backward!r}"
+        )
+
+    recompute_policy = args.get("recompute_policy", "auto")
+    if not isinstance(recompute_policy, str) or recompute_policy not in ("auto", "store_all", "recompute_cheap"):
+        raise ValueError(
+            f"'recompute_policy' must be one of 'auto', 'store_all', 'recompute_cheap', got {recompute_policy!r}"
+        )
+
+    memory_budget_mb: float | None = None
+    if "memory_budget_mb" in args:
+        raw_mem = args["memory_budget_mb"]
+        if isinstance(raw_mem, bool) or not isinstance(raw_mem, (int, float)):
+            raise ValueError(
+                f"'memory_budget_mb' must be a number, got {type(raw_mem).__name__}: {raw_mem!r}"
+            )
+        memory_budget_mb = float(raw_mem)
+        if not math.isfinite(memory_budget_mb) or memory_budget_mb <= 0.0:
+            raise ValueError(f"'memory_budget_mb' must be finite and > 0, got {raw_mem!r}")
+
+    if not include_backward and ("recompute_policy" in args or "memory_budget_mb" in args):
+        raise ValueError("'recompute_policy' and 'memory_budget_mb' require 'include_backward=True'")
 
     max_regs = args.get("max_regs_per_thread", 128)
     if isinstance(max_regs, bool) or not isinstance(max_regs, int):
@@ -578,6 +704,9 @@ def _parse_blueprint_args(args: dict[str, Any]) -> tuple[str, str, str, str, boo
         max_regs,
         max_halo_radius,
         emit_tensorlean,
+        include_backward,
+        recompute_policy,
+        memory_budget_mb,
     )
 
 

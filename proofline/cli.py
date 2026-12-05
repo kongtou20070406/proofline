@@ -142,6 +142,8 @@ def _instantiate_model(spec: str, *, meta_init: bool = True):
 
     _, _, _, _, display_name = _split_spec_and_call(spec)
     factory = load_target(spec)
+    if not callable(factory):
+        raise ValueError(f"model target {spec!r} is not callable")
     if meta_init:
         try:
             with torch.device("meta"):
@@ -149,7 +151,10 @@ def _instantiate_model(spec: str, *, meta_init: bool = True):
             return display_name, mod
         except Exception:
             pass
-    return display_name, factory()
+    try:
+        return display_name, factory()
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"failed to instantiate model {spec!r}: {exc}") from exc
 
 
 _CLI_DTYPE_MAP = {
@@ -581,12 +586,15 @@ def _main_impl(argv: list[str] | None = None) -> None:
     if run_subcommand(raw_argv):
         return
 
+    from . import __version__
+
     p = argparse.ArgumentParser(
         description=(
             "Zero-GPU PyTorch, LLM, GGUF, and ONNX Roofline profiler with Z3 + Lean 4 certificates. "
             "Subcommands: check | fit | diff | gap | plan | blueprint | verify-ptx | calibrate | lint-triton | mcp"
         )
     )
+    p.add_argument("--version", action="version", version=f"proofline {__version__}")
     p.add_argument("--model", nargs="+", default=None, help="one or more 'module:factory' or 'file.py:Class(k=v)' specs")
     p.add_argument(
         "--input",
@@ -633,6 +641,11 @@ def _main_impl(argv: list[str] | None = None) -> None:
         "--advise",
         action="store_true",
         help="emit ranked Computation-Graph Optimization Waterfall (saved us & concrete graph actions)",
+    )
+    p.add_argument(
+        "--backward",
+        action="store_true",
+        help="include backward-pass & activation rematerialization recommendations with --advise",
     )
     p.add_argument(
         "--advise-gguf",
@@ -703,6 +716,8 @@ def _main_impl(argv: list[str] | None = None) -> None:
     a = p.parse_args(raw_argv)
     if a.recommend_parallel < 0:
         p.error("--recommend-parallel requires a positive world size")
+    if a.backward and (not a.advise or a.llm or a.advise_gguf or not a.model):
+        raise ValueError("--backward in legacy CLI is only supported with --model ... --advise")
 
     from .calibrate import load_profile
     from .devices import GPU_PRESETS, parse_device_spec
@@ -1114,8 +1129,9 @@ def _run_model_analyses(a: argparse.Namespace, models: dict[str, Any], input_spe
         from .advisor import advise_torch_graph, print_graph_advice
 
         a_out = {}
+        inc_bwd = bool(a.backward)
         for mname, mod in models.items():
-            adv_rep = advise_torch_graph(mod, input_spec, gpu=gpu, dtype=a.dtype)
+            adv_rep = advise_torch_graph(mod, input_spec, gpu=gpu, dtype=a.dtype, include_backward=inc_bwd)
             a_out[mname] = adv_rep
             if not a.json:
                 print_graph_advice(adv_rep)
@@ -1156,7 +1172,7 @@ def _run_model_analyses(a: argparse.Namespace, models: dict[str, Any], input_spe
             tr_out[mname] = trep
             if not a.json:
                 print(f"\n[Offline Trace Attribution] {mname}:")
-                print(json.dumps(trep, indent=2, ensure_ascii=False))
+                print(json.dumps(trep, indent=2, ensure_ascii=False, allow_nan=False))
         if a.json:
             json_bundle["from_trace"] = tr_out
 
@@ -1169,7 +1185,7 @@ def _run_model_analyses(a: argparse.Namespace, models: dict[str, Any], input_spe
             gp_out[mname] = grep
             if not a.json:
                 print(f"\n[Live Gap Attribution] {mname}:")
-                print(json.dumps(grep, indent=2, ensure_ascii=False))
+                print(json.dumps(grep, indent=2, ensure_ascii=False, allow_nan=False))
         if a.json:
             json_bundle["profile_gap"] = gp_out
 

@@ -119,12 +119,25 @@ class _DAGTraceMeter(TorchDispatchMode):
         self,
         sm_sram_bytes: float = 128.0 * 1024.0,
         b_elem: int = 2,
-        input_requires_grad: bool = False,
+        input_requires_grad: bool | Sequence[bool] = False,
+        respect_grad_mode: bool = False,
     ) -> None:
         super().__init__()
         self.sm_sram_bytes = float(sm_sram_bytes)
         self.b_elem = int(b_elem)
-        self.input_requires_grad = bool(input_requires_grad)
+        if isinstance(input_requires_grad, (tuple, list)):
+            if not all(isinstance(v, bool) for v in input_requires_grad):
+                raise ValueError(f"input_requires_grad sequence elements must be bool, got {input_requires_grad!r}")
+            self._input_requires_grad_flags: list[bool] | None = [bool(v) for v in input_requires_grad]
+            self.input_requires_grad = False
+            self.input_grad_policy: str = "per_tensor_requires_grad"
+        elif isinstance(input_requires_grad, bool):
+            self._input_requires_grad_flags = None
+            self.input_requires_grad = bool(input_requires_grad)
+            self.input_grad_policy = "all_float_inputs" if self.input_requires_grad else "params_only"
+        else:
+            raise ValueError(f"input_requires_grad must be a bool or sequence of bool, got {input_requires_grad!r}")
+        self.respect_grad_mode = bool(respect_grad_mode)
 
         self._live_tensors: list[torch.Tensor] = []
         # id(tensor) -> (root_id, node_id | None, stage_id | None, nbytes, is_param, is_model_input)
@@ -158,6 +171,7 @@ class _DAGTraceMeter(TorchDispatchMode):
         self.final_outputs_bytes: int = 0
         self.final_stage_out_bytes: int = 0
         self.output_node_ids: list[int] = []
+        self.diff_output_node_ids: list[int] = []
         self.mutated_external_node_ids: list[int] = []
         self.model_outputs: list[dict[str, Any]] = []
 
@@ -200,14 +214,31 @@ class _DAGTraceMeter(TorchDispatchMode):
         except Exception:
             self._tensor_view_sig[tid] = (0, tuple(int(s) for s in t.shape), (), int(t.element_size()))
 
-    def register_model_inputs(self, x: Any) -> None:
-        for t in torch_meter._iter_tensors(x):
+    def register_model_inputs(
+        self,
+        x: Any,
+        *,
+        explicit_grad_flags: Sequence[bool] | None = None,
+        apply_tensor_grad: bool = False,
+    ) -> None:
+        flags = explicit_grad_flags if explicit_grad_flags is not None else self._input_requires_grad_flags
+        for idx_t, t in enumerate(torch_meter._iter_tensors(x)):
             tid = id(t)
             self._live_tensors.append(t)
             nb = torch_meter._tensor_nbytes(t)
             self._tinfo[tid] = (tid, None, None, nb, False, True)
             self._init_view_meta(t, tid, nb)
-            self._tensor_carries_grad[tid] = bool(self.input_requires_grad)
+            is_diff = bool(t.is_floating_point() or t.is_complex())
+            if flags is not None:
+                cg = bool((flags[idx_t] if idx_t < len(flags) else False) and is_diff)
+            else:
+                cg = bool(self.input_requires_grad and is_diff)
+            if apply_tensor_grad and is_diff:
+                try:
+                    t.requires_grad_(cg)
+                except Exception:
+                    pass
+            self._tensor_carries_grad[tid] = cg
             self._tensor_trainable_param[tid] = False
             self.model_input_roots.add(tid)
             self.ext_inputs_bytes[tid] = nb
@@ -267,12 +298,22 @@ class _DAGTraceMeter(TorchDispatchMode):
         act_shapes: list[tuple[int, ...]] = []
         param_roots_list: list[int] = []
         param_root_bytes: dict[int, int] = {}
+        trainable_param_roots: list[int] = []
+        trainable_param_root_bytes: dict[int, int] = {}
         first_act_root: int | None = None
         first_act_sig: tuple[Any, ...] | None = None
         has_trainable_param = False
         any_act_carries_grad = False
         gqa_hits: list[tuple[int, int, int, int | None]] = []
         operand_view_mutated: list[bool] = []
+        operand_is_param: list[bool] = []
+        operand_is_buffer: list[bool] = []
+        operand_carries_grad: list[bool] = []
+        operand_trainable_param: list[bool] = []
+        operand_is_diff_dtype: list[bool] = []
+        operand_dtypes: list[str] = []
+        operand_bytes: list[int] = []
+        operand_root_ids: list[int] = []
 
         for idx_i, (root_id, p_nid, _, nb, is_p, is_min) in enumerate(in_infos):
             t_in = in_tensors[idx_i] if idx_i < len(in_tensors) else None
@@ -280,19 +321,40 @@ class _DAGTraceMeter(TorchDispatchMode):
             operand_view_mutated.append(bool(tid != -1 and self._tensor_view_mutated.get(tid, False)))
             b_rng = self._tensor_range.get(tid) if t_in is not None else None
             v_sig = self._tensor_view_sig.get(tid) if t_in is not None else None
+            is_buf = bool((not is_p) and (root_id in self._buffer_root_ids))
+            is_diff_dt = bool(t_in is not None and (t_in.is_floating_point() or t_in.is_complex()))
+            dt_name = str(t_in.dtype).replace("torch.", "") if t_in is not None else ""
+            operand_is_param.append(bool(is_p))
+            operand_is_buffer.append(is_buf)
+            operand_is_diff_dtype.append(is_diff_dt)
+            operand_dtypes.append(dt_name)
+            operand_bytes.append(int(nb))
+            operand_root_ids.append(int(root_id))
             input_parents.append(p_nid)
             if is_p:
                 param_roots_list.append(root_id)
                 param_root_bytes[root_id] = max(param_root_bytes.get(root_id, 0), int(nb))
-                if tid != -1 and self._tensor_trainable_param.get(tid, root_id in self._param_requires_grad):
+                is_tp = bool(
+                    is_diff_dt
+                    and tid != -1
+                    and self._tensor_trainable_param.get(tid, root_id in self._param_requires_grad)
+                )
+                operand_trainable_param.append(is_tp)
+                operand_carries_grad.append(is_tp)
+                if is_tp:
                     has_trainable_param = True
+                    trainable_param_roots.append(root_id)
+                    trainable_param_root_bytes[root_id] = max(trainable_param_root_bytes.get(root_id, 0), int(nb))
             else:
+                operand_trainable_param.append(False)
                 if t_in is not None:
                     act_shapes.append(tuple(int(s) for s in t_in.shape))
                 if first_act_root is None:
                     first_act_root = root_id
                     first_act_sig = (root_id, b_rng, v_sig)
-                if tid != -1 and self._tensor_carries_grad.get(tid, False):
+                act_cg = bool(is_diff_dt and (not is_buf) and tid != -1 and self._tensor_carries_grad.get(tid, False))
+                operand_carries_grad.append(act_cg)
+                if act_cg:
                     any_act_carries_grad = True
                 if p_nid is None:
                     ek = (root_id, b_rng, v_sig)
@@ -304,6 +366,10 @@ class _DAGTraceMeter(TorchDispatchMode):
                                 "bytes": int(nb),
                                 "shape": tuple(int(s) for s in t_in.shape) if t_in is not None else (),
                                 "is_model_input": bool(is_min),
+                                "is_buffer": is_buf,
+                                "carries_grad": act_cg,
+                                "is_diff_dtype": is_diff_dt,
+                                "dtype": dt_name,
                                 "byte_range": b_rng,
                                 "view_sig": v_sig,
                             }
@@ -324,10 +390,20 @@ class _DAGTraceMeter(TorchDispatchMode):
             "input_root_sig": first_act_sig,
             "param_root_ids": tuple(param_roots_list),
             "param_root_bytes": param_root_bytes,
+            "trainable_param_root_ids": tuple(trainable_param_roots),
+            "trainable_param_root_bytes": trainable_param_root_bytes,
             "has_trainable_param": has_trainable_param,
             "any_act_carries_grad": any_act_carries_grad,
             "gqa_hits": gqa_hits,
             "operand_view_mutated": tuple(operand_view_mutated),
+            "operand_is_param": tuple(operand_is_param),
+            "operand_is_buffer": tuple(operand_is_buffer),
+            "operand_carries_grad": tuple(operand_carries_grad),
+            "operand_trainable_param": tuple(operand_trainable_param),
+            "operand_is_diff_dtype": tuple(operand_is_diff_dtype),
+            "operand_dtypes": tuple(operand_dtypes),
+            "operand_bytes": tuple(operand_bytes),
+            "operand_root_ids": tuple(operand_root_ids),
         }
 
     def _record_stage_read(
@@ -387,12 +463,15 @@ class _DAGTraceMeter(TorchDispatchMode):
         seen_stage: dict[int, int] = {}
         out_nids: list[int] = []
         seen_out_nids: set[int] = set()
+        diff_out_nids: list[int] = []
+        seen_diff_out_nids: set[int] = set()
         model_outs: list[dict[str, Any]] = []
         tot_untracked_dag = 0
         tot_stage = 0
         for t in torch_meter._iter_tensors(out):
             tid = id(t)
             nb_t = torch_meter._tensor_nbytes(t)
+            is_diff_ot = bool(t.is_floating_point() or t.is_complex())
             if tid not in self._tinfo:
                 tot_untracked_dag += nb_t
                 if self.stage_flops:
@@ -404,10 +483,12 @@ class _DAGTraceMeter(TorchDispatchMode):
                         "bytes": nb_t,
                         "shape": tuple(int(s) for s in t.shape),
                         "is_model_input": False,
+                        "carries_grad": False,
                     }
                 )
                 continue
             root_id, p_nid, p_sid, nb, _, is_min = self._get_info(t)
+            cg_out = bool(is_diff_ot and self._tensor_carries_grad.get(tid, False))
             max_nb = self._root_bytes.get(root_id, max(nb, nb_t))
             b_rng = self._tensor_range.get(tid)
             if b_rng is not None:
@@ -420,6 +501,9 @@ class _DAGTraceMeter(TorchDispatchMode):
             if p_nid is not None and p_nid not in seen_out_nids:
                 seen_out_nids.add(p_nid)
                 out_nids.append(p_nid)
+            if p_nid is not None and cg_out and p_nid not in seen_diff_out_nids:
+                seen_diff_out_nids.add(p_nid)
+                diff_out_nids.append(p_nid)
             model_outs.append(
                 {
                     "node_id": p_nid,
@@ -427,6 +511,7 @@ class _DAGTraceMeter(TorchDispatchMode):
                     "bytes": int(nb),
                     "shape": tuple(int(s) for s in t.shape),
                     "is_model_input": bool(is_min),
+                    "carries_grad": cg_out,
                 }
             )
             if p_sid is None:
@@ -454,6 +539,7 @@ class _DAGTraceMeter(TorchDispatchMode):
         self.final_outputs_bytes = tot_dag
         self.final_stage_out_bytes = tot_stage
         self.output_node_ids = out_nids
+        self.diff_output_node_ids = diff_out_nids
         mut_nids: list[int] = []
         seen_mut: set[int] = set()
         for mroot in self._mutated_external_roots:
@@ -568,13 +654,14 @@ class _DAGTraceMeter(TorchDispatchMode):
             if in_infos:
                 root_id, p_nid, p_sid, _, is_p, is_min = in_infos[0]
                 in0_id = id(in_tensors[0]) if in_tensors else -1
-                cg0 = self._tensor_carries_grad.get(in0_id, False)
-                tp0 = self._tensor_trainable_param.get(in0_id, False)
+                grad_active_v = (not self.respect_grad_mode) or bool(torch.is_grad_enabled())
+                cg0 = self._tensor_carries_grad.get(in0_id, False) if grad_active_v else False
+                tp0 = self._tensor_trainable_param.get(in0_id, False) if grad_active_v else False
                 for ot in out_tensors:
                     oid = id(ot)
                     self._live_tensors.append(ot)
                     self._tinfo[oid] = (root_id, p_nid, p_sid, torch_meter._tensor_nbytes(ot), is_p, is_min)
-                    self._tensor_carries_grad[oid] = cg0
+                    self._tensor_carries_grad[oid] = bool(cg0 and (ot.is_floating_point() or ot.is_complex()))
                     self._tensor_trainable_param[oid] = tp0
             return
 
@@ -632,8 +719,9 @@ class _DAGTraceMeter(TorchDispatchMode):
         else:
             q_hk_fwd = q_fwd
 
-        req_grad_in = bool(op_meta["any_act_carries_grad"])
-        req_grad_param = bool(op_meta["has_trainable_param"])
+        grad_active = (not self.respect_grad_mode) or bool(torch.is_grad_enabled())
+        req_grad_in = bool(grad_active and op_meta["any_act_carries_grad"])
+        req_grad_param = bool(grad_active and op_meta["has_trainable_param"])
         w_bwd_dx = float(cost.bwd_dx_ratio) * w_fwd if req_grad_in else 0.0
         w_bwd_dw = float(cost.bwd_dw_ratio) * w_fwd if req_grad_param else 0.0
         q_hk_bwd = (q_hk_fwd if req_grad_in else 0.0) + (q_hk_fwd if req_grad_param else 0.0)
@@ -645,11 +733,14 @@ class _DAGTraceMeter(TorchDispatchMode):
         q_bwd_store = out_bytes * (2.0 if req_grad_in else 1.0) + act_save + (param_b if req_grad_param else 0.0)
         q_bwd_remat = out_bytes * (2.0 if req_grad_in else 1.0) + (param_b if req_grad_param else 0.0)
 
+        op_cg_eff = op_meta["operand_carries_grad"] if grad_active else tuple(False for _ in op_meta["operand_carries_grad"])
+        op_tp_eff = op_meta["operand_trainable_param"] if grad_active else tuple(False for _ in op_meta["operand_trainable_param"])
         node_attrs: dict[str, Any] = {
             "is_custom_op": not cost.is_builtin_aten,
             "act_in_bytes": act_save,
             "param_bytes": param_b,
             "out_bytes": out_bytes,
+            "grad_enabled": bool(grad_active),
         }
         if cost.extra_attrs:
             node_attrs.update(cost.extra_attrs)
@@ -658,18 +749,47 @@ class _DAGTraceMeter(TorchDispatchMode):
             node_attrs["input_root_sig"] = op_meta["input_root_sig"]
         node_attrs["input_parents"] = op_meta["input_parents"]
         node_attrs["operand_view_mutated"] = op_meta["operand_view_mutated"]
+        node_attrs["operand_is_param"] = op_meta["operand_is_param"]
+        node_attrs["operand_is_buffer"] = op_meta["operand_is_buffer"]
+        node_attrs["operand_carries_grad"] = op_cg_eff
+        node_attrs["operand_trainable_param"] = op_tp_eff
+        node_attrs["operand_is_diff_dtype"] = op_meta["operand_is_diff_dtype"]
+        node_attrs["operand_dtypes"] = op_meta["operand_dtypes"]
+        node_attrs["operand_bytes"] = op_meta["operand_bytes"]
+        node_attrs["operand_root_ids"] = op_meta["operand_root_ids"]
         node_attrs["external_inputs"] = op_meta["external_inputs"]
         node_attrs["input_act_shapes"] = op_meta["input_act_shapes"]
         node_attrs["param_root_ids"] = op_meta["param_root_ids"]
         node_attrs["param_root_bytes"] = op_meta["param_root_bytes"]
+        node_attrs["trainable_param_root_ids"] = op_meta["trainable_param_root_ids"] if grad_active else ()
+        node_attrs["trainable_param_root_bytes"] = op_meta["trainable_param_root_bytes"] if grad_active else {}
         node_attrs["act_in_bytes"] = float(sum(nb for _, _, _, nb, is_p, _ in in_infos if not is_p))
         node_attrs["param_bytes"] = float(sum(nb for _, _, _, nb, is_p, _ in in_infos if is_p))
         node_attrs["out_bytes"] = float(sum(torch_meter._tensor_nbytes(ot) for ot in out_tensors))
+        node_attrs["primary_out_bytes"] = (
+            float(torch_meter._tensor_nbytes(out_tensors[0])) if out_tensors else node_attrs["out_bytes"]
+        )
         node_attrs["eval_param_only"] = bool(has_param and not any_act_input)
         node_attrs["has_external_input"] = bool(op_meta["external_inputs"])
         node_attrs["in_shapes"] = tuple(tuple(int(s) for s in t.shape) for t in in_tensors[:4])
         if out_tensors:
             node_attrs["out_shape"] = tuple(int(s) for s in out_tensors[0].shape)
+        if cost.kind == "sdpa":
+            node_attrs["q_carries_grad"] = bool(op_cg_eff[0]) if len(op_cg_eff) >= 1 else False
+            node_attrs["k_carries_grad"] = bool(op_cg_eff[1]) if len(op_cg_eff) >= 2 else False
+            node_attrs["v_carries_grad"] = bool(op_cg_eff[2]) if len(op_cg_eff) >= 3 else False
+            if node_attrs.get("has_attn_mask"):
+                mask_idx = 3 if len(in_tensors) >= 4 else -1
+                if mask_idx >= 0:
+                    mt = in_tensors[mask_idx]
+                    m_is_float = bool(mt.is_floating_point())
+                    node_attrs.setdefault("attn_mask_is_float", m_is_float)
+                    node_attrs.setdefault("attn_mask_is_bool", bool(mt.dtype == torch.bool))
+                    node_attrs["attn_mask_carries_grad"] = bool(m_is_float and op_cg_eff[mask_idx])
+                else:
+                    node_attrs.setdefault("attn_mask_carries_grad", False)
+            else:
+                node_attrs.setdefault("attn_mask_carries_grad", False)
         if cost.kind == "sdpa" and len(in_tensors) >= 2:
             qt, kt = in_tensors[0], in_tensors[1]
             vt = in_tensors[2] if len(in_tensors) >= 3 else kt
@@ -746,7 +866,7 @@ class _DAGTraceMeter(TorchDispatchMode):
             self._root_bytes[oid] = nb_o
             self._root_latest_writer[oid] = (nid, sid)
             self._root_readers_since_write[oid] = []
-            self._tensor_carries_grad[oid] = out_carries_grad
+            self._tensor_carries_grad[oid] = bool(out_carries_grad and (ot.is_floating_point() or ot.is_complex()))
             self._tensor_trainable_param[oid] = False
             try:
                 self._tensor_view_sig[oid] = (
@@ -787,8 +907,9 @@ class _DAGTraceMeter(TorchDispatchMode):
                 base_max = self._root_bytes.get(root_id, 0)
                 in0 = in_tensors[0] if in_tensors else None
                 in0_id = id(in0) if in0 is not None else -1
-                cg0 = False if short == "detach" else self._tensor_carries_grad.get(in0_id, False)
-                tp0 = False if short == "detach" else self._tensor_trainable_param.get(in0_id, False)
+                grad_active_v = (not self.respect_grad_mode) or bool(torch.is_grad_enabled())
+                cg0 = False if (short == "detach" or not grad_active_v) else self._tensor_carries_grad.get(in0_id, False)
+                tp0 = False if (short == "detach" or not grad_active_v) else self._tensor_trainable_param.get(in0_id, False)
                 in0_is_causal = root_id in self._causal_mask_roots or (p_nid is not None and p_nid in self._causal_mask_nodes)
                 if in0_id in self._mask_provenance:
                     in0_mprov = self._mask_provenance[in0_id]
@@ -808,7 +929,7 @@ class _DAGTraceMeter(TorchDispatchMode):
                     nb = torch_meter._tensor_nbytes(ot)
                     capped_nb = min(nb, base_max) if base_max else nb
                     self._tinfo[oid] = (root_id, p_nid, p_sid, capped_nb, is_p, is_min)
-                    self._tensor_carries_grad[oid] = cg0
+                    self._tensor_carries_grad[oid] = bool(cg0 and (ot.is_floating_point() or ot.is_complex()))
                     self._tensor_trainable_param[oid] = tp0
 
                     # Classify whether this view preserves the exact last-2 (row, col) axis mapping
@@ -963,8 +1084,16 @@ class _DAGTraceMeter(TorchDispatchMode):
         q_in = sum(in_bytes_dedup.values())
         q_fwd = float(q_in + out_bytes)
 
-        req_grad_in = bool(op_meta["any_act_carries_grad"])
-        req_grad_param = bool(op_meta["has_trainable_param"])
+        grad_active = (not self.respect_grad_mode) or bool(torch.is_grad_enabled())
+        is_non_diff_creation = short in (
+            "zeros_like", "ones_like", "full_like", "empty_like",
+            "new_zeros", "new_ones", "new_empty", "new_full",
+            "rand_like", "randn_like", "randint_like",
+            "zeros", "ones", "full", "empty", "arange", "linspace", "eye",
+        )
+        eff_grad_active = bool(grad_active and not is_non_diff_creation)
+        req_grad_in = bool(eff_grad_active and op_meta["any_act_carries_grad"])
+        req_grad_param = bool(eff_grad_active and op_meta["has_trainable_param"])
 
         q_hk_fwd = q_fwd
         q_hk_bwd = q_fwd
@@ -972,19 +1101,34 @@ class _DAGTraceMeter(TorchDispatchMode):
         w_bwd_dw = w_fwd if req_grad_param else 0.0
         tau_fwd = 1.0
         tau_bwd = 1.0
-        node_attrs: dict[str, Any] = {}
+        op_cg_eff = op_meta["operand_carries_grad"] if eff_grad_active else tuple(False for _ in op_meta["operand_carries_grad"])
+        op_tp_eff = op_meta["operand_trainable_param"] if eff_grad_active else tuple(False for _ in op_meta["operand_trainable_param"])
+        node_attrs: dict[str, Any] = {"grad_enabled": bool(grad_active)}
         if op_meta["input_root_id"] is not None:
             node_attrs["input_root_id"] = op_meta["input_root_id"]
             node_attrs["input_root_sig"] = op_meta["input_root_sig"]
         node_attrs["input_parents"] = op_meta["input_parents"]
         node_attrs["operand_view_mutated"] = op_meta["operand_view_mutated"]
+        node_attrs["operand_is_param"] = op_meta["operand_is_param"]
+        node_attrs["operand_is_buffer"] = op_meta["operand_is_buffer"]
+        node_attrs["operand_carries_grad"] = op_cg_eff
+        node_attrs["operand_trainable_param"] = op_tp_eff
+        node_attrs["operand_is_diff_dtype"] = op_meta["operand_is_diff_dtype"]
+        node_attrs["operand_dtypes"] = op_meta["operand_dtypes"]
+        node_attrs["operand_bytes"] = op_meta["operand_bytes"]
+        node_attrs["operand_root_ids"] = op_meta["operand_root_ids"]
         node_attrs["external_inputs"] = op_meta["external_inputs"]
         node_attrs["input_act_shapes"] = op_meta["input_act_shapes"]
         node_attrs["param_root_ids"] = op_meta["param_root_ids"]
         node_attrs["param_root_bytes"] = op_meta["param_root_bytes"]
+        node_attrs["trainable_param_root_ids"] = op_meta["trainable_param_root_ids"] if eff_grad_active else ()
+        node_attrs["trainable_param_root_bytes"] = op_meta["trainable_param_root_bytes"] if eff_grad_active else {}
         node_attrs["act_in_bytes"] = float(sum(nb for _, _, _, nb, is_p, _ in in_infos if not is_p))
         node_attrs["param_bytes"] = float(sum(nb for _, _, _, nb, is_p, _ in in_infos if is_p))
         node_attrs["out_bytes"] = float(out_bytes)
+        node_attrs["primary_out_bytes"] = (
+            float(torch_meter._tensor_nbytes(out_tensors[0])) if out_tensors else float(out_bytes)
+        )
         node_attrs["eval_param_only"] = bool(has_param and not any_act_input)
         node_attrs["has_external_input"] = bool(op_meta["external_inputs"])
         node_attrs["in_shapes"] = tuple(tuple(int(s) for s in t.shape) for t in in_tensors[:4])
@@ -1031,8 +1175,115 @@ class _DAGTraceMeter(TorchDispatchMode):
             nsh = kwargs.get("normalized_shape", args[1] if len(args) > 1 else ())
             if isinstance(nsh, (tuple, list)):
                 node_attrs["normalized_shape_len"] = len(nsh)
-        elif short == "native_batch_norm" and len(args) > 5:
-            node_attrs["bn_training"] = bool(args[5])
+                node_attrs["normalized_shape"] = tuple(int(d) for d in nsh)
+            elif isinstance(nsh, int):
+                node_attrs["normalized_shape_len"] = 1
+                node_attrs["normalized_shape"] = (int(nsh),)
+        elif short == "native_batch_norm":
+            bn_tr = bool(args[5]) if len(args) > 5 else bool(kwargs.get("training", False))
+            node_attrs["bn_training"] = bn_tr
+            bn_w_t = args[1] if len(args) > 1 and torch.is_tensor(args[1]) else None
+            bn_b_t = args[2] if len(args) > 2 and torch.is_tensor(args[2]) else None
+            bn_rm_t = args[3] if len(args) > 3 and torch.is_tensor(args[3]) else None
+            bn_rv_t = args[4] if len(args) > 4 and torch.is_tensor(args[4]) else None
+            node_attrs["bn_has_weight"] = bool(bn_w_t is not None)
+            node_attrs["bn_has_bias"] = bool(bn_b_t is not None)
+            node_attrs["bn_weight_requires_grad"] = bool(
+                eff_grad_active and bn_w_t is not None and self._tensor_trainable_param.get(id(bn_w_t), False)
+            )
+            node_attrs["bn_bias_requires_grad"] = bool(
+                eff_grad_active and bn_b_t is not None and self._tensor_trainable_param.get(id(bn_b_t), False)
+            )
+            node_attrs["bn_running_mean_bytes"] = int(torch_meter._tensor_nbytes(bn_rm_t)) if bn_rm_t is not None else 0
+            node_attrs["bn_running_var_bytes"] = int(torch_meter._tensor_nbytes(bn_rv_t)) if bn_rv_t is not None else 0
+            if bn_rv_t is not None:
+                node_attrs["bn_running_shape"] = tuple(int(s) for s in bn_rv_t.shape)
+            elif bn_rm_t is not None:
+                node_attrs["bn_running_shape"] = tuple(int(s) for s in bn_rm_t.shape)
+            if len(out_tensors) >= 3:
+                node_attrs["bn_stats_shape"] = tuple(int(s) for s in out_tensors[1].shape)
+                node_attrs["bn_save_stats_bytes"] = int(
+                    torch_meter._tensor_nbytes(out_tensors[1]) + torch_meter._tensor_nbytes(out_tensors[2])
+                )
+            elif in_tensors and in_tensors[0].dim() >= 2:
+                c_bn = int(in_tensors[0].shape[1])
+                node_attrs["bn_stats_shape"] = (c_bn,)
+                node_attrs["bn_save_stats_bytes"] = int(2 * c_bn * 4)
+        elif short in ("native_dropout", "_fused_dropout"):
+            dp_val = kwargs.get("p", args[1] if len(args) > 1 and isinstance(args[1], (int, float)) else 0.0)
+            dp_tr = bool(kwargs.get("train", args[2] if len(args) > 2 and isinstance(args[2], bool) else True))
+            node_attrs["dropout_p"] = float(dp_val)
+            node_attrs["dropout_train"] = dp_tr
+            if len(out_tensors) >= 2:
+                node_attrs["dropout_mask_shape"] = tuple(int(s) for s in out_tensors[1].shape)
+                node_attrs["dropout_mask_bytes"] = int(torch_meter._tensor_nbytes(out_tensors[1]))
+            elif in_tensors:
+                node_attrs["dropout_mask_shape"] = tuple(int(s) for s in in_tensors[0].shape)
+                node_attrs["dropout_mask_bytes"] = int(in_tensors[0].numel())
+
+        # FFT metadata (`_fft_r2c`, `_fft_c2r`, `_fft_c2c`)
+        if short in ("_fft_r2c", "_fft_c2r", "_fft_c2c") and in_tensors:
+            dim_raw = kwargs.get("dim", args[1] if len(args) > 1 else (-1,))
+            if isinstance(dim_raw, int):
+                f_dims = (int(dim_raw),)
+            elif isinstance(dim_raw, (tuple, list)):
+                f_dims = tuple(int(d) for d in dim_raw)
+            else:
+                f_dims = (-1,)
+            norm_raw = kwargs.get("normalization", args[2] if len(args) > 2 else 0)
+            norm_map = {0: "backward", 1: "ortho", 2: "forward"}
+            if isinstance(norm_raw, int):
+                f_norm = norm_map.get(norm_raw, "backward")
+            else:
+                f_norm = str(norm_raw or "backward")
+            in0_f = in_tensors[0]
+            sig_sz = [int(in0_f.shape[d % max(1, in0_f.dim())]) for d in f_dims] if in0_f.dim() > 0 else []
+            if short == "_fft_r2c":
+                f_onesided = bool(args[3]) if len(args) > 3 and isinstance(args[3], bool) else True
+            elif short == "_fft_c2r":
+                f_onesided = True
+                c2r_last = kwargs.get("last_dim_size", args[3] if len(args) > 3 else None)
+                if isinstance(c2r_last, int) and sig_sz:
+                    sig_sz[-1] = int(c2r_last)
+            else:
+                f_onesided = False
+            node_attrs["fft_direction"] = "r2c" if short == "_fft_r2c" else ("c2r" if short == "_fft_c2r" else "c2c")
+            if short == "_fft_c2c":
+                node_attrs["fft_forward"] = bool(args[3]) if len(args) > 3 and isinstance(args[3], bool) else bool(kwargs.get("forward", True))
+            node_attrs["fft_dims"] = f_dims
+            node_attrs["fft_ndim"] = len(f_dims)
+            node_attrs["fft_norm"] = f_norm
+            node_attrs["fft_onesided"] = f_onesided
+            node_attrs["fft_signal_sizes"] = tuple(sig_sz)
+            node_attrs["fft_last_dim_even"] = bool(sig_sz[-1] % 2 == 0) if sig_sz else True
+
+        # Upsample / resample metadata
+        if "upsample" in short:
+            if "nearest_exact" in short:
+                u_mode = "nearest-exact"
+            elif "nearest" in short:
+                u_mode = "nearest"
+            elif "bicubic" in short:
+                u_mode = "bicubic"
+            elif "trilinear" in short:
+                u_mode = "trilinear"
+            elif "bilinear" in short:
+                u_mode = "bilinear"
+            elif "linear" in short:
+                u_mode = "linear"
+            else:
+                u_mode = "nearest"
+            u_ndim = 3 if "3d" in short else (1 if "1d" in short else 2)
+            node_attrs["upsample_mode"] = u_mode
+            node_attrs["upsample_ndim"] = u_ndim
+            if in_tensors and in_tensors[0].dim() >= 3:
+                node_attrs["upsample_in_spatial"] = tuple(int(s) for s in in_tensors[0].shape[2:])
+            if out_tensors and out_tensors[0].dim() >= 3:
+                node_attrs["upsample_out_spatial"] = tuple(int(s) for s in out_tensors[0].shape[2:])
+            if "align_corners" in kwargs:
+                node_attrs["align_corners"] = bool(kwargs["align_corners"])
+            elif len(args) > 2 and isinstance(args[2], bool):
+                node_attrs["align_corners"] = bool(args[2])
 
         # Record captured Python scalar arguments, operand positions, alpha, and rounding_mode (#72 #5!)
         node_attrs["n_tensor_inputs"] = len(in_tensors)
@@ -1329,6 +1580,14 @@ class _DAGTraceMeter(TorchDispatchMode):
                         dropout_p = float(args[a_pos])
                         break
             scale_val = kwargs.get("scale", None)
+            attn_mask_is_float = bool(torch.is_tensor(attn_mask_t) and attn_mask_t.is_floating_point())
+            attn_mask_is_bool = bool(torch.is_tensor(attn_mask_t) and attn_mask_t.dtype == torch.bool)
+            attn_mask_cg = bool(
+                eff_grad_active
+                and attn_mask_is_float
+                and torch.is_tensor(attn_mask_t)
+                and self._tensor_carries_grad.get(id(attn_mask_t), False)
+            )
             node_attrs.update(
                 {
                     "batch": int(bsz_sdpa),
@@ -1343,6 +1602,13 @@ class _DAGTraceMeter(TorchDispatchMode):
                     "d_v": d_v,
                     "has_attn_mask": has_attn_mask,
                     "attn_mask_bytes": int(attn_mask_bytes),
+                    "attn_mask_is_float": attn_mask_is_float,
+                    "attn_mask_is_bool": attn_mask_is_bool,
+                    "attn_mask_carries_grad": attn_mask_cg,
+                    "attn_mask_shape": tuple(int(s) for s in attn_mask_t.shape) if torch.is_tensor(attn_mask_t) else (),
+                    "q_carries_grad": bool(op_cg_eff[0]) if len(op_cg_eff) >= 1 else False,
+                    "k_carries_grad": bool(op_cg_eff[1]) if len(op_cg_eff) >= 2 else False,
+                    "v_carries_grad": bool(op_cg_eff[2]) if len(op_cg_eff) >= 3 else False,
                     "is_causal": is_causal,
                     "dropout_p": dropout_p,
                     "scale": float(scale_val) if scale_val is not None else None,
@@ -1381,7 +1647,12 @@ class _DAGTraceMeter(TorchDispatchMode):
             else:
                 batch, m, k, n = 1, 1, 1, 1
             node_attrs.update({"batch": batch, "m": m, "k": k, "n": n})
-            if has_param:
+            if short == "linear":
+                node_attrs["is_linear"] = True
+            elif short in ("addmm", "baddbmm"):
+                node_attrs["is_linear"] = bool(in_infos[-2][4] or in_infos[-1][4])
+                node_attrs["has_bias"] = len(in_tensors) >= 3
+            elif has_param:
                 node_attrs["is_linear"] = True
             if op_meta["gqa_hits"]:
                 kv_hits = [h for h in op_meta["gqa_hits"] if h[0] >= 1]
@@ -1393,37 +1664,78 @@ class _DAGTraceMeter(TorchDispatchMode):
             q_hk_bwd = (q_hk_fwd if req_grad_in else 0.0) + (q_hk_fwd if req_grad_param else 0.0)
             w_gemm_only = float(2 * batch * m * n * k)
             if short == "linear":
-                act_grad = self._tensor_carries_grad.get(id(in_tensors[0]), False)
-                w_grad = self._tensor_trainable_param.get(id(in_tensors[1]), in_infos[1][0] in self._param_requires_grad)
-                b_grad = len(in_tensors) >= 3 and self._tensor_trainable_param.get(
+                act_grad = eff_grad_active and self._tensor_carries_grad.get(id(in_tensors[0]), False)
+                w_grad = eff_grad_active and self._tensor_trainable_param.get(id(in_tensors[1]), in_infos[1][0] in self._param_requires_grad)
+                b_grad = eff_grad_active and len(in_tensors) >= 3 and self._tensor_trainable_param.get(
                     id(in_tensors[2]), in_infos[2][0] in self._param_requires_grad
                 )
+                node_attrs["weight_requires_grad"] = bool(w_grad)
+                node_attrs["bias_requires_grad"] = bool(b_grad)
+                node_attrs["weight_bytes"] = int(in_infos[1][3]) if in_infos[1][4] else 0
+                node_attrs["bias_bytes"] = int(in_infos[2][3]) if (len(in_infos) >= 3 and in_infos[2][4]) else 0
+                node_attrs["bias_shape"] = tuple(int(s) for s in in_tensors[2].shape) if (len(in_infos) >= 3 and in_infos[2][4]) else ()
+                node_attrs["weight_root_id"] = int(in_infos[1][0]) if in_infos[1][4] else None
+                node_attrs["bias_root_id"] = int(in_infos[2][0]) if (len(in_infos) >= 3 and in_infos[2][4]) else None
                 w_bwd_dx = w_gemm_only if act_grad else 0.0
                 w_bwd_dw = (w_gemm_only if w_grad else 0.0) + (float(batch * m * n) if b_grad else 0.0)
             elif short in ("addmm", "baddbmm"):
                 bias_t = in_tensors[0] if len(in_tensors) >= 3 else None
                 t0_is_p = bool(in_infos[-2][4])
                 t1_is_p = bool(in_infos[-1][4])
-                t0_p_grad = t0_is_p and self._tensor_trainable_param.get(id(t0), in_infos[-2][0] in self._param_requires_grad)
-                t1_p_grad = t1_is_p and self._tensor_trainable_param.get(id(t1), in_infos[-1][0] in self._param_requires_grad)
-                t0_a_grad = (not t0_is_p) and self._tensor_carries_grad.get(id(t0), False)
-                t1_a_grad = (not t1_is_p) and self._tensor_carries_grad.get(id(t1), False)
+                t0_p_grad = eff_grad_active and t0_is_p and self._tensor_trainable_param.get(id(t0), in_infos[-2][0] in self._param_requires_grad)
+                t1_p_grad = eff_grad_active and t1_is_p and self._tensor_trainable_param.get(id(t1), in_infos[-1][0] in self._param_requires_grad)
+                t0_a_grad = eff_grad_active and (not t0_is_p) and self._tensor_carries_grad.get(id(t0), False)
+                t1_a_grad = eff_grad_active and (not t1_is_p) and self._tensor_carries_grad.get(id(t1), False)
                 b_p_grad = bool(
-                    bias_t is not None
+                    eff_grad_active
+                    and bias_t is not None
                     and in_infos[0][4]
                     and self._tensor_trainable_param.get(id(bias_t), in_infos[0][0] in self._param_requires_grad)
                 )
+                b_a_grad = bool(
+                    eff_grad_active
+                    and bias_t is not None
+                    and (not in_infos[0][4])
+                    and self._tensor_carries_grad.get(id(bias_t), False)
+                )
+                node_attrs["weight_requires_grad"] = bool(t0_p_grad or t1_p_grad)
+                node_attrs["bias_requires_grad"] = bool(b_p_grad)
+                node_attrs["bias_carries_grad"] = bool(b_a_grad)
+                node_attrs["weight_bytes"] = int((in_infos[-2][3] if t0_is_p else 0) + (in_infos[-1][3] if t1_is_p else 0))
+                node_attrs["bias_bytes"] = int(in_infos[0][3]) if bias_t is not None else 0
+                node_attrs["bias_shape"] = tuple(int(s) for s in bias_t.shape) if bias_t is not None else ()
+                node_attrs["bias_root_id"] = int(in_infos[0][0]) if (bias_t is not None and in_infos[0][4]) else None
+                node_attrs["act_gemm_operands"] = (not t0_is_p, not t1_is_p)
+                node_attrs["act_gemm_carries_grad"] = (bool(t0_a_grad), bool(t1_a_grad))
                 n_act_g = int(t0_a_grad) + int(t1_a_grad)
                 n_prm_g = int(t0_p_grad) + int(t1_p_grad)
                 w_bwd_dx = float(n_act_g) * w_gemm_only
                 w_bwd_dw = float(n_prm_g) * w_gemm_only + (float(batch * m * n) if b_p_grad else 0.0)
                 q_hk_bwd = float(n_act_g + n_prm_g) * q_hk_fwd if (n_act_g + n_prm_g) > 0 else q_fwd
-            elif not req_grad_param and short in ("bmm", "mm", "matmul"):
-                n_grad_ops = sum(1 for t_op in (t0, t1) if self._tensor_carries_grad.get(id(t_op), False))
-                grad_mult = float(n_grad_ops) if n_grad_ops > 0 else (1.0 if req_grad_in else 0.0)
-                w_bwd_dx = grad_mult * w_gemm_only if req_grad_in else 0.0
-                w_bwd_dw = 0.0
-                q_hk_bwd = grad_mult * q_hk_fwd if req_grad_in else q_fwd
+            elif short in ("bmm", "mm", "matmul"):
+                t0_is_p = bool(in_infos[-2][4])
+                t1_is_p = bool(in_infos[-1][4])
+                t0_p_grad = eff_grad_active and t0_is_p and self._tensor_trainable_param.get(id(t0), in_infos[-2][0] in self._param_requires_grad)
+                t1_p_grad = eff_grad_active and t1_is_p and self._tensor_trainable_param.get(id(t1), in_infos[-1][0] in self._param_requires_grad)
+                t0_a_grad = eff_grad_active and (not t0_is_p) and self._tensor_carries_grad.get(id(t0), False)
+                t1_a_grad = eff_grad_active and (not t1_is_p) and self._tensor_carries_grad.get(id(t1), False)
+                node_attrs["weight_requires_grad"] = bool(t0_p_grad or t1_p_grad)
+                node_attrs["bias_requires_grad"] = False
+                node_attrs["weight_bytes"] = int((in_infos[-2][3] if t0_is_p else 0) + (in_infos[-1][3] if t1_is_p else 0))
+                node_attrs["act_gemm_operands"] = (not t0_is_p, not t1_is_p)
+                node_attrs["act_gemm_carries_grad"] = (bool(t0_a_grad), bool(t1_a_grad))
+                if not req_grad_param:
+                    n_grad_ops = int(t0_a_grad) + int(t1_a_grad)
+                    grad_mult = float(n_grad_ops) if n_grad_ops > 0 else (1.0 if req_grad_in else 0.0)
+                    w_bwd_dx = grad_mult * w_gemm_only if req_grad_in else 0.0
+                    w_bwd_dw = 0.0
+                    q_hk_bwd = grad_mult * q_hk_fwd if req_grad_in else q_fwd
+                else:
+                    n_act_g = int(t0_a_grad) + int(t1_a_grad)
+                    n_prm_g = int(t0_p_grad) + int(t1_p_grad)
+                    w_bwd_dx = float(n_act_g) * w_gemm_only
+                    w_bwd_dw = float(n_prm_g) * w_gemm_only
+                    q_hk_bwd = float(n_act_g + n_prm_g) * q_hk_fwd if (n_act_g + n_prm_g) > 0 else q_fwd
         elif kind == "conv" and len(in_tensors) >= 2:
             q_hk_bwd = (q_fwd if req_grad_in else 0.0) + (q_fwd if req_grad_param else 0.0)
             x, w = in_tensors[0], in_tensors[1]
@@ -1532,6 +1844,24 @@ class _DAGTraceMeter(TorchDispatchMode):
                         }
                     )
                 node_attrs.update(conv_attrs)
+            w_grad_c = bool(
+                eff_grad_active
+                and in_infos[1][4]
+                and self._tensor_trainable_param.get(id(in_tensors[1]), in_infos[1][0] in self._param_requires_grad)
+            )
+            b_grad_c = bool(
+                eff_grad_active
+                and len(in_tensors) >= 3
+                and in_infos[2][4]
+                and self._tensor_trainable_param.get(id(in_tensors[2]), in_infos[2][0] in self._param_requires_grad)
+            )
+            node_attrs["weight_requires_grad"] = w_grad_c
+            node_attrs["bias_requires_grad"] = b_grad_c
+            node_attrs["weight_bytes"] = int(in_infos[1][3]) if in_infos[1][4] else 0
+            node_attrs["bias_bytes"] = int(in_infos[2][3]) if (len(in_infos) >= 3 and in_infos[2][4]) else 0
+            node_attrs["bias_shape"] = tuple(int(s) for s in in_tensors[2].shape) if (len(in_tensors) >= 3 and in_infos[2][4]) else ()
+            if (not w_grad_c) and b_grad_c:
+                w_bwd_dw = float(out_tensors[0].numel()) if out_tensors else 0.0
         elif kind == "reduce":
             w_bwd_dx = 1.5 * w_fwd if req_grad_in else 0.0
             w_bwd_dw = (0.5 * w_fwd) if req_grad_param else 0.0
@@ -1599,7 +1929,7 @@ class _DAGTraceMeter(TorchDispatchMode):
             )
         )
 
-        out_carries_grad = bool(req_grad_in or req_grad_param)
+        out_carries_grad = bool(eff_grad_active and (req_grad_in or req_grad_param))
         if is_inplace and mut_root is not None:
             self._root_latest_writer[mut_root] = (nid, sid)
             self._root_readers_since_write[mut_root] = []
@@ -1607,19 +1937,20 @@ class _DAGTraceMeter(TorchDispatchMode):
             oid = id(ot)
             self._live_tensors.append(ot)
             nb_o = torch_meter._tensor_nbytes(ot)
+            ot_cg = bool(out_carries_grad and (ot.is_floating_point() or ot.is_complex()))
             if is_inplace and mut_root is not None and (oid in in_id_set or len(out_tensors) == 1):
                 prev_info = self._tinfo.get(oid)
                 is_p_prev = prev_info[4] if prev_info is not None else False
                 is_min_prev = prev_info[5] if prev_info is not None else False
                 self._tinfo[oid] = (mut_root, nid, sid, nb_o, is_p_prev, is_min_prev)
-                self._tensor_carries_grad[oid] = out_carries_grad
+                self._tensor_carries_grad[oid] = ot_cg
             else:
                 self._tinfo[oid] = (oid, nid, sid, nb_o, False, False)
                 self._tensor_range[oid] = (0, nb_o)
                 self._root_bytes[oid] = nb_o
                 self._root_latest_writer[oid] = (nid, sid)
                 self._root_readers_since_write[oid] = []
-                self._tensor_carries_grad[oid] = out_carries_grad
+                self._tensor_carries_grad[oid] = ot_cg
                 self._tensor_trainable_param[oid] = False
                 try:
                     self._tensor_view_sig[oid] = (
@@ -1664,13 +1995,23 @@ def dag_from_torch_module(
     example_input: Any,
     dtype: Any = torch.float32,
     gpu: GPU | None = None,
-    input_requires_grad: bool = False,
+    input_requires_grad: bool | Sequence[bool] = False,
     custom_ops: Any = None,
     custom_modules: Any = None,
     enable_custom_ops: bool = True,
     eval_mode: bool = True,
+    enable_grad: bool | None = None,
 ) -> ComputeDAG:
     """Build exact forward + reverse-mode AD DAG from a traceable PyTorch nn.Module on meta/FakeTensor."""
+    if isinstance(input_requires_grad, (tuple, list)):
+        if not all(isinstance(v, bool) for v in input_requires_grad):
+            raise ValueError(f"input_requires_grad sequence elements must be bool, got {input_requires_grad!r}")
+        explicit_tuple_flags: list[bool] | None = [bool(v) for v in input_requires_grad]
+    elif isinstance(input_requires_grad, bool):
+        explicit_tuple_flags = None
+    else:
+        raise ValueError(f"input_requires_grad must be a bool or sequence of bool, got {input_requires_grad!r}")
+
     g = gpu or GPU_PRESETS["rtx5090_measured"]
     target_dtype = torch_meter._parse_dtype(dtype)
     b_elem = dtype_bytes(target_dtype)
@@ -1678,7 +2019,32 @@ def dag_from_torch_module(
     m_trace = cast_module_for_meta(model, target_dtype, training=(not eval_mode))
 
     hbm_fast_bytes = max(float(g.sram_bytes), float(g.sm_sram_bytes))
-    meter = _DAGTraceMeter(sm_sram_bytes=hbm_fast_bytes, b_elem=b_elem, input_requires_grad=input_requires_grad)
+    respect_gm = bool(enable_grad is True)
+    orig_tensors = list(torch_meter._iter_tensors(example_input))
+    any_explicit_rg = any(bool(t.requires_grad) for t in orig_tensors)
+    if explicit_tuple_flags is not None:
+        explicit_grad_flags: list[bool] | None = explicit_tuple_flags
+        grad_policy = "per_tensor_requires_grad"
+        use_enable_grad = bool(
+            enable_grad is True or (enable_grad is None and (not eval_mode or any(explicit_tuple_flags)))
+        )
+    elif respect_gm and any_explicit_rg:
+        explicit_grad_flags = [bool(t.requires_grad) for t in orig_tensors]
+        grad_policy = "per_tensor_requires_grad"
+        use_enable_grad = bool(enable_grad is True or (enable_grad is None and not eval_mode))
+    else:
+        explicit_grad_flags = None
+        grad_policy = "all_float_inputs" if input_requires_grad else "params_only"
+        use_enable_grad = bool(enable_grad is True or (enable_grad is None and not eval_mode))
+    apply_in_grad = bool(use_enable_grad or explicit_grad_flags is not None)
+
+    meter = _DAGTraceMeter(
+        sm_sram_bytes=hbm_fast_bytes,
+        b_elem=b_elem,
+        input_requires_grad=input_requires_grad,
+        respect_grad_mode=respect_gm,
+    )
+    meter.input_grad_policy = grad_policy
     p_bytes = meter.register_params(m_trace)
 
     err = None
@@ -1688,8 +2054,12 @@ def dag_from_torch_module(
     ):
         with FakeTensorMode(allow_non_fake_inputs=True):
             pos_in, kw_in = materialize_meta_inputs(example_input, target_dtype)
-            meter.register_model_inputs((pos_in, kw_in))
-            grad_ctx = torch.no_grad() if eval_mode else torch.enable_grad()
+            meter.register_model_inputs(
+                (pos_in, kw_in),
+                explicit_grad_flags=explicit_grad_flags,
+                apply_tensor_grad=apply_in_grad,
+            )
+            grad_ctx = torch.enable_grad() if use_enable_grad else torch.no_grad()
             with bind_active_tracer(meter), meter, grad_ctx:
                 try:
                     out_val = m_trace(*pos_in, **kw_in)
@@ -1697,12 +2067,25 @@ def dag_from_torch_module(
                     err = repr(exc)[:240]
 
         if out_val is None and err is not None:
-            meter = _DAGTraceMeter(sm_sram_bytes=hbm_fast_bytes, b_elem=b_elem, input_requires_grad=input_requires_grad)
+            meter = _DAGTraceMeter(
+                sm_sram_bytes=hbm_fast_bytes,
+                b_elem=b_elem,
+                input_requires_grad=input_requires_grad,
+                respect_grad_mode=respect_gm,
+            )
+            meter.input_grad_policy = grad_policy
             p_bytes = meter.register_params(m_trace)
+            retry_apply_grad = bool(
+                apply_in_grad and not (explicit_grad_flags is None and "leaf Variable" in str(err))
+            )
             err = None
             pos_m, kw_m = materialize_meta_inputs(example_input, target_dtype)
-            meter.register_model_inputs((pos_m, kw_m))
-            grad_ctx = torch.no_grad() if eval_mode else torch.enable_grad()
+            meter.register_model_inputs(
+                (pos_m, kw_m),
+                explicit_grad_flags=explicit_grad_flags,
+                apply_tensor_grad=retry_apply_grad,
+            )
+            grad_ctx = torch.enable_grad() if use_enable_grad else torch.no_grad()
             with bind_active_tracer(meter), meter, grad_ctx:
                 try:
                     out_val = m_trace(*pos_m, **kw_m)
@@ -1734,7 +2117,10 @@ def dag_from_torch_module(
             "n_view_ops": meter.n_views,
             "trace_error": err,
             "eval_mode": bool(eval_mode),
+            "enable_grad": bool(use_enable_grad),
+            "input_grad_policy": meter.input_grad_policy,
             "output_node_ids": list(meter.output_node_ids),
+            "diff_output_node_ids": list(meter.diff_output_node_ids),
             "mutated_external_node_ids": list(meter.mutated_external_node_ids),
             "model_outputs": list(meter.model_outputs),
             "host_sync_ops": dict(meter.host_sync_ops),

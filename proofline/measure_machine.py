@@ -693,8 +693,21 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--out", "-o", default=None, help="optional file path to save the measured profile JSON")
     args = p.parse_args(argv)
 
+    def _sanitize_json_val(v: Any) -> Any:
+        if isinstance(v, float) and not math.isfinite(v):
+            return None
+        if isinstance(v, dict):
+            return {k: _sanitize_json_val(val) for k, val in v.items()}
+        if isinstance(v, list):
+            return [_sanitize_json_val(val) for val in v]
+        return v
+
     r = measure(dev=args.device, n=args.n)
-    text = json.dumps(r, indent=2)
+    for req_k in ("F", "BW", "t", "tau_eager", "tau_graph"):
+        rv = r.get(req_k)
+        if rv is None or isinstance(rv, bool) or not math.isfinite(float(rv)):
+            raise ValueError(f"measured hardware parameter {req_k!r} must be finite, got {rv!r}")
+    text = json.dumps(_sanitize_json_val(r), indent=2, allow_nan=False)
     if args.out:
         out_dir = os.path.dirname(os.path.abspath(args.out))
         if out_dir:

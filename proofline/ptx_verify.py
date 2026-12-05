@@ -3251,7 +3251,7 @@ def _eval_named_fp_pattern(
         # Separate QK^T head dimension `d_head` from KV sequence length `n_kv` and honor explicit `score_scale` (MATH-07, MATH-08)!
         d_head = int(head_dim) if head_dim is not None else n_len
         n_kv = n_len
-        eff_scale = float(score_scale) if (score_scale is not None and score_scale > 0.0) else (1.0 / math.sqrt(float(max(1, d_head))))
+        eff_scale = abs(float(score_scale)) if score_scale is not None else (1.0 / math.sqrt(float(max(1, d_head))))
         theta_d, ovf_d = _accum_factor(d_head, u_acc)
         if ovf_d or theta_d is None:
             return _fp_invalid(accum_dtype, f"QK^T dot product overflows for d_head={d_head}", may_overflow=True), trace
@@ -3364,7 +3364,12 @@ def infer_fp_error_bound(
     h_dim = _validate_positive_int(head_dim, "head_dim", max_val=_MAX_REDUCTION_LEN) if head_dim is not None else None
     sc_scale: float | None = None
     if score_scale is not None:
-        sc_scale = _validate_input_bound(score_scale, "score_scale", allow_zero=False)
+        if isinstance(score_scale, bool) or not isinstance(score_scale, (int, float)):
+            raise ValueError(f"score_scale must be a finite number, got {score_scale!r}")
+        fv_sc = float(score_scale)
+        if not math.isfinite(fv_sc):
+            raise ValueError(f"score_scale must be finite, got {score_scale!r}")
+        sc_scale = fv_sc
     norm_tol = _validate_spec_tol(spec_tol)
 
     if isinstance(kind_or_ops, str):
@@ -10508,7 +10513,7 @@ def _lean_comment_line(text: str) -> str:
 
 def _lean_escape_str(text: str) -> str:
     s = str(text or "")
-    s = s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "")
+    s = s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
     return s
 
 
@@ -10558,13 +10563,20 @@ def emit_tensorlean_spec(
         raise ValueError(f"tol_mode must be 'allclose', 'scaled', or 'equal', got {tol_mode!r}")
 
     ns = _lean_safe_ident(module_name, prefix="Spec_")
+    fwd_contracts: list[dict[str, Any]]
+    bwd_contracts: list[dict[str, Any]] = []
     if "kernels" in blueprint_or_contract and isinstance(blueprint_or_contract["kernels"], list):
-        contracts = [c for c in blueprint_or_contract["kernels"] if isinstance(c, dict)]
+        fwd_contracts = [c for c in blueprint_or_contract["kernels"] if isinstance(c, dict)]
+        raw_bwd = blueprint_or_contract.get("backward_kernels")
+        if isinstance(raw_bwd, list) and raw_bwd:
+            bwd_contracts = [c for c in raw_bwd if isinstance(c, dict)]
+        contracts = [*fwd_contracts, *bwd_contracts]
         model_lbl = str(blueprint_or_contract.get("model", "model"))
         device_lbl = str(blueprint_or_contract.get("device", "gpu"))
         dtype_lbl = str(blueprint_or_contract.get("dtype", "bf16"))
     else:
-        contracts = [blueprint_or_contract]
+        fwd_contracts = [blueprint_or_contract]
+        contracts = fwd_contracts
         model_lbl = str(blueprint_or_contract.get("title", blueprint_or_contract.get("kernel_id", "kernel")))
         device_lbl = str(blueprint_or_contract.get("device", "gpu"))
         dtype_lbl = str(blueprint_or_contract.get("dtype", "bf16"))
@@ -10613,12 +10625,22 @@ def emit_tensorlean_spec(
         "",
     ]
 
-    used_names: set[str] = {"allSpecs"}
+    bp_phase = str(blueprint_or_contract.get("phase", "")).lower()
+    is_joint_bp = (
+        bool(bwd_contracts)
+        or isinstance(blueprint_or_contract.get("training_step_summary"), dict)
+        or ("fwd_bwd" in bp_phase)
+        or ("backward_kernels" in blueprint_or_contract and "phase" not in blueprint_or_contract)
+    )
+    used_names: set[str] = {"allSpecs", "forwardSpecs", "backwardSpecs"} if is_joint_bp else {"allSpecs"}
     spec_def_names: list[str] = []
+    fwd_def_names: list[str] = []
+    bwd_def_names: list[str] = []
     sig_str = _lean_float_exact(sig)
 
     for idx, kc in enumerate(contracts):
-        raw_kid = str(kc.get("kernel_id") or f"K{idx + 1}")
+        is_bwd_kc = idx >= len(fwd_contracts) or str(kc.get("pass_type", "")).lower() == "backward"
+        raw_kid = str(kc.get("kernel_id") or (f"B_K{idx - len(fwd_contracts) + 1}" if is_bwd_kc else f"K{idx + 1}"))
         base_def = _lean_safe_ident(f"spec_{raw_kid}", prefix="Spec_")
         def_name = base_def
         # Loop until genuinely unique (fixes MATH-21 & #51 #14: `a_2, a, a` collision!)
@@ -10628,6 +10650,10 @@ def emit_tensorlean_spec(
             suffix += 1
         used_names.add(def_name)
         spec_def_names.append(def_name)
+        if is_bwd_kc:
+            bwd_def_names.append(def_name)
+        else:
+            fwd_def_names.append(def_name)
 
         backend = str(kc.get("backend", "triton"))
         title = str(kc.get("title", raw_kid))
@@ -10650,7 +10676,13 @@ def emit_tensorlean_spec(
             f"all finite inputs x in [-{sig_str}, {sig_str}] and "
             f"int64 index offsets (no signed 32-bit wraparound)"
         )
-        f_math_str = f"Exact real semantics of {title} ({', '.join(op_names) if op_names else backend})"
+        if is_bwd_kc:
+            bwd_role = str(kc.get("bwd_role", "dx"))
+            fwd_kid = str(kc.get("fwd_kernel_id", ""))
+            adj_tag = f"adjoint of {fwd_kid}, role={bwd_role}" if fwd_kid else f"role={bwd_role}"
+            f_math_str = f"Exact backward real semantics ({adj_tag}) of {title} ({', '.join(op_names) if op_names else backend})"
+        else:
+            f_math_str = f"Exact real semantics of {title} ({', '.join(op_names) if op_names else backend})"
         # Reuse contract's inferred atol/rtol when sigma_range <= input_bound;
         # when sigma_range > input_bound, RECOMPUTE from retained `op_dag` or template parameters! (#64 #13, #73 P2)
         fp_eff: dict[str, Any] | None = None
@@ -10724,6 +10756,33 @@ def emit_tensorlean_spec(
             "TENSORLEAN_ASSERT: fence.proxy.async.shared::cta between generic st.shared and async tensor engines",
             "TENSORLEAN_ASSERT: guard mbarrier.init with CTA-unique leader (tid==0 or warp-0 elect.sync)",
         ]
+        if is_bwd_kc:
+            bwd_role_h = str(kc.get("bwd_role", "dx"))
+            bk_low = backend.lower()
+            if bwd_role_h == "dw" and (bk_low == "triton_spatial_dw_reduce" or "spatial_dw" in bk_low):
+                hints.append(
+                    "TENSORLEAN_ASSERT: isolate backward dW reduction from 2D halo/dX kernels using deterministic non-atomic buffers"
+                )
+            elif "2d_tile" in bk_low:
+                hints.append(
+                    "TENSORLEAN_ASSERT: verify 2D transposed-halo bounds and per-tile SRAM staging for backward dX"
+                )
+            elif bwd_role_h == "remat":
+                hints.append(
+                    "TENSORLEAN_ASSERT: verify rematerialization replay reads saved anchors and weights deterministically without mutating forward state"
+                )
+            elif bwd_role_h in ("attn_preprocess", "attn_bwd") or "attn" in bk_low:
+                hints.append(
+                    "TENSORLEAN_ASSERT: verify FlashAttention backward LSE/D row alignment and deterministic partial-dQ merge"
+                )
+            elif bwd_role_h == "grad_accum":
+                hints.append(
+                    "TENSORLEAN_ASSERT: reduce uniquely indexed partial gradient buffers in deterministic order without cross-CTA races"
+                )
+            else:
+                hints.append(
+                    "TENSORLEAN_ASSERT: separate backward parameter-gradient writes from critical-path dX reads with deterministic accumulation"
+                )
         hints_lean = ", ".join(f'"{_lean_escape_str(h)}"' for h in hints)
         in_lean = ", ".join(in_entries)
         out_lean = ", ".join(out_entries)
@@ -10744,6 +10803,9 @@ def emit_tensorlean_spec(
             "",
         ])
 
+    if is_joint_bp:
+        lines.append(f"def forwardSpecs : List Spec.KernelSpec := [{', '.join(fwd_def_names)}]")
+        lines.append(f"def backwardSpecs : List Spec.KernelSpec := [{', '.join(bwd_def_names)}]")
     lines.append(f"def allSpecs : List Spec.KernelSpec := [{', '.join(spec_def_names)}]")
     lines.append("")
     lines.append(f"end {ns}")

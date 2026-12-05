@@ -177,14 +177,26 @@ def render_html_report(
         if blocks:
             launch_html = f'<section class="card"><h2>Ready-to-Run Launch Commands</h2>{"".join(blocks)}</section>'
 
+    def _sanitize_json_val(v: Any) -> Any:
+        if isinstance(v, float) and not math.isfinite(v):
+            return None
+        if isinstance(v, dict):
+            return {k: _sanitize_json_val(val) for k, val in v.items()}
+        if isinstance(v, list):
+            return [_sanitize_json_val(val) for val in v]
+        return v
+
+    peak_tf = float(peak_tflops)
+    bw_val = float(bw_gbs)
     safe_json = json.dumps(
         {
-            "points": pts,
-            "waterfall": wf,
-            "peak_tflops": float(peak_tflops),
-            "bw_gbs": float(bw_gbs),
+            "points": _sanitize_json_val(pts),
+            "waterfall": _sanitize_json_val(wf),
+            "peak_tflops": peak_tf if math.isfinite(peak_tf) else 0.0,
+            "bw_gbs": bw_val if math.isfinite(bw_val) else 0.0,
         },
         ensure_ascii=False,
+        allow_nan=False,
     ).replace("</", "<\\/")
 
     kpi_html = "".join(

@@ -259,7 +259,13 @@ def _is_int_shape(obj: Any) -> bool:
     )
 
 
-def _materialize_one_meta(item: Any, target_dtype: torch.dtype, complex_target: torch.dtype) -> Any:
+def _materialize_one_meta(
+    item: Any,
+    target_dtype: torch.dtype,
+    complex_target: torch.dtype,
+    *,
+    preserve_requires_grad: bool = False,
+) -> Any:
     if torch.is_tensor(item):
         if item.is_complex():
             dt = complex_target
@@ -267,25 +273,49 @@ def _materialize_one_meta(item: Any, target_dtype: torch.dtype, complex_target: 
             dt = target_dtype
         else:
             dt = item.dtype
-        return torch.empty(item.shape, device="meta", dtype=dt)
+        rg = bool(preserve_requires_grad and item.requires_grad and (dt.is_floating_point or dt.is_complex))
+        return torch.empty(item.shape, device="meta", dtype=dt, requires_grad=rg)
     if _is_int_shape(item):
         return torch.empty(*(int(d) for d in item), device="meta", dtype=target_dtype)
     if isinstance(item, tuple):
-        return tuple(_materialize_one_meta(v, target_dtype, complex_target) for v in item)
+        return tuple(
+            _materialize_one_meta(v, target_dtype, complex_target, preserve_requires_grad=preserve_requires_grad)
+            for v in item
+        )
     if isinstance(item, list):
-        return [_materialize_one_meta(v, target_dtype, complex_target) for v in item]
+        return [
+            _materialize_one_meta(v, target_dtype, complex_target, preserve_requires_grad=preserve_requires_grad)
+            for v in item
+        ]
     if isinstance(item, Mapping):
-        return {k: _materialize_one_meta(v, target_dtype, complex_target) for k, v in item.items()}
+        return {
+            k: _materialize_one_meta(v, target_dtype, complex_target, preserve_requires_grad=preserve_requires_grad)
+            for k, v in item.items()
+        }
     return item
 
 
-def materialize_meta_inputs(input_spec: Any, target_dtype: torch.dtype) -> tuple[tuple[Any, ...], dict[str, Any]]:
+def materialize_meta_inputs(
+    input_spec: Any,
+    target_dtype: torch.dtype,
+    *,
+    preserve_requires_grad: bool = False,
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
     """Convert flexible `input_spec` (shape tuple, Tensor, multi-arg tuple/list, kwargs dict, or (args, kwargs)) onto meta."""
     complex_target = torch.complex128 if target_dtype == torch.float64 else torch.complex64
     if torch.is_tensor(input_spec) or _is_int_shape(input_spec):
-        return (_materialize_one_meta(input_spec, target_dtype, complex_target),), {}
+        return (
+            _materialize_one_meta(
+                input_spec, target_dtype, complex_target, preserve_requires_grad=preserve_requires_grad
+            ),
+        ), {}
     if isinstance(input_spec, Mapping):
-        return (), {str(k): _materialize_one_meta(v, target_dtype, complex_target) for k, v in input_spec.items()}
+        return (), {
+            str(k): _materialize_one_meta(
+                v, target_dtype, complex_target, preserve_requires_grad=preserve_requires_grad
+            )
+            for k, v in input_spec.items()
+        }
     if isinstance(input_spec, (tuple, list)):
         if (
             len(input_spec) == 2
@@ -293,10 +323,25 @@ def materialize_meta_inputs(input_spec: Any, target_dtype: torch.dtype) -> tuple
             and not _is_int_shape(input_spec[0])
             and isinstance(input_spec[1], Mapping)
         ):
-            pos = tuple(_materialize_one_meta(v, target_dtype, complex_target) for v in input_spec[0])
-            kw = {str(k): _materialize_one_meta(v, target_dtype, complex_target) for k, v in input_spec[1].items()}
+            pos = tuple(
+                _materialize_one_meta(
+                    v, target_dtype, complex_target, preserve_requires_grad=preserve_requires_grad
+                )
+                for v in input_spec[0]
+            )
+            kw = {
+                str(k): _materialize_one_meta(
+                    v, target_dtype, complex_target, preserve_requires_grad=preserve_requires_grad
+                )
+                for k, v in input_spec[1].items()
+            }
             return pos, kw
-        return tuple(_materialize_one_meta(v, target_dtype, complex_target) for v in input_spec), {}
+        return tuple(
+            _materialize_one_meta(
+                v, target_dtype, complex_target, preserve_requires_grad=preserve_requires_grad
+            )
+            for v in input_spec
+        ), {}
     return (input_spec,), {}
 
 
@@ -1163,6 +1208,89 @@ def _sdpa_validate_and_broadcast_shape(
     return out_lead, out_shape
 
 
+def _windowed_valid_pairs(
+    n_q: int,
+    n_kv: int,
+    *,
+    causal: bool = False,
+    window_size: tuple[int, int] = (-1, -1),
+    alignment: str = "bottom_right",
+) -> int:
+    """Exact O(1) count of unmasked (i, j) pairs under optional causal + sliding-window masking.
+
+    For query row `i in [0, n_q - 1]`, reference diagonal is `diag_i = i + delta` where
+    `delta = n_kv - n_q` for `"bottom_right"` (FlashAttention 2.1+) and `0` for `"top_left"`.
+    Unmasked keys satisfy `lo_i <= j <= hi_i` with:
+      - `lo_i = max(0, diag_i - w_left)` if `w_left >= 0` else `0`
+      - `hi_i = min(n_kv - 1, diag_i + eff_right)` if `eff_right >= 0` else `n_kv - 1`
+    where `eff_right = 0` when `causal` is True (unless `0 <= w_right < 0`, impossible) else `w_right`.
+    """
+    nq = int(n_q)
+    nkv = int(n_kv)
+    if nq <= 0 or nkv <= 0:
+        return 0
+    w_left = int(window_size[0])
+    w_right = int(window_size[1])
+    eff_right = 0 if causal else w_right
+    if w_left < 0 and eff_right < 0:
+        return nq * nkv
+    if w_left < 0 and eff_right == 0:
+        return _causal_valid_pairs(nq, nkv, alignment=alignment)
+
+    delta = (nkv - nq) if alignment == "bottom_right" else 0
+    pts = {0, nq}
+    if w_left >= 0:
+        pts.add(max(0, min(nq, w_left - delta)))
+        pts.add(max(0, min(nq, nkv + w_left - delta)))
+    if eff_right >= 0:
+        pts.add(max(0, min(nq, -delta - eff_right - 1)))
+        pts.add(max(0, min(nq, nkv - delta - eff_right - 1)))
+    sorted_pts = sorted(pts)
+
+    def _row_val(i: int) -> int:
+        lo_i = max(0, i + delta - w_left) if w_left >= 0 else 0
+        hi1_i = min(nkv, i + delta + eff_right + 1) if eff_right >= 0 else nkv
+        return hi1_i - lo_i
+
+    total = 0
+    for idx in range(len(sorted_pts) - 1):
+        a = sorted_pts[idx]
+        b = sorted_pts[idx + 1]
+        if a >= b:
+            continue
+        length = b - a
+        va = _row_val(a)
+        if length == 1:
+            if va > 0:
+                total += va
+            continue
+        vb = _row_val(b - 1)
+        slope = (vb - va) // (length - 1)
+        if slope == 0:
+            if va > 0:
+                total += length * va
+        elif slope > 0:
+            # va + slope * k > 0 for k in [0, length - 1]
+            if vb <= 0:
+                continue
+            k0 = 0 if va > 0 else ((-va) // slope) + 1
+            if k0 < length:
+                cnt = length - k0
+                first_v = va + slope * k0
+                total += cnt * (first_v + vb) // 2
+        else:
+            # slope < 0: va + slope * k > 0
+            if va <= 0:
+                continue
+            s_neg = -slope
+            k_last = (length - 1) if vb > 0 else ((va - 1) // s_neg)
+            if k_last >= 0:
+                cnt = k_last + 1
+                last_v = va - s_neg * k_last
+                total += cnt * (va + last_v) // 2
+    return int(total)
+
+
 def _flash_attn_cost(
     q: torch.Tensor,
     k: torch.Tensor | None = None,
@@ -1171,12 +1299,42 @@ def _flash_attn_cost(
     out: Any = None,
     **kwargs: Any,
 ) -> CustomOpCost:
-    causal = bool(kwargs.get("causal", False))
-    if not causal and len(rest) >= 3 and isinstance(rest[2], bool):
-        causal = rest[2]
-    dropout_p = float(kwargs.get("dropout_p", rest[0] if len(rest) >= 1 and isinstance(rest[0], (int, float)) else 0.0))
-    scale_raw = kwargs.get("softmax_scale", rest[1] if len(rest) >= 2 and isinstance(rest[1], (int, float)) else None)
+    if q.dim() == 5 and not torch.is_tensor(k):
+        tail = [arg for arg in (k, v, *rest)]
+        k_t: torch.Tensor | None = None
+        v_t: torch.Tensor | None = None
+    else:
+        tail = list(rest)
+        k_t = k if torch.is_tensor(k) else None
+        v_t = v if torch.is_tensor(v) else None
+
+    dropout_raw = kwargs.get(
+        "dropout_p",
+        tail[0] if len(tail) >= 1 and isinstance(tail[0], (int, float)) and not isinstance(tail[0], bool) else 0.0,
+    )
+    dropout_p = float(dropout_raw) if dropout_raw is not None else 0.0
+    scale_raw = kwargs.get(
+        "softmax_scale",
+        tail[1] if len(tail) >= 2 and isinstance(tail[1], (int, float)) and not isinstance(tail[1], bool) else None,
+    )
     scale = float(scale_raw) if scale_raw is not None else None
+    causal = bool(kwargs.get("causal", tail[2] if len(tail) >= 3 and isinstance(tail[2], bool) else False))
+    ws_raw = kwargs.get(
+        "window_size",
+        tail[3] if len(tail) >= 4 and isinstance(tail[3], (tuple, list)) and len(tail[3]) == 2 else (-1, -1),
+    )
+    if isinstance(ws_raw, (tuple, list)) and len(ws_raw) == 2:
+        w_left, w_right = int(ws_raw[0]), int(ws_raw[1])
+    else:
+        w_left, w_right = -1, -1
+    softcap_raw = kwargs.get(
+        "softcap",
+        tail[4] if len(tail) >= 5 and isinstance(tail[4], (int, float)) and not isinstance(tail[4], bool) else 0.0,
+    )
+    softcap = float(softcap_raw) if softcap_raw is not None else 0.0
+    has_softcap = bool(softcap > 0.0)
+    has_window = bool(w_left >= 0 or (w_right >= 0 and not causal))
+
     if q.dim() == 5:
         # qkvpacked: (B, N, 3, H, D)
         b_sz, n_q, _, heads, d_head = (int(s) for s in q.shape)
@@ -1193,22 +1351,26 @@ def _flash_attn_cost(
     else:
         # q: (B, N_q, H_q, D)
         b_sz, n_q, heads, d_head = (int(s) for s in q.shape)
-        n_kv = int(k.shape[1]) if k is not None else n_q
-        h_k = int(k.shape[2]) if (k is not None and k.dim() >= 3) else heads
-        h_v = int(v.shape[2]) if (v is not None and v.dim() >= 3) else h_k
+        n_kv = int(k_t.shape[1]) if k_t is not None else n_q
+        h_k = int(k_t.shape[2]) if (k_t is not None and k_t.dim() >= 3) else heads
+        h_v = int(v_t.shape[2]) if (v_t is not None and v_t.dim() >= 3) else h_k
         h_kv = h_k if h_k == h_v else heads
-        d_v = int(v.shape[-1]) if v is not None else d_head
+        d_v = int(v_t.shape[-1]) if v_t is not None else d_head
         layout = "bshd"
         q_sh = (b_sz, n_q, heads, d_head)
         k_sh = (b_sz, n_kv, h_k, d_head)
         v_sh = (b_sz, n_kv, h_v, d_v)
         o_sh = (b_sz, n_q, heads, d_v)
-    # FlashAttention 2.1+ uses bottom-right causal alignment (`j <= i + n_kv - n_q`)
-    valid_pairs = _causal_valid_pairs(n_q, n_kv, alignment="bottom_right") if causal else max(0, n_q) * max(0, n_kv)
+    # FlashAttention 2.1+ uses bottom-right causal/window alignment (`j <= i + n_kv - n_q`)
+    valid_pairs = _windowed_valid_pairs(
+        n_q, n_kv, causal=causal, window_size=(w_left, w_right), alignment="bottom_right"
+    )
     flops_tc = 2.0 * float(b_sz * heads * valid_pairs * (d_head + d_v))
     flops_sm = 6.0 * float(b_sz * heads * valid_pairs)
-    flops = flops_tc + flops_sm
-    in_ts = list(_iter_tensors((q, k, v)))
+    flops_sc = (4.0 * float(b_sz * heads * valid_pairs)) if has_softcap else 0.0
+    flops_drop = (2.0 * float(b_sz * heads * valid_pairs)) if dropout_p > 0.0 else 0.0
+    flops = flops_tc + flops_sm + flops_sc + flops_drop
+    in_ts = list(_iter_tensors((q, k_t, v_t)))
     out_ts = list(_iter_tensors(out))
     return CustomOpCost(
         name="flash_attn_func",
@@ -1220,7 +1382,11 @@ def _flash_attn_cost(
         serial_steps=1.0,
         bwd_dx_ratio=2.5,
         bwd_dw_ratio=0.0,
-        unit_flops={"tensor": flops_tc, "alu": 0.4 * flops_sm, "sfu": 0.6 * flops_sm},
+        unit_flops={
+            "tensor": flops_tc,
+            "alu": 0.4 * flops_sm + 0.5 * flops_sc + flops_drop,
+            "sfu": 0.6 * flops_sm + 0.5 * flops_sc,
+        },
         extra_attrs={
             "batch": b_sz,
             "b_heads": b_sz * heads,
@@ -1241,8 +1407,15 @@ def _flash_attn_cost(
             "d_v": d_v,
             "has_attn_mask": False,
             "attn_mask_bytes": 0,
+            "attn_mask_is_float": False,
+            "attn_mask_is_bool": False,
             "is_causal": causal,
             "causal_alignment": "bottom_right",
+            "window_size": (w_left, w_right),
+            "has_window_mask": has_window,
+            "has_softcap": has_softcap,
+            "softcap": softcap if has_softcap else None,
+            "valid_pairs": int(valid_pairs),
             "dropout_p": dropout_p,
             "scale": scale,
             "layout": layout,
@@ -1353,6 +1526,8 @@ def _sdpa_cost(
             "d_v": d_v,
             "has_attn_mask": bool(attn_mask is not None),
             "attn_mask_bytes": mask_bytes,
+            "attn_mask_is_float": bool(mask_is_tensor and attn_mask.is_floating_point()),
+            "attn_mask_is_bool": bool(mask_is_tensor and attn_mask.dtype == torch.bool),
             "attn_mask_shape": tuple(int(s) for s in attn_mask.shape) if mask_is_tensor else (),
             "is_causal": causal,
             "causal_alignment": "top_left",
