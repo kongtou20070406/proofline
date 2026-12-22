@@ -63,6 +63,8 @@ INTERCONNECT_PRESETS: dict[str, InterconnectSpec] = {
     "amd_xgmi": InterconnectSpec("amd_xgmi", "nvlink_p2p", 448, 2.10, 1.40, False, True),
     "pcie5_p2p": InterconnectSpec("pcie5_p2p", "pcie_p2p", 56, 4.50, 2.50, ranks_per_node=4),
     "pcie4_p2p": InterconnectSpec("pcie4_p2p", "pcie_p2p", 26, 5.50, 3.00, ranks_per_node=4),
+    "pcie3_p2p": InterconnectSpec("pcie3_p2p", "pcie_p2p", 12.5, 6.50, 3.50, ranks_per_node=4),
+    "nvlink2_p2p": InterconnectSpec("nvlink2_p2p", "nvlink_p2p", 150, 2.50, 1.50, False, False, ranks_per_node=8),
     "ib_ndr_400g": InterconnectSpec("ib_ndr_400g", "ib_rdma", 50, 3.00, 2.00),
     "tpu_ici": InterconnectSpec("tpu_ici", "ici_torus", 500, 0.60, 0.30, True, True),
 }
@@ -86,6 +88,11 @@ def infer_interconnect(gpu: GPU, interconnect: InterconnectSpec | str | None = N
         "sm80": "nvswitch_nvlink3",
         "cdna3": "amd_xgmi",
     }
+    if gpu.arch == "sm70":
+        measured_bw = gpu.interconnect_bw_gbs or gpu.host_bw_gbs
+        if measured_bw > 0 and measured_bw <= 20:
+            return replace(_preset("pcie3_p2p"), bw_uni_gbs=measured_bw)
+        return _preset("nvlink2_p2p")
     if gpu.arch in architecture:
         return _preset(architecture[gpu.arch])
     if gpu.arch.startswith("tpu_"):

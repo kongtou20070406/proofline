@@ -1415,6 +1415,10 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             )
         if arch_val is not None:
             sm_to_preset = {
+                "sm_70": "v100",
+                "sm70": "v100",
+                "sm_75": "t4",
+                "sm75": "t4",
                 "sm_80": "a100",
                 "sm80": "a100",
                 "sm_89": "l40s",

@@ -2,10 +2,10 @@
 arch_specs -- Per-Architecture Microarchitecture, ISA Capability, Occupancy & Latency-Hiding Model.
 
 Provides explicit, hardware-documented microarchitectural facts per target architecture
-(NVIDIA sm75..sm120, AMD CDNA3/4, Apple Silicon, TPU, Huawei DaVinci, x86 CPU):
+(NVIDIA sm70..sm120, AMD CDNA3/4, Apple Silicon, TPU, Huawei DaVinci, x86 CPU):
 
   - True per-SM vs per-CTA opt-in shared memory caps, per-CTA reserved SMEM (1 KiB on CC 8.0+),
-    and SMEM allocation granularity (256 B on sm75, 128 B on sm80..sm120).
+    and SMEM allocation granularity (256 B on sm70/sm75, 128 B on sm80..sm120).
   - Exact Tensor Core / MMA instruction families and native atom shapes per arch & dtype,
     with ZERO silent fallback to BF16 or INT4 -> FP4 conflation:
       * sm80/sm86/sm89: `mma.sync.aligned` + `cp.async`
@@ -175,6 +175,14 @@ class ArchCapability:
         m, n, k = info["atom"]
         return (str(info["instruction_family"]), int(m), int(n), int(k))
 
+
+_MMA_SM70: Mapping[str, tuple[str, int, int, int]] = MappingProxyType(
+    {
+        "fp16": ("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 (or wmma 16x16x16)", 8, 8, 4),
+        "fp32": ("fma.rn.f32 (scalar FP32)", 1, 1, 1),
+        "fp64": ("fma.rn.f64 (scalar FP64)", 1, 1, 1),
+    }
+)
 
 _MMA_SM75: Mapping[str, tuple[str, int, int, int]] = MappingProxyType(
     {
@@ -376,7 +384,7 @@ def _get_arch_capability_cached(
     mxu: int,
 ) -> ArchCapability:
     # Guard against ALL explicit vendor/arch conflicts (Fixes R2/R3 P1-07: never silently overwrite explicit vendor!)
-    nv_arches = ("sm75", "sm80", "sm86", "sm89", "sm90", "sm90a", "sm100", "sm100a", "sm103", "sm120", "sm120a", "sm120f")
+    nv_arches = ("sm70", "sm75", "sm80", "sm86", "sm89", "sm90", "sm90a", "sm100", "sm100a", "sm103", "sm120", "sm120a", "sm120f")
     amd_arches = ("cdna3", "cdna4")
     neutral = ("", "unknown", "generic")
     if arch in nv_arches and vendor not in (*neutral, "nvidia"):
@@ -392,6 +400,13 @@ def _get_arch_capability_cached(
     if (arch.startswith("x86") or arch.startswith("cpu")) and vendor not in (*neutral, "amd_cpu", "intel", "cpu", "x86"):
         raise ValueError(f"Conflicting device vendor={vendor!r} and CPU arch={arch!r}")
 
+    if arch == "sm70":
+        return _make_cap(
+            "sm70", "nvidia", 96.0, raw_smem, 96.0,
+            max_warps_per_sm=64, max_ctas_per_sm=32,
+            smem_alloc_granularity_bytes=256, occupancy_model_supported=True,
+            est_dram_latency_ns=330.0, est_l2_latency_ns=110.0, fp16_accum_peak_mult=1.0, mma_atoms=_MMA_SM70,
+        )
     if arch == "sm75":
         return _make_cap(
             "sm75", "nvidia", 64.0, raw_smem, 64.0,

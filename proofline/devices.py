@@ -166,7 +166,7 @@ class GPU:
         fp32_peak = self.F_fp32 if self.F_fp32 is not None else self.F / 2.0
         if self.arch in ("sm89", "sm90", "sm100", "sm120"):
             return float(fp32_peak * 4.0 / 128.0)
-        if self.arch in ("sm75", "sm80"):
+        if self.arch in ("sm70", "sm75", "sm80"):
             return float(fp32_peak * 4.0 / 64.0)
         return float(fp32_peak / 16.0)
 
@@ -267,6 +267,36 @@ def custom_device(
 
 
 GPU_PRESETS = {
+    "v100": GPU(
+        "V100-SXM2-16GB", 125.0e12, 900e9, 10.0e-6, F_fp32=15.7e12,
+        tau_graph=1.50e-6, tau_eager=10.0e-6, sram_bytes=6e6, sm_sram_bytes=96 * 1024.0,
+        F_tf32=15.7e12, F_fp8=125.0e12, F_int8=62.8e12, F_fp4=125.0e12,
+        sparse_24_multiplier=1.0, l2_bw_gbs=3100.0,
+        arch="sm70", sm_count=80, smem_per_sm_kb=96.0, regfile_per_sm_kb=256.0,
+        tmem_per_sm_kb=0.0, cluster_max_sms=1,
+        supports_bf16=False, supports_fp8=False, supports_fp4=False,
+        vram_gb=16.0, host_bw_gbs=12.5, interconnect_bw_gbs=150.0, hourly_usd=0.60,
+    ),
+    "v100_32gb": GPU(
+        "V100-SXM2-32GB", 125.0e12, 900e9, 10.0e-6, F_fp32=15.7e12,
+        tau_graph=1.50e-6, tau_eager=10.0e-6, sram_bytes=6e6, sm_sram_bytes=96 * 1024.0,
+        F_tf32=15.7e12, F_fp8=125.0e12, F_int8=62.8e12, F_fp4=125.0e12,
+        sparse_24_multiplier=1.0, l2_bw_gbs=3100.0,
+        arch="sm70", sm_count=80, smem_per_sm_kb=96.0, regfile_per_sm_kb=256.0,
+        tmem_per_sm_kb=0.0, cluster_max_sms=1,
+        supports_bf16=False, supports_fp8=False, supports_fp4=False,
+        vram_gb=32.0, host_bw_gbs=12.5, interconnect_bw_gbs=150.0, hourly_usd=0.90,
+    ),
+    "v100_pcie": GPU(
+        "V100-PCIe-16GB", 112.0e12, 900e9, 10.0e-6, F_fp32=14.0e12,
+        tau_graph=1.50e-6, tau_eager=10.0e-6, sram_bytes=6e6, sm_sram_bytes=96 * 1024.0,
+        F_tf32=14.0e12, F_fp8=112.0e12, F_int8=56.0e12, F_fp4=112.0e12,
+        sparse_24_multiplier=1.0, l2_bw_gbs=3100.0,
+        arch="sm70", sm_count=80, smem_per_sm_kb=96.0, regfile_per_sm_kb=256.0,
+        tmem_per_sm_kb=0.0, cluster_max_sms=1,
+        supports_bf16=False, supports_fp8=False, supports_fp4=False,
+        vram_gb=16.0, host_bw_gbs=12.5, interconnect_bw_gbs=12.5, hourly_usd=0.50,
+    ),
     "t4": GPU(
         "T4", 65.0e12, 320e9, 10.0e-6, F_fp32=8.1e12,
         tau_graph=1.50e-6, tau_eager=10.0e-6, sram_bytes=4e6, sm_sram_bytes=64 * 1024.0,

@@ -1083,6 +1083,7 @@ def _resolve_gpu_arg(gpu: GPU | str | None) -> GPU:
                     ("mi325", "mi325x"),
                     ("mi300", "mi300x"),
                     ("l4", "l4"),
+                    ("v100", "v100"),
                     ("t4", "t4"),
                 ):
                     if token in nm:

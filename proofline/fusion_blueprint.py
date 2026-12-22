@@ -148,7 +148,7 @@ def _sanitize_mermaid_label(text: str) -> str:
 def _max_warps_per_sm(device: GPU) -> int:
     """Architecture-specific maximum resident warps/wavefronts per SM/CU."""
     arch = str(device.arch).lower()
-    if arch in ("sm80", "sm90", "sm100"):
+    if arch in ("sm70", "sm80", "sm90", "sm100"):
         return 64
     if arch in ("sm75", "cdna3"):
         return 32

@@ -93,6 +93,7 @@ def _resolve_device_for_arch(arch_str: str | None) -> tuple[GPU | None, bool, bo
     base = norm[:-1] if has_a else norm
     # Prefer canonical preset per NVIDIA/AMD arch
     preferred = {
+        "sm70": "v100",
         "sm75": "t4",
         "sm80": "a100",
         "sm86": "a10g",

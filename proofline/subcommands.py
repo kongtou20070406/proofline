@@ -1185,6 +1185,10 @@ def _cmd_verify_ptx(argv: list[str]) -> None:
 
     preset_by_low = {k.lower(): k for k in GPU_PRESETS}
     sm_to_preset = {
+        "sm_70": "v100",
+        "sm70": "v100",
+        "sm_75": "t4",
+        "sm75": "t4",
         "sm_80": "a100",
         "sm80": "a100",
         "sm_89": "l40s",
