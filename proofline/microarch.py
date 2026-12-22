@@ -344,7 +344,7 @@ def _stage_wave_or_mxu_efficiency(node: OpNode, device: GPU, b_elem: int) -> flo
 
 def _effective_tc_dtype(device: GPU, dtype: str) -> str:
     k = _dtype_key(dtype)
-    if k in ("bf16", "fp16") and not device.supports_bf16:
+    if k == "bf16" and not device.supports_bf16:
         return "fp32"
     if k == "fp8" and not device.supports_fp8:
         return "bf16" if device.supports_bf16 else "fp32"
