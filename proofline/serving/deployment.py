@@ -48,6 +48,7 @@ class Study:
     request: deployment.Study
     reserve_gib: float
     snapshot: Configuration = field(repr=False)
+    cfg: LLMConfig | None = field(default=None, repr=False)
 
     def offer(
         self,
@@ -77,7 +78,10 @@ class Study:
             parse_device_spec(gpu) if gpu is not None else (default_device(), 1)
         )
         count: int = int(num_gpus) if int(num_gpus) > 1 else parsed
-        spec: LLMQuantSpec = _coerce_quant_spec(quant).for_device(device)
+        spec: LLMQuantSpec = _coerce_quant_spec(quant)
+        if self.cfg is not None:
+            spec = spec.for_model(self.cfg, device)
+        spec = spec.for_device(device)
         request: deployment.Offer = native_encoding(spec).offer(
             device.resource_profile(),
             count,
@@ -159,4 +163,4 @@ def prepare_study(
     reserve: float = (
         policy.vram_reserve_gib if vram_reserve_gib is None else float(vram_reserve_gib)
     )
-    return Study(cfg.name, scenario, request, reserve, current_config())
+    return Study(cfg.name, scenario, request, reserve, current_config(), cfg)

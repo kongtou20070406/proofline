@@ -246,6 +246,7 @@ def analyze(
     custom_modules: Mapping[Any, CustomModuleSpec] | Sequence[CustomModuleSpec] | None = None,
     enable_custom_ops: bool = True,
     eval_mode: bool = True,
+    include_dequant: bool = False,
 ) -> dict[str, Any]:
     """Trace model once via the unified `ComputeDAG` tracer (zero VRAM, caller unmutated)."""
     del warmup
@@ -262,18 +263,25 @@ def analyze(
         enable_custom_ops=enable_custom_ops,
         eval_mode=eval_mode,
     )
-    return report_from_dag(dag, gpu, dtype=dtype, quiet=quiet)
+    return report_from_dag(
+        dag, gpu, dtype=dtype, quiet=quiet, include_dequant=include_dequant
+    )
 
 
 def report_from_dag(
-    dag: ComputeDAG | TraceResult, gpu: Any, dtype: Any = None, quiet: bool = True,
+    dag: ComputeDAG | TraceResult,
+    gpu: Any,
+    dtype: Any = None,
+    quiet: bool = True,
+    *,
+    include_dequant: bool = False,
 ) -> dict[str, Any]:
     """Evaluate the stage summary from a PyTorch trace without executing the model again.
 
     Storage formats may be changed when they share the trace's execution dtype.
     Incomplete traces return explicitly marked prefix diagnostics, as in analyze().
     """
-    _, out = check_dag(dag, gpu, dtype)
+    _, out = check_dag(dag, gpu, dtype, include_dequant=include_dequant)
     if not quiet:
         print(
             "ok=%s dtype=%s kernels=%d (views=%d) stages=%d W=%.3f GFLOP Q_fused=%.2f MB (unfused=%.2f MB) AI=%.1f FLOP/B"
@@ -319,7 +327,10 @@ def reports_from_dag(
     results: list[analysis.TraceCheck] = analysis.check_targets(
         captured.trace, machines, stage_policy(), captured.trace_error
     )
-    return [captured.report(result) for result in results]
+    return [
+        captured.report(result, gpu=device)
+        for device, result in zip(devices, results, strict=True)
+    ]
 
 
 # ---------------------------------------------------------------- ranking
@@ -363,7 +374,7 @@ def compare_models(
     )
     return [
         {
-            **captures[row.index].report(row.result),
+            **captures[row.index].report(row.result, gpu=gpu),
             "name": labels[row.index],
             "sort_val": row.seconds * 1e6,
             "vs_best": row.relative_to_best,

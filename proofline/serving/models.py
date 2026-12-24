@@ -77,6 +77,10 @@ class LLMConfig:
     num_sliding_layers: int | None = None
     num_full_layers: int | None = None
     mla_rope_default: int = _default("mla_rope_default")
+    # Optional HF quantization metadata (linear-only quantizers leave embeddings/lm_head unquantized)
+    unquantized_lm_head: bool = False
+    unquantized_embeddings: bool = False
+    base_dtype: str | None = None
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         # Existing pickles predate the configurable rotary fallback and skip
@@ -84,6 +88,13 @@ class LLMConfig:
         vars(self).update(state)
         for key in _DEFAULT_KEYS.difference(state):
             object.__setattr__(self, key, MODEL_FORMATS["native"]["defaults"][key])
+        for key, fallback in (
+            ("unquantized_lm_head", False),
+            ("unquantized_embeddings", False),
+            ("base_dtype", None),
+        ):
+            if key not in state:
+                object.__setattr__(self, key, fallback)
 
     @property
     def rope_width(self) -> int:
@@ -193,9 +204,9 @@ def _field_value(key: str, value: Any, source: str) -> Any:
     kind: Any = _FIELDS.get(key)
     if kind is None:
         raise ValueError(f"{source}: unknown model parameter {key!r}")
-    if value is None and kind == (int | None):
+    if value is None and kind in (int | None, str | None):
         return None
-    if kind is str:
+    if kind in (str, str | None):
         if isinstance(value, str) and value.strip():
             return value
         raise ValueError(f"{source}: expected a nonempty string")
@@ -537,6 +548,61 @@ def _vision(
     }
 
 
+_HF_DTYPE_ALIASES: Mapping[str, str] = {
+    "float16": "fp16",
+    "fp16": "fp16",
+    "half": "fp16",
+    "bfloat16": "bf16",
+    "bf16": "bf16",
+    "float32": "fp32",
+    "fp32": "fp32",
+    "float": "fp32",
+}
+
+
+def _detect_hf_quant_metadata(
+    raw: Mapping[str, Any], text: Any
+) -> dict[str, Any]:
+    """Detect base dtype and unquantized embedding / lm_head hints from HF config.json."""
+    meta: dict[str, Any] = {}
+    section: Mapping[str, Any] = text if isinstance(text, Mapping) else {}
+    raw_dtype: Any = (
+        section.get("torch_dtype")
+        or section.get("dtype")
+        or raw.get("torch_dtype")
+        or raw.get("dtype")
+    )
+    if isinstance(raw_dtype, str):
+        norm: str | None = _HF_DTYPE_ALIASES.get(
+            raw_dtype.strip().lower().removeprefix("torch.")
+        )
+        if norm is not None:
+            meta["base_dtype"] = norm
+
+    qcfg: Any = section.get("quantization_config") or raw.get("quantization_config")
+    if isinstance(qcfg, Mapping) and qcfg:
+        ignored: list[str] = []
+        for key in ("ignore", "modules_to_not_convert", "ignored_layers"):
+            items: Any = qcfg.get(key)
+            if isinstance(items, (list, tuple)):
+                ignored.extend(
+                    item.strip().lower() for item in items if isinstance(item, str)
+                )
+        if qcfg.get("lm_head") is False or any(
+            entry == "lm_head" or "lm_head" in entry for entry in ignored
+        ):
+            meta["unquantized_lm_head"] = True
+        has_linear_quantizer: bool = bool(
+            qcfg.get("quant_method")
+            or qcfg.get("config_groups")
+            or qcfg.get("bits")
+            or qcfg.get("quant_algo")
+        )
+        if has_linear_quantizer or any("embed" in entry for entry in ignored):
+            meta["unquantized_embeddings"] = True
+    return meta
+
+
 def load_hf_config(
     source: str | os.PathLike[str] | Mapping[str, Any],
     *,
@@ -626,6 +692,7 @@ def load_hf_config(
             or "HF-LLM"
         )
     )
+    attrs.update(_detect_hf_quant_metadata(raw, text))
     return _decode_model(path, attrs)
 
 

@@ -230,10 +230,12 @@ class _Target:
     label: str
     kv_dtype: str
     head_dtype: str
+    embed_dtype: str
     weight_bytes: float
     activation_bytes: float
     kv_bytes: float
     head_bytes: float
+    embed_bytes: float
     software: bool
     unpack_cost: float
 
@@ -256,10 +258,12 @@ def _compile_targets() -> Callable[[GPU, LLMQuantSpec], _Target]:
             spec.label,
             spec.effective_kv_dtype,
             spec.lm_head_dtype or spec.key,
+            spec.embed_dtype or spec.key,
             precision.weight_bytes,
             precision.activation_bytes,
             precision.kv_bytes,
             precision.head_bytes,
+            precision.embed_bytes if precision.embed_bytes > 0.0 else precision.weight_bytes,
             spec.software_dequant(device),
             spec.policy.unpack_cost,
         )
@@ -356,7 +360,8 @@ def _generate(
     generated: int = max(0, int(gen_len))
     hit_rate: float = min(policy.prefix_hit_cap, max(0.0, float(prefix_cache_hit_rate)))
     targets: list[_Target] = [
-        lower_target(device, _coerce_quant_spec(spec)) for spec in choices
+        lower_target(device, _coerce_quant_spec(spec).for_model(cfg, device))
+        for spec in choices
     ]
     baseline: int = next(
         (i for i, target in enumerate(targets) if target.fmt == "bf16"), 0
@@ -427,6 +432,8 @@ def _generation_report(
         "weight_fmt": target.fmt,
         "lm_head_dtype": target.head_dtype,
         "lm_head_bytes": cfg.vocab_size * cfg.d_model * target.head_bytes,
+        "embed_dtype": target.embed_dtype,
+        "embed_bytes": cfg.vocab_size * cfg.d_model * target.embed_bytes,
         "dequant_mode": "software" if target.software else "native_or_unquantized",
         "dequant_overhead_us": (result.prefill_time - result.prefill_floor) * 1e6,
         "dequant_overhead_note": (

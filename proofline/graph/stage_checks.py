@@ -6,6 +6,7 @@ particular, model comparisons need not retain graphs or Python model objects.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
@@ -14,11 +15,13 @@ from typing import Any
 import torch
 
 from proofline._native import analysis, stages
+from proofline.config import settings
 from proofline.graph.aten import _short_op_name
 from proofline.graph.ir import ComputeDAG
 from proofline.graph.stages import stage_policy, stage_target, stage_trace
 from proofline.graph.storage import StorageLayout, storage_layout
 from proofline.graph.trace import CompleteTrace, PartialTrace, TraceResult, report_error
+from proofline.serving.quantization import QUANTIZATION, QuantizationPolicy
 
 
 def parse_dtype(dtype: Any) -> torch.dtype:
@@ -53,6 +56,8 @@ class StageCapture:
     custom_ops: Mapping[str, Any]
     inferred_ops: Mapping[str, Any]
     dynamic_ops: Mapping[str, Any]
+    param_read_elements: float = 0.0
+    param_op_work: float = 0.0
 
     def request(self, gpu: Any) -> tuple[stages.Trace, stages.Machine, str | None]:
         return self.trace, stage_target(gpu, self.layout), self.trace_error
@@ -61,11 +66,64 @@ class StageCapture:
         trace, machine, error = self.request(gpu)
         return analysis.check(trace, machine, stage_policy(), error)
 
-    def report(self, check: analysis.TraceCheck) -> dict[str, Any]:
+    def _software_dequant(
+        self, estimate: stages.Estimate, gpu: Any
+    ) -> tuple[str, float, float]:
+        raw_fwd_us: float = estimate.forward * 1e6
+        policy: QuantizationPolicy | None = QUANTIZATION.get(self.layout.key)
+        if gpu is None or policy is None or not policy.native_capability:
+            return "none", 0.0, raw_fwd_us
+        if bool(getattr(gpu, policy.native_capability, False)):
+            return "native", 0.0, raw_fwd_us
+        if policy.unpack_cost <= 0.0 or self.param_read_elements <= 0.0:
+            return "software", 0.0, raw_fwd_us
+        tile: float = float(settings("serving").get("unpack_tile_rows", 128))
+        work_for_weights: float = (
+            self.param_op_work if self.param_op_work > 0.0 else estimate.work
+        )
+        tokens_est: float = work_for_weights / max(2.0 * self.param_read_elements, 1.0)
+        if tokens_est <= 0.0:
+            return "software", 0.0, raw_fwd_us
+        effective_rows: float = (
+            tokens_est
+            if tokens_est < tile
+            else math.ceil(max(1.0, tokens_est - 1e-6) / tile) * tile
+        )
+        tensor_rate: float = float(
+            gpu.peak_flops(self.layout.key)
+            if hasattr(gpu, "peak_flops")
+            else getattr(gpu, "F", 0.0)
+        )
+        if tensor_rate <= 0.0:
+            return "software", 0.0, raw_fwd_us
+        dequant_us: float = (
+            self.param_read_elements
+            * (2.0 * effective_rows)
+            * policy.unpack_cost
+            / tensor_rate
+        ) * 1e6
+        t_with_dequant_us: float = max(raw_fwd_us, estimate.compute * 1e6 + dequant_us)
+        return "software", dequant_us, t_with_dequant_us
+
+    def report(
+        self,
+        check: analysis.TraceCheck,
+        *,
+        gpu: Any = None,
+        include_dequant: bool = False,
+    ) -> dict[str, Any]:
         """Project the decision into the public report. Each row owns its editable data."""
         ss: Mapping[str, Any] = self.summary
         layout: StorageLayout = self.layout
         estimate: stages.Estimate = check.estimate
+        raw_fwd_us: float = estimate.forward * 1e6
+        dequant_mode, dequant_overhead_us, t_with_dequant_us = self._software_dequant(
+            estimate, gpu
+        )
+        extra_dequant_us: float = (
+            max(0.0, t_with_dequant_us - raw_fwd_us) if include_dequant else 0.0
+        )
+        eff_fwd_us: float = raw_fwd_us + extra_dequant_us
         return {
             "runtime_caveats": list(self.caveats),
             "ok": check.complete,
@@ -91,7 +149,10 @@ class StageCapture:
             "T_compute_us": estimate.compute * 1e6,
             "T_memory_us": estimate.memory * 1e6,
             "T_serial_us": estimate.serial * 1e6,
-            "T_stage_fwd_us": estimate.forward * 1e6,
+            "T_stage_fwd_us": eff_fwd_us,
+            "dequant_mode": dequant_mode,
+            "dequant_overhead_us": dequant_overhead_us,
+            "T_stage_fwd_with_dequant_us": t_with_dequant_us,
             "T_stage_l2_recurrent_us": estimate.cached_forward * 1e6,
             "max_param_reuse_steps": int(ss["max_param_reuse"]),
             "l2_recurrent_resident": estimate.resident,
@@ -100,8 +161,8 @@ class StageCapture:
             "T_stage_train_us": estimate.train * 1e6,
             "T_abs_floor_fwd_us": estimate.floor * 1e6,
             "T_no_fusion_us": estimate.unfused * 1e6,
-            "T_fused_us": estimate.forward * 1e6,
-            "T_eager_us": estimate.eager * 1e6,
+            "T_fused_us": eff_fwd_us,
+            "T_eager_us": estimate.eager * 1e6 + extra_dequant_us,
             "fusion_gain_x": check.fusion_gain,
             "top_ops": list(self.top_ops),
             "custom_ops_used": dict(self.custom_ops),
@@ -156,6 +217,20 @@ def prepare(dag: ComputeDAG | TraceResult, dtype: Any) -> StageCapture:
             "The static estimate does not charge a backend-specific copy. "
             "Check device_to_device_copies with proofline gap --from-trace TRACE.json."
         )
+    raw_param_read_bytes: float = 0.0
+    param_op_work: float = 0.0
+    for node in dag.nodes:
+        node_param_bytes: float = (
+            float(sum(node.attrs["param_root_bytes"].values()))
+            if "param_root_bytes" in node.attrs
+            else float(node.attrs.get("param_bytes", 0.0))
+        )
+        if node_param_bytes > 0.0:
+            raw_param_read_bytes += node_param_bytes
+            param_op_work += float(node.W_fwd)
+    if raw_param_read_bytes <= 0.0:
+        raw_param_read_bytes = float(ss.get("unique_param_bytes", 0.0))
+    param_read_elements: float = raw_param_read_bytes / max(1, target_dtype.itemsize)
     return StageCapture(
         layout,
         trace_name,
@@ -168,13 +243,21 @@ def prepare(dag: ComputeDAG | TraceResult, dtype: Any) -> StageCapture:
         dag.notes.get("custom_ops_used", {}),
         dag.notes.get("auto_inferred_ops", {}),
         dag.notes.get("dynamic_ops_used", {}),
+        param_read_elements,
+        param_op_work,
     )
 
 
 def check_dag(
-    dag: ComputeDAG | TraceResult, gpu: Any, dtype: Any = None
+    dag: ComputeDAG | TraceResult,
+    gpu: Any,
+    dtype: Any = None,
+    *,
+    include_dequant: bool = False,
 ) -> tuple[analysis.TraceCheck, dict[str, Any]]:
     """Keep typed completion available to workflows that can request downstream actions."""
     captured: StageCapture = prepare(dag, dtype)
     result: analysis.TraceCheck = captured.check(gpu)
-    return result, captured.report(result)
+    return result, captured.report(
+        result, gpu=gpu, include_dequant=include_dequant
+    )

@@ -30,6 +30,21 @@ def _cmd_fit(argv: list[str]) -> None:
         help="Output tokens; 0 ranks prefill by input tokens and TTFT",
     )
     p.add_argument("--quant", setting="quant")
+    p.add_argument(
+        "--kv-dtype",
+        default=None,
+        help="Explicit KV cache dtype override (e.g. fp16, bf16, fp8, int8)",
+    )
+    p.add_argument(
+        "--lm-head-dtype",
+        default=None,
+        help="Explicit lm_head weight dtype override (e.g. fp16, bf16, fp32)",
+    )
+    p.add_argument(
+        "--embed-dtype",
+        default=None,
+        help="Explicit embed_tokens weight dtype override (e.g. fp16, bf16, fp32)",
+    )
     p.add_argument("--sweep", setting="sweep", help="Named catalogs.quantization_sweeps search domain")
     p.add_argument("--ttft-slo-ms", type=float, setting="ttft_slo_ms")
     p.add_argument("--tpot-slo-ms", type=float, setting="tpot_slo_ms")
@@ -60,6 +75,9 @@ def _cmd_fit(argv: list[str]) -> None:
         online=a.online,
         host_ram_gb=a.host_ram_gb,
         host_bw_gbs=a.host_bw_gbs,
+        kv_dtype=a.kv_dtype,
+        lm_head_dtype=a.lm_head_dtype,
+        embed_dtype=a.embed_dtype,
     )
     result: ServingPlan = fit(request)
     gpu, n_gpu, slo = result.gpu, result.count, result.slo
@@ -69,7 +87,12 @@ def _cmd_fit(argv: list[str]) -> None:
         from proofline.presentation.reporting import render_html_report
         from proofline.serving.quantization import LLMQuantSpec
 
-        quant: LLMQuantSpec = LLMQuantSpec(a.quant).for_device(gpu)
+        quant: LLMQuantSpec = LLMQuantSpec(
+            a.quant,
+            kv_dtype=a.kv_dtype,
+            lm_head_dtype=a.lm_head_dtype,
+            embed_dtype=a.embed_dtype,
+        ).for_device(gpu)
         render_html_report(
             bundle,
             out_path=a.html,

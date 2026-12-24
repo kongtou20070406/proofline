@@ -56,6 +56,24 @@ main() {
         for (const Count stride : {1, 7, 32, 512}) {
             const Coefficients coeff{5, 6, 6, 6, 6, 4, stride, 128};
             const Precision format{0.5625, 2, 1, 2, 1.05, false};
+            // Verify unquantized embed_bytes adjusts stored VRAM without altering dense GEMM traffic.
+            {
+                const Precision with_embed{0.5625, 2, 1, 2, 1.05, false, 2.0};
+                const Plan base_plan{model, Machine{300e12, 1e12, 800e9, 0.3e-6}, format, coeff, Request{16, 1, 0, 0, Routing::Independent}};
+                const Plan emb_plan{model, Machine{300e12, 1e12, 800e9, 0.3e-6}, with_embed, coeff, Request{16, 1, 0, 0, Routing::Independent}};
+                const Estimate base_est = base_plan.evaluate(1);
+                const Estimate emb_est = emb_plan.evaluate(1);
+                const double head_elems = static_cast<double>(embedding.vocabulary) * static_cast<double>(mixer.width);
+                assert(close(emb_est.weights_bytes - base_est.weights_bytes, head_elems * (2.0 - 0.5625)));
+                assert(close(emb_est.prefill_bytes, base_est.prefill_bytes));
+                assert(close(emb_est.decode_bytes, base_est.decode_bytes));
+                // Tied embeddings share one table: VRAM uses max(head_bytes, embed_bytes).
+                const Embedding tied_emb{1024, 0, 0, 0, true, false};
+                const Architecture tied_model{mixer, ff, tied_emb};
+                const Plan tied_base{tied_model, Machine{300e12, 1e12, 800e9, 0.3e-6}, Precision{0.5625, 2, 1, 0.5625, 1.05, false, 0.0}, coeff, Request{16, 1, 0, 0, Routing::Independent}};
+                const Plan tied_up{tied_model, Machine{300e12, 1e12, 800e9, 0.3e-6}, Precision{0.5625, 2, 1, 0.5625, 1.05, false, 2.0}, coeff, Request{16, 1, 0, 0, Routing::Independent}};
+                assert(close(tied_up.evaluate(1).weights_bytes - tied_base.evaluate(1).weights_bytes, head_elems * (2.0 - 0.5625)));
+            }
             for (const Count steps : {0, 1, 32, 65, 123, 4095}) {
                 const Request request{16, steps, 3, 0, Routing::Independent};
                 for (const Machine& machine : std::array{

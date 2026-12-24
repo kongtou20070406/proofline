@@ -45,6 +45,7 @@ struct Precision {
     double weight_bytes, activation_bytes, kv_bytes, head_bytes;
     double unpack_cost;
     bool unpack_head;
+    double embed_bytes{};
 };
 
 struct Coefficients {

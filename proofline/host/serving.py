@@ -30,6 +30,9 @@ class FitRequest:
     online: bool = False
     host_ram_gb: float | None = None
     host_bw_gbs: float | None = None
+    kv_dtype: str | None = None
+    lm_head_dtype: str | None = None
+    embed_dtype: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +80,7 @@ def fit(request: FitRequest) -> ServingPlan:
     from proofline.serving.economics import report, sweep_report
     from proofline.serving.launch import plan_launch
     from proofline.serving.models import resolve_llm_config
+    from proofline.serving.quantization import LLMQuantSpec
 
     target: str = resolve_target(request.target, None).spec
     cfg: LLMConfig = resolve_llm_config(target, allow_hub=request.online)
@@ -97,9 +101,15 @@ def fit(request: FitRequest) -> ServingPlan:
         tpot_slo_ms=request.tpot_slo_ms,
         prefix_cache_hit_rate=request.prefix_cache_hit_rate,
     )
-    primary: Offer = study.offer(gpu, request.quant, num_gpus=count)
+    primary_quant: LLMQuantSpec = LLMQuantSpec(
+        fmt=request.quant,
+        kv_dtype=request.kv_dtype,
+        lm_head_dtype=request.lm_head_dtype,
+        embed_dtype=request.embed_dtype,
+    )
+    primary: Offer = study.offer(gpu, primary_quant, num_gpus=count)
     formats: list[Offer] = study.precisions(gpu, count, request.sweep)
-    offers: list[Offer] = [study.offer(device, request.quant) for device in compare]
+    offers: list[Offer] = [study.offer(device, primary_quant) for device in compare]
     result: deployment.Recommendation = study.request.fit(
         primary.request,
         [offer.request for offer in formats],

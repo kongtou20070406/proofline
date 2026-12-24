@@ -139,18 +139,20 @@ bind_inference(py::module_& m) {
         .def_readonly("launch_seconds", &Machine::launch_seconds);
     py::class_<Precision>(m, "Precision")
         .def(
-            py::init<double, double, double, double, double, bool>(),
+            py::init<double, double, double, double, double, bool, double>(),
             py::arg("weight_bytes"),
             py::arg("activation_bytes"),
             py::arg("kv_bytes"),
             py::arg("head_bytes"),
             py::arg("unpack_cost"),
-            py::arg("unpack_head")
+            py::arg("unpack_head"),
+            py::arg("embed_bytes") = 0.0
         )
         .def_readonly("weight_bytes", &Precision::weight_bytes)
         .def_readonly("activation_bytes", &Precision::activation_bytes)
         .def_readonly("kv_bytes", &Precision::kv_bytes)
-        .def_readonly("head_bytes", &Precision::head_bytes);
+        .def_readonly("head_bytes", &Precision::head_bytes)
+        .def_readonly("embed_bytes", &Precision::embed_bytes);
     py::class_<Coefficients>(m, "Coefficients")
         .def(
             py::init<double, double, double, double, double, double, Count, Count>(),

@@ -45,6 +45,9 @@ def description() -> dict[str, Any]:
                 },
                 **_LIMITS.schema(policy),
                 "quant": _s(default=policy["quant"]),
+                "kv_dtype": _s("Optional explicit KV cache dtype override (e.g. fp16, bf16, fp8, int8)"),
+                "lm_head_dtype": _s("Optional explicit lm_head weight dtype override (e.g. fp16, bf16, fp32)"),
+                "embed_dtype": _s("Optional explicit embed_tokens weight dtype override (e.g. fp16, bf16, fp32)"),
                 "sweep": _s("Named quantization sweep", default=policy["sweep"]),
             },
             "required": ["target"],
@@ -63,6 +66,17 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(raw, list) or not all(isinstance(item, str) and item.strip() for item in raw):
             raise ValueError("'compare_gpus' must be a list of non-empty GPU spec strings")
         compare = [item.strip() for item in raw]
+    kv_dtype: str | None = (
+        _req_nonempty_str(args, "kv_dtype") if args.get("kv_dtype") is not None else None
+    )
+    lm_head_dtype: str | None = (
+        _req_nonempty_str(args, "lm_head_dtype")
+        if args.get("lm_head_dtype") is not None
+        else None
+    )
+    embed_dtype: str | None = (
+        _req_nonempty_str(args, "embed_dtype") if args.get("embed_dtype") is not None else None
+    )
     request: FitRequest = FitRequest(
         target=_req_nonempty_str(args, "target"),
         gpu=_req_nonempty_str(args, "gpu", policy["gpu"]),
@@ -70,5 +84,8 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
         quant=_req_nonempty_str(args, "quant", policy["quant"]),
         compare_gpus=compare,
         sweep=_req_nonempty_str(args, "sweep", policy["sweep"]),
+        kv_dtype=kv_dtype,
+        lm_head_dtype=lm_head_dtype,
+        embed_dtype=embed_dtype,
     )
     return fit(request).mcp_payload()

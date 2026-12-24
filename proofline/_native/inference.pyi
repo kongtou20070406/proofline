@@ -154,6 +154,8 @@ class Precision:
     def kv_bytes(self) -> float: ...
     @property
     def head_bytes(self) -> float: ...
+    @property
+    def embed_bytes(self) -> float: ...
     def __init__(
         self,
         weight_bytes: float,
@@ -162,6 +164,7 @@ class Precision:
         head_bytes: float,
         unpack_cost: float,
         unpack_head: bool,
+        embed_bytes: float = 0.0,
     ) -> None: ...
 
 class Coefficients:

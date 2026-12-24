@@ -237,6 +237,24 @@ their resolved values when read in another scope.
 `proofline calibrate --measure --out device.json` records measurements.
 `proofline calibrate --inspect device.json` reads and validates a profile.
 
+The Python entry points accept either positional `dev` or keyword `device`:
+
+```python
+from proofline.hardware.measure_machine import measure, measure_bandwidth_hierarchy
+
+profile = measure(device="cuda:0", n=4096, extended=True, include_hierarchy=True)
+hier = measure_bandwidth_hierarchy(device="cuda:0", include_cold=True)
+```
+
+Passing a sub-16-bit `dtype=` hint (for example `dtype="fp8"`) to `measure()`
+enables the `--extended` probe set automatically.
+
+For multi-GPU PCIe Gen 3 links without NVLink, [interconnects](../proofline/config/data/interconnects.json)
+distinguishes `pcie3_p2p` (direct peer-to-peer / custom low-latency P2P transport,
+12.5 GB/s unidirectional, 6.5 us fabric + 3.5 us barrier) from `pcie3_nccl`
+(stock NCCL ring over PCIe 3.0 / PHB host bridge, 6.62 GB/s unidirectional,
+130 us fabric + 14 us barrier, matching measured 2xV100 PCIe/PHB collectives).
+
 On NVIDIA GPUs, `proofline calibrate --measure --device cuda --extended --out device.json`
 probes TF32, FP64, INT8, MXFP8, MXFP4 and NVFP4. The `format_rates` field
 includes only successful measurements, omitting formats unsupported by the

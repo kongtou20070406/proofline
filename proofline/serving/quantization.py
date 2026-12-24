@@ -6,13 +6,16 @@ import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline._compat import publish_records
 from proofline._native.encoding import Encoding
 from proofline.config import Catalog, current_config, settings
 from proofline.hardware.devices import GPU
 from proofline.hardware.formats import NumericFormat, format_spec
+
+if TYPE_CHECKING:
+    from proofline.serving.models import LLMConfig
 
 
 def _format(name: str) -> NumericFormat:
@@ -67,6 +70,7 @@ class LLMQuantSpec:
     group_size: int = 0
     sparse_24: bool = False
     lm_head_dtype: str | None = None
+    embed_dtype: str | None = None
 
     @property
     def key(self) -> str:
@@ -81,6 +85,33 @@ class LLMQuantSpec:
         return _format(
             self.kv_dtype if self.kv_dtype is not None else self.policy.kv_dtype
         ).name
+
+    def for_model(
+        self, cfg: LLMConfig, gpu: GPU | None = None
+    ) -> LLMQuantSpec:
+        """Apply HF config unquantized lm_head / embed_tokens hints for sub-16-bit weights."""
+        if self.weight_bytes_per_elem() >= 2.0:
+            return self
+        base: str = (
+            _format(cfg.base_dtype).name
+            if cfg.base_dtype and format_spec(cfg.base_dtype) is not None
+            else ("fp16" if (gpu is not None and not gpu.supports_bf16) else "bf16")
+        )
+        if base == "bf16" and gpu is not None and not gpu.supports_bf16:
+            base = "fp16"
+        lm_head: str | None = (
+            base
+            if (self.lm_head_dtype is None and cfg.unquantized_lm_head)
+            else self.lm_head_dtype
+        )
+        embed: str | None = (
+            base
+            if (self.embed_dtype is None and cfg.unquantized_embeddings)
+            else self.embed_dtype
+        )
+        if lm_head == self.lm_head_dtype and embed == self.embed_dtype:
+            return self
+        return replace(self, lm_head_dtype=lm_head, embed_dtype=embed)
 
     def for_device(self, gpu: GPU) -> LLMQuantSpec:
         cache: str = native_encoding(self).effective_cache(gpu.supports_bf16)
@@ -107,6 +138,11 @@ class LLMQuantSpec:
         if self.lm_head_dtype is None:
             return self.weight_bytes_per_elem()
         return _format(self.lm_head_dtype).storage_bytes
+
+    def embed_bytes_per_elem(self) -> float:
+        if self.embed_dtype is None:
+            return self.weight_bytes_per_elem()
+        return _format(self.embed_dtype).storage_bytes
 
     def act_bytes_per_elem(self) -> float:
         return _format(self.fmt).activation_bytes
@@ -138,6 +174,9 @@ def _encodings() -> Callable[[LLMQuantSpec], Encoding]:
             explicit_cache=spec.kv_dtype is not None,
             head_format=_format(spec.lm_head_dtype).name
             if spec.lm_head_dtype is not None
+            else "",
+            embed_format=_format(spec.embed_dtype).name
+            if spec.embed_dtype is not None
             else "",
         )
 
@@ -175,6 +214,8 @@ def _sweep(name: str, row: Mapping[str, Any]) -> tuple[LLMQuantSpec, ...]:
             _format(spec.kv_dtype)
         if spec.lm_head_dtype is not None:
             _format(spec.lm_head_dtype)
+        if spec.embed_dtype is not None:
+            _format(spec.embed_dtype)
     return values
 
 

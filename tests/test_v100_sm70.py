@@ -202,3 +202,132 @@ assert pl.format_host_device_report(pl.compare_host_device_stacks(1, 'v100'))
     subprocess.run([sys.executable, "-E", "-s", "-X", "utf8", "-B", "-c", code], check=True)
     response = mcp_server.handle_mcp_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     assert "proofline_solve" in {tool["name"] for tool in response["result"]["tools"]}
+
+
+def test_muse_glimmer_unquantized_embed_and_lm_head_vram(tmp_path, capsys):
+    # Real Muse-Glimmer-1.5-30B-NVFP4 shape (52L, H=6656, I=19968, 32Q/2KV, hd=128, V=202048, untied)
+    # with linear-only HF quantization_config leaving embed_tokens and lm_head in fp16/bf16.
+    cfg_dict = {
+        "_name_or_path": "Muse-Glimmer-1.5-30B-NVFP4",
+        "num_hidden_layers": 52,
+        "hidden_size": 6656,
+        "intermediate_size": 19968,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 2,
+        "head_dim": 128,
+        "vocab_size": 202048,
+        "tie_word_embeddings": False,
+        "sliding_window": 2048,
+        "layer_types": ["sliding_attention"] * 39 + ["full_attention"] * 13,
+        "torch_dtype": "bfloat16",
+        "quantization_config": {
+            "quant_method": "compressed-tensors",
+            "ignore": ["lm_head"],
+        },
+    }
+    cfg = load_hf_config(cfg_dict)
+    assert cfg.unquantized_lm_head is True
+    assert cfg.unquantized_embeddings is True
+    assert cfg.base_dtype == "bf16"
+
+    gen = analyze_llm_generation(cfg, GPUS["v100_measured"], quant="nvfp4", gen_len=1)
+    assert gen["lm_head_dtype"] == "fp16"
+    assert gen["embed_dtype"] == "fp16"
+    # Auto-detected unquantized embed + lm_head moves weights from ~13.9 GiB to ~17.5 GiB (vs 18.14 GiB live TP2 pack).
+    weights_gib = gen["vram_weights_GB"] * 1e9 / (1024**3)
+    assert 17.0 < weights_gib < 18.5
+
+    # Explicit CLI overrides: --lm-head-dtype, --embed-dtype, --kv-dtype
+    bare = {k: v for k, v in cfg_dict.items() if k != "quantization_config"}
+    path = tmp_path / "muse_bare.json"
+    path.write_text(json.dumps(bare), encoding="utf8")
+
+    subcommands._cmd_fit([
+        str(path), "--gpu", "2xv100_measured", "--quant", "nvfp4",
+        "--prompt-len", "4096", "--gen-len", "512", "--json",
+    ])
+    packed_out = json.loads(capsys.readouterr().out)
+
+    subcommands._cmd_fit([
+        str(path), "--gpu", "2xv100_measured", "--quant", "nvfp4",
+        "--lm-head-dtype", "fp16", "--embed-dtype", "fp16", "--kv-dtype", "int8",
+        "--prompt-len", "4096", "--gen-len", "512", "--json",
+    ])
+    mixed_out = json.loads(capsys.readouterr().out)
+
+    expected_delta_gib = 2 * cfg.vocab_size * cfg.d_model * (2.0 - 0.5625) / (1024**3)
+    assert mixed_out["vram_weights_GiB"] - packed_out["vram_weights_GiB"] == pytest.approx(
+        expected_delta_gib, abs=0.01
+    )
+    assert mixed_out["quant_label"] == "NVFP4/KV-INT8"
+    assert mixed_out["kv_per_seq_MiB"] == pytest.approx(packed_out["kv_per_seq_MiB"] / 2.0, rel=1e-3)
+
+
+def test_meter_optional_software_dequant():
+    # Single large linear projection (4096 x 4096) cleanly separates memory-bound decode from compute-bound prefill.
+    layer = torch.nn.Linear(4096, 4096, bias=False)
+    v100 = GPUS["v100_measured"]
+    b200 = GPUS["b200"]
+
+    # Compute-bound prefill (s=1024) on SM70 (supports_fp4=False):
+    prefill_default = analyze(layer, (1024, 4096), v100, dtype="nvfp4")
+    prefill_dequant = analyze(layer, (1024, 4096), v100, dtype="nvfp4", include_dequant=True)
+    assert prefill_default["dequant_mode"] == "software"
+    assert prefill_default["dequant_overhead_us"] > 0.0
+    assert prefill_default["T_stage_fwd_with_dequant_us"] > prefill_default["T_stage_fwd_us"]
+    # Default include_dequant=False keeps sound roofline floor untouched; include_dequant=True applies it without inflating T_abs_floor.
+    assert prefill_dequant["T_stage_fwd_us"] == pytest.approx(prefill_default["T_stage_fwd_with_dequant_us"])
+    assert prefill_dequant["T_fused_us"] == pytest.approx(prefill_default["T_stage_fwd_with_dequant_us"])
+    assert prefill_dequant["T_abs_floor_fwd_us"] == pytest.approx(prefill_default["T_abs_floor_fwd_us"])
+    assert prefill_dequant["T_eager_us"] > prefill_default["T_eager_us"]
+
+    # Memory-bound decode (s=1) on SM70: software unpack stays hidden behind HBM read time.
+    decode_default = analyze(layer, (1, 4096), v100, dtype="nvfp4")
+    decode_dequant = analyze(layer, (1, 4096), v100, dtype="nvfp4", include_dequant=True)
+    assert decode_default["binding"] == "memory"
+    assert decode_default["dequant_mode"] == "software"
+    assert decode_dequant["T_stage_fwd_us"] == pytest.approx(decode_default["T_stage_fwd_us"])
+
+    # Native FP4 hardware (B200) pays zero software dequant overhead.
+    b200_report = analyze(layer, (1024, 4096), b200, dtype="nvfp4", include_dequant=True)
+    assert b200_report["dequant_mode"] == "native"
+    assert b200_report["dequant_overhead_us"] == 0.0
+    assert b200_report["T_stage_fwd_with_dequant_us"] == pytest.approx(b200_report["T_stage_fwd_us"])
+
+
+def test_pcie3_nccl_vs_direct_p2p_preset():
+    from proofline.distributed import analyze_collective
+
+    p2p = INTERCONNECT_PRESETS["pcie3_p2p"]
+    nccl = INTERCONNECT_PRESETS["pcie3_nccl"]
+    assert nccl.topology == "pcie_p2p"
+    assert nccl.bw_uni_gbs < p2p.bw_uni_gbs
+    assert nccl.alpha_fabric_us > p2p.alpha_fabric_us
+
+    # Live 2xV100 PCIe/PHB NCCL all_reduce measurements: 13KB=160.8us, 13.63MB=2167us, 27.26MB=4272us.
+    t_13kb = analyze_collective("all_reduce", 13312, 2, nccl)["T_collective_us"]
+    t_13mb = analyze_collective("all_reduce", 13_631_488, 2, nccl)["T_collective_us"]
+    t_27mb = analyze_collective("all_reduce", 27_262_976, 2, nccl)["T_collective_us"]
+    assert t_13kb == pytest.approx(160.8, rel=0.03)
+    assert t_13mb == pytest.approx(2167.0, rel=0.03)
+    assert t_27mb == pytest.approx(4272.0, rel=0.03)
+    assert analyze_collective("all_reduce", 13312, 2, p2p)["T_collective_us"] < 25.0
+
+
+def test_measure_machine_signature_aliases():
+    from proofline.hardware.measure_machine import measure, measure_bandwidth_hierarchy
+
+    hier = measure_bandwidth_hierarchy(
+        device="cpu", sizes_kib=(16, 64), include_cold=False, iters=2, reps=1
+    )
+    assert len(hier["sizes_bytes"]) == 2
+    assert hier["B_inf_bps"] > 0.0
+
+    prof = measure(device="cpu", n=64, dtype="fp16")
+    assert prof["vendor"] == "cpu"
+    assert prof["F"] > 0.0 and prof["BW"] > 0.0
+
+    with pytest.raises(ValueError, match="Conflicting dev"):
+        measure_bandwidth_hierarchy(dev="cpu", device="cuda")
+    with pytest.raises(ValueError, match="Conflicting dev"):
+        measure(dev="cpu", device="cuda")

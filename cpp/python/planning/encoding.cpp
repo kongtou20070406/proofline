@@ -24,6 +24,7 @@ bind_encoding(py::module_& m) {
                 Count,
                 bool,
                 bool,
+                std::string,
                 std::string
             >(),
             py::arg("format"),
@@ -38,7 +39,8 @@ bind_encoding(py::module_& m) {
             py::arg("group_size"),
             py::arg("sparse"),
             py::arg("explicit_cache"),
-            py::arg("head_format")
+            py::arg("head_format"),
+            py::arg("embed_format") = ""
         )
         .def("weight_bytes", &Encoding::weight_bytes)
         .def("effective_cache", &Encoding::effective_cache)

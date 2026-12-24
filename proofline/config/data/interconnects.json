@@ -116,6 +116,19 @@
     "inter_node_alpha_us": 3.5,
     "ranks_per_node": 4
   },
+  "pcie3_nccl": {
+    "topology": "pcie_p2p",
+    "bw_uni_gbs": 6.62,
+    "alpha_fabric_us": 130.0,
+    "alpha_barrier_us": 14.0,
+    "supports_multicast": false,
+    "supports_symmetric_mem": false,
+    "comm_sms_standard": 8,
+    "comm_sms_symmetric": 2,
+    "inter_node_bw_uni_gbs": 50.0,
+    "inter_node_alpha_us": 3.5,
+    "ranks_per_node": 4
+  },
   "ib_ndr_400g": {
     "topology": "ib_rdma",
     "bw_uni_gbs": 50,

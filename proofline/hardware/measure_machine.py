@@ -769,6 +769,7 @@ def measure_triton_wrapper_overhead(
 def measure_bandwidth_hierarchy(
     dev: str | None = None,
     *,
+    device: str | None = None,
     sizes_kib: tuple[int, ...] = (16, 64, 256, 1024, 4096, 16384, 65536, 131072),
     include_cold: bool = True,
     iters: int = 12,
@@ -776,7 +777,9 @@ def measure_bandwidth_hierarchy(
     cache_capacity_bytes: float | None = None,
 ) -> dict[str, Any]:
     """Sweep 2-stream copy sizes to calibrate Hockney `q_half_bytes` and K-tier bandwidths."""
-    backend_raw = dev if dev is not None else detect_backend()
+    if dev is not None and device is not None and str(dev) != str(device):
+        raise ValueError(f"Conflicting dev={dev!r} and device={device!r}; pass only one")
+    backend_raw = dev if dev is not None else (device if device is not None else detect_backend())
     dev_obj = torch.device(backend_raw)
     dev_type = dev_obj.type
     sram_bytes = 0.0
@@ -959,11 +962,19 @@ def measure(
     dev: str | None = None,
     n: int | None = None,
     *,
+    device: str | None = None,
+    dtype: str | None = None,
     extended: bool = False,
     include_hierarchy: bool = False,
 ) -> dict[str, Any]:
     """Run a hardware calibration microbenchmark on CUDA (including indexed `cuda:k`), MPS, or CPU."""
-    backend_raw = dev if dev is not None else detect_backend()
+    if dev is not None and device is not None and str(dev) != str(device):
+        raise ValueError(f"Conflicting dev={dev!r} and device={device!r}; pass only one")
+    backend_raw = dev if dev is not None else (device if device is not None else detect_backend())
+    if dtype is not None:
+        dt_norm = str(dtype).lower().removeprefix("torch.")
+        if dt_norm not in ("fp16", "float16", "bf16", "bfloat16", "fp32", "float32"):
+            extended = True
     dev_obj = torch.device(backend_raw)
     dev_type = dev_obj.type
     is_unified_mem = True

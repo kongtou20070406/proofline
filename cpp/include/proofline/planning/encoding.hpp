@@ -22,6 +22,7 @@ struct Encoding {
     bool sparse{};
     bool explicit_cache{};
     std::string head_format{};
+    std::string embed_format{};
 
     [[nodiscard]] double weight_bytes(double dense_bytes) const noexcept;
     [[nodiscard]] std::string effective_cache(bool bf16) const;
