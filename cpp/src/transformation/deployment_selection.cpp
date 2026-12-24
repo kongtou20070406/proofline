@@ -157,10 +157,16 @@ benefit(
             return (*base.score_us - maximum) / unit - 1.;
         }
         const double saving = *base.score_us - *variant.score_us;
+        const double min_gain =
+            target ? std::max(
+                         target->minimum_gain,
+                         target->uncertainty_z > 0. ? variant.effective_min_gain.value_or(0.) : 0.
+                     )
+                   : 0.;
         if (target
             && !base.measured_us
             && saving > 0.
-            && saving < target->minimum_gain * *base.score_us)
+            && saving < min_gain * *base.score_us)
             return 0.;
         return saving / unit;
     }

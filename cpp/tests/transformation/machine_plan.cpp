@@ -53,7 +53,7 @@ recompute() {
 }
 
 void
-calibration() {
+legacy_calibration() {
     Target target;
     target.dispatch_us = 1.;
     target.measurements["local"] = {{"source", 15.}, {"packed", 10.}};
@@ -275,6 +275,100 @@ frontier() {
     const auto observed = plan_chain(target, "six", dims, original, work).decision;
     assert(observed.variants[observed.selected].name == "frontier_1");
 }
+
+void
+ktier_l2_calibration_and_gate() {
+    Target target = from_profile(resources::builtin_target("rtx5090"), "bf16");
+    assert(!uses_ktier(target));
+    const Cost legacy_small =
+        estimate(target, {.work = 256. * 1024., .bytes = 1024. * 1024., .launches = 1});
+    assert(!legacy_small.demand.has_value() && legacy_small.log_sigma == 0.);
+
+    // Enable zero-shot K-tier physics: a 1 MiB working set fits cleanly inside RTX 5090's
+    // 96 MiB L2 and runs at L2 bandwidth rather than HBM bandwidth.
+    target.ktier_model = true;
+    assert(uses_ktier(target));
+    const Cost ktier_small =
+        estimate(target, {.work = 256. * 1024., .bytes = 1024. * 1024., .launches = 1});
+    assert(ktier_small.demand.has_value() && ktier_small.demand->steps.size() == 1);
+    assert(ktier_small.log_sigma > 0.);
+    assert(ktier_small.us < legacy_small.us);
+
+    // Sequence additivity: multi-step K-tier prediction sums cleanly across steps.
+    const Cost a = gemm(target, 128, 256, 128);
+    const Cost b = gemm(target, 128, 128, 64);
+    const Cost seq = sequence(a, b);
+    assert(seq.demand.has_value() && seq.demand->steps.size() == 2);
+    assert(std::abs(seq.us - (a.us + b.us)) < 1e-10);
+    const auto cal_pred = calibration::predict(resolved_calibration(target), *seq.demand);
+    assert(std::abs(seq.us - cal_pred.us) < 1e-10);
+
+    // 5-DOF Log-MAP multipliers shift modeled latencies monotonically.
+    calibration::CalibratedProfile cal;
+    cal.theta = {std::log(1.5), std::log(1.2), std::log(1.3), std::log(1.1), 0.};
+    cal.sigma_res = 0.12;
+    target.calibration = cal;
+    const Cost scaled = gemm(target, 1024, 1024, 1024);
+    target.calibration.reset();
+    const Cost prior = gemm(target, 1024, 1024, 1024);
+    assert(scaled.us > prior.us * 1.15);
+
+    // Tri-state Laplace uncertainty gate: borderline savings defer to ProbeRecommended,
+    // while clear speedups beyond z * paired_log_sigma are Accepted.
+    target.calibration = cal;
+    target.uncertainty_z = 1.0;
+    const Cost ref_op =
+        estimate(target, {.work = 1e6, .bytes = 64. * 1024. * 1024., .launches = 1});
+    const Cost tiny_win =
+        estimate(target, {.work = 1e6, .bytes = 60. * 1024. * 1024., .launches = 1});
+    const Cost big_win =
+        estimate(target, {.work = 1e6, .bytes = 16. * 1024. * 1024., .launches = 1});
+    assert(tiny_win.us < ref_op.us && big_win.us < ref_op.us * 0.6);
+
+    const Decision gated = choose(target, "borderline", {{"original", ref_op}, {"cand", tiny_win}});
+    assert(gated.selected == 0);
+    assert(gated.action == calibration::DecisionAction::ProbeRecommended);
+    assert(gated.paired_log_sigma && *gated.paired_log_sigma > 0.);
+    assert(gated.effective_min_gain && *gated.effective_min_gain > 0.);
+
+    const Decision accepted = choose(target, "clear_win", {{"original", ref_op}, {"cand", big_win}});
+    assert(accepted.selected == 1);
+    assert(accepted.action == calibration::DecisionAction::Accept);
+
+    target.uncertainty_z = 0.;
+    const Decision ungated =
+        choose(target, "borderline", {{"original", ref_op}, {"cand", tiny_win}});
+    assert(ungated.selected == 1);
+
+    // Explicit CPU 3-level cache hierarchy (RF -> L1d -> L2 -> L3/CCX -> DRAM).
+    Target cpu;
+    cpu.peak_flops = 4e12;
+    cpu.scalar_flops = 4e12;
+    cpu.bandwidth = 100e9;
+    cpu.cache_bytes = 64. * 1024. * 1024.;
+    cpu.cache_bandwidth = 800e9;
+    cpu.sms = 16;
+    cpu.launch_us = 0.5;
+    cpu.memory_hierarchy = resources::MemoryHierarchy::from_cpu_cache(
+        16,
+        16. * 1024.,
+        48. * 1024.,
+        3000e9,
+        1024. * 1024.,
+        1500e9,
+        32. * 1024. * 1024.,
+        800e9,
+        2,
+        64. * 1024. * 1024. * 1024.,
+        100e9
+    );
+    cpu.explicit_hierarchy = true;
+    assert(uses_ktier(cpu));
+    const Cost l3_fit = estimate(cpu, {.work = 1e6, .bytes = 8. * 1024. * 1024., .launches = 1});
+    const Cost dram_spill =
+        estimate(cpu, {.work = 1e6, .bytes = 256. * 1024. * 1024., .launches = 1});
+    assert(l3_fit.us > 0. && dram_spill.us > l3_fit.us * 40.);
+}
 } // namespace
 
 int
@@ -282,10 +376,11 @@ main() {
     test_machine_gemm();
     test_machine_memory();
     recompute();
-    calibration();
+    legacy_calibration();
     select_order();
     all_splits();
     peak_policy();
     source_liveness();
     frontier();
+    ktier_l2_calibration_and_gate();
 }

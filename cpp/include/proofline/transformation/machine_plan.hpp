@@ -1,7 +1,9 @@
 #pragma once
 
+#include "proofline/calibration.hpp"
 #include "proofline/compiler.hpp"
 #include "proofline/resources/capability.hpp"
+#include "proofline/resources/memory_tier.hpp"
 #include "proofline/resources/profile.hpp"
 
 #include <map>
@@ -35,7 +37,23 @@ struct Target {
     // is a request setup cost, not one charge per token or model reuse.
     double host_launch_us{};
     std::optional<double> graph_capture_us;
+    // Unified K-tier memory hierarchy and optional 5-DOF Log-MAP L2 calibration.
+    // Legacy pricing stays untouched unless ktier_model is enabled or calibration
+    // / explicit memory tiers are provided.
+    resources::MemoryHierarchy memory_hierarchy;
+    std::optional<calibration::CalibratedProfile> calibration;
+    bool ktier_model{false};
+    bool explicit_hierarchy{false};
+    resources::CacheRegime cache_regime{resources::CacheRegime::Warm};
+    double triton_wrapper_us{};
+    double uncertainty_z{};
+    double q_half_bytes{};
+    bool eager{false};
 };
+
+[[nodiscard]] bool uses_ktier(const Target& target) noexcept;
+[[nodiscard]] resources::MemoryHierarchy resolved_hierarchy(const Target& target);
+[[nodiscard]] calibration::CalibratedProfile resolved_calibration(const Target& target);
 
 [[nodiscard]] Target
 from_profile(const resources::ResourceProfile& profile, std::string_view dtype, bool eager = false);
@@ -49,6 +67,9 @@ struct Cost {
     double retained_bytes{};          // New persistent storage already included in peak_bytes.
     // Private forward tape at the boundary with backward, for a training region.
     std::optional<double> saved_activation_bytes{};
+    // Optional per-step K-tier physical demand and predictive log-std (populated in K-tier mode).
+    std::optional<calibration::ProgramDemand> demand;
+    double log_sigma{};
 };
 
 [[nodiscard]] Cost estimate(const Target& target, Cost demand);
@@ -67,6 +88,9 @@ struct Variant {
     std::optional<double> measured_peak_bytes;
     std::optional<bool> feasible;
     bool modeled{true}; // A known zero-cost elimination differs from an unpriced symbolic kernel.
+    std::optional<calibration::DecisionAction> action;
+    std::optional<double> paired_log_sigma;
+    std::optional<double> effective_min_gain;
 };
 
 struct Decision {
@@ -75,6 +99,9 @@ struct Decision {
     std::size_t selected{};
     bool requested{};
     std::string reason;
+    std::optional<calibration::DecisionAction> action;
+    std::optional<double> paired_log_sigma;
+    std::optional<double> effective_min_gain;
 };
 
 [[nodiscard]] inline std::optional<double>

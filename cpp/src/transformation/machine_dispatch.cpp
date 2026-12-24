@@ -169,6 +169,187 @@ emit_gemm(std::ostream& out, const Target& target) {
     const auto domain = tiles(target);
     const auto sms = std::max<std::size_t>(1, target.sms);
     const auto scalar = target.scalar_flops > 0 ? target.scalar_flops : target.peak_flops;
+    if (uses_ktier(target)) {
+        const auto cal = resolved_calibration(target);
+        const double a_comp = std::exp(cal.theta[0]);
+        const double a_dram = std::exp(cal.theta[1]);
+        const double a_l2 = std::exp(cal.theta[2]);
+        const double a_launch = std::exp(cal.theta[3]);
+        const double a_span = std::exp(cal.theta[4]);
+        const bool warm = target.cache_regime == resources::CacheRegime::Warm;
+        const double l2_lat = 90e-9;
+        const double dram_lat = target.dram_seconds > 0. ? target.dram_seconds : 300e-9;
+        const double q_half = std::max(0., target.q_half_bytes);
+        out
+            << "    def gemm(rows: int, inner: int, cols: int) -> tuple[float, int]:\n"
+            << "        if not rows or not cols or not batch:\n"
+            << "            return 0.0, 0\n"
+            << "        width = "
+            << target.element_bytes
+            << "\n"
+            << "        bandwidth = "
+            << target.bandwidth
+            << "\n"
+            << "        cache_bytes = "
+            << target.cache_bytes
+            << "\n"
+            << "        cache_rate = "
+            << domain.cache_rate
+            << "\n"
+            << "        scalar = "
+            << scalar
+            << "\n"
+            << "        launch = "
+            << target.launch_us
+            << "\n"
+            << "        depth = "
+            << domain.depth
+            << "\n"
+            << "        sms = "
+            << sms
+            << "\n"
+            << "        p_cm, p_mem = "
+            << cal.p_cm
+            << ", "
+            << cal.p_mem
+            << "\n"
+            << "        a_comp, a_dram, a_l2, a_launch, a_span = "
+            << a_comp
+            << ", "
+            << a_dram
+            << ", "
+            << a_l2
+            << ", "
+            << a_launch
+            << ", "
+            << a_span
+            << "\n"
+            << "        warm = "
+            << (warm ? "True" : "False")
+            << "\n"
+            << "        l2_lat, dram_lat, q_half = "
+            << l2_lat
+            << ", "
+            << dram_lat
+            << ", "
+            << q_half
+            << "\n"
+            << R"py(        def lp(vals: tuple[float, ...], p: float) -> float:
+            mx = max(vals)
+            if mx <= 0.0:
+                return 0.0
+            if p >= 50.0:
+                return mx
+            return mx * sum((v / mx) ** p for v in vals if v > 0.0) ** (1.0 / p)
+        def eval_step(tc: float, req: float, ws: float, act: float, k_steps: float, streams: float, gw: float, hk: float, fill: float) -> float:
+            h_l2 = (1.0 / (1.0 + (ws / cache_bytes) ** 4)) if (warm and cache_bytes > 0.0 and ws > 0.0) else 0.0
+            act_f = min(1.0, max(1.0 / sms, act / sms)) if act > 0.0 else 1.0
+            t_l2 = (req / (cache_rate * act_f)) * 1e6 if (cache_bytes > 0.0 and cache_rate > 0.0 and req > 0.0) else 0.0
+            q_dr = req * (1.0 - h_l2) if cache_bytes > 0.0 else req
+            if hk > 0.0:
+                q_dr = max(q_dr, hk * (1.0 - h_l2) if warm else hk)
+            sat = (q_half / bandwidth) * 1e6 * (1.0 - h_l2) if (q_half > 0.0 and bandwidth > 0.0) else 0.0
+            t_dr = (sat + (q_dr / bandwidth) * 1e6) / fill if (bandwidth > 0.0 and q_dr > 0.0) else 0.0
+            tm = lp((a_l2 * t_l2, a_dram * t_dr), p_mem)
+            lat = h_l2 * l2_lat + (1.0 - h_l2) * dram_lat if cache_bytes > 0.0 else dram_lat
+            ts = (k_steps * lat * 1e6) / (max(1.0, streams) * max(1.0, gw)) if k_steps > 0.0 else 0.0
+            return lp((a_comp * tc, tm, a_span * ts), p_cm) + a_launch * launch
+        scale = width * batch
+        a, b, c = scale * rows * inner, scale * inner * cols, scale * rows * cols
+        compulsory = a + b + c
+        outputs = batch * rows * cols
+        if rows == 1 or cols == 1 or inner <= 1:
+            return eval_step(1e6 * (2 * outputs * inner / scalar), compulsory, compulsory, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0), 0
+)py";
+        if (domain.cache_capacity > 0.) {
+            const double tile = std::max(domain.cache_capacity / target.element_bytes, 1.);
+            out
+                << "        cache_bound = max(compulsory, "
+                << std::sqrt(2.)
+                << " * (outputs * inner) * width / "
+                << std::sqrt(tile)
+                << ")\n";
+        } else {
+            out << "        cache_bound = float('inf')\n";
+        }
+        if (domain.short_k.empty()) {
+            out << R"py(        requested = c * (2 * inner + 1)
+        hk = min(requested, cache_bound)
+        return eval_step(1e6 * (2 * outputs * inner / scalar), requested, compulsory, 0.0, 0.0, 1.0, 1.0, hk, 1.0), 0
+)py";
+            return;
+        }
+        out
+            << "        peak = "
+            << target.peak_flops
+            << "\n"
+            << "        split_depth = "
+            << domain.split_depth
+            << "\n"
+            << "        split_output = "
+            << domain.split_output
+            << "\n"
+            << "        max_split_waves = "
+            << domain.max_split_waves
+            << "\n"
+            << "        workspace_limit = "
+            << domain.workspace_limit
+            << "\n"
+            << "        splits = (1, ";
+        for (const auto split : domain.splits)
+            out << split << ", ";
+        out << ")\n        tiles = ";
+        emit_tiles(out, domain.short_k);
+        out << " if inner <= depth else ";
+        emit_tiles(out, domain.long_k);
+        const double inflight = target.bandwidth * target.dram_seconds / sms;
+        out
+            << "\n        inflight = "
+            << inflight
+            << "\n        bw_floor = "
+            << domain.bandwidth_floor
+            << "\n        panel_rows = "
+            << domain.panel_rows
+            << R"py(
+        fastest, storage = float('inf'), 0
+        for split in splits:
+            workspace, spill, red_us = 0, 0, 0.0
+            if split > 1:
+                if rows * cols <= split_output or inner % depth or inner < split * split_depth:
+                    continue
+                workspace = outputs * split * max(4, width)
+                spill = workspace if workspace > workspace_limit else 0
+                red_us = eval_step(1e6 * (outputs * (split - 1) / scalar), workspace + c, workspace + c, 0.0, 0.0, 1.0, 1.0, c + spill, 1.0)
+                if red_us >= fastest:
+                    continue
+            steps = (inner + split * depth - 1) // (split * depth)
+            wave = 2 * sms * steps * depth / peak
+            for bm, bn, efficiency, resident, stages in tiles:
+                mt, nt = (rows + bm - 1) // bm, (cols + bn - 1) // bn
+                grid = batch * mt * nt / sms
+                if split > 1 and grid > max_split_waves:
+                    continue
+                waves = (batch * mt * nt * split + sms - 1) // sms
+                tc = 1e6 * (wave * waves * bm * bn / efficiency)
+                requested = a * nt + b * mt + c
+                req_eff = requested - c + workspace if split > 1 else requested
+                hk = min(requested, cache_bound)
+                hk_outer = max(0.0, hk - c + spill) if split > 1 else hk
+                fill = 1.0
+                if inflight > 0.0:
+                    blocks = grid * split
+                    panel = (rows / mt + cols / nt) * min(inner, depth) * width
+                    active = stages * panel * min(blocks, resident) / inflight
+                    fill = min(1.0, max(bw_floor * min(1.0, blocks), active))
+                streams = stages if rows <= panel_rows else 1.0
+                act_sms = min(float(sms), float(batch * mt * nt * split))
+                us = eval_step(tc, req_eff, compulsory + workspace, act_sms, float(steps), float(streams), max(1.0, grid), hk_outer, fill) + red_us
+                if us < fastest:
+                    fastest, storage = us, workspace
+        return fastest, storage
+)py";
+        return;
+    }
     out
         << "    def gemm(rows: int, inner: int, cols: int) -> tuple[float, int]:\n"
         << "        if not rows or not cols or not batch:\n"

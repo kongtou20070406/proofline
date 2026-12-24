@@ -366,11 +366,115 @@ public:
         if (!matrix) {
             if (kernel.program.family != KernelFamily::Pointwise)
                 cost.scratch = guard.block * sizeof(float);
-            return machine::estimate(hardware, cost);
+            cost = machine::estimate(hardware, cost);
+            if (machine::uses_ktier(hardware)
+                && hardware.eager
+                && options_.backend == kernels::Backend::Triton
+                && hardware.triton_wrapper_us > 0.
+                && cost.demand
+                && !cost.demand->steps.empty()) {
+                cost.demand->steps.front().triton_wrapper_us += hardware.triton_wrapper_us;
+                cost.demand->steps.front().regime = calibration::LaunchRegime::EagerTritonPython;
+                const auto pred =
+                    calibration::predict(machine::resolved_calibration(hardware), *cost.demand);
+                cost.us = pred.us;
+                cost.log_sigma = pred.log_sigma;
+            }
+            return cost;
         }
         const auto matrix_cost = product(*matrix, &guard, launch.prelude.has_value());
         if (!matrix_cost)
             return {};
+        if (machine::uses_ktier(hardware)
+            && matrix_cost->demand
+            && !matrix_cost->demand->steps.empty()) {
+            const auto hierarchy = machine::resolved_hierarchy(hardware);
+            const auto cal = machine::resolved_calibration(hardware);
+            const auto regime = hardware.eager ? calibration::LaunchRegime::EagerHost
+                                               : calibration::LaunchRegime::GraphReplay;
+            const double scalar_rate =
+                hardware.scalar_flops > 0 ? hardware.scalar_flops : hardware.peak_flops;
+            double prelude_req = cost.bytes;
+            double prelude_ws = cost.bytes;
+            double prelude_dram_scale = 1.;
+            if (launch.prelude) {
+                const double m = elements(*lhs) / static_cast<double>(lhs->back());
+                const double n = *writes / m;
+                const double extra = std::ceil(n / guard.block) - 1.;
+                if (hardware.sms)
+                    cost.occupancy =
+                        std::min(1., std::ceil(m / guard.block) * (1. + extra) / hardware.sms);
+                cost.work += prefix_work * extra;
+                const double prefix_bytes =
+                    elements(*lhs) * launch.prelude->input_count * hardware.element_bytes;
+                // Compulsory first read of prelude inputs has working set `prefix_bytes`,
+                // while sibling N-tile CTAs sharing the same M-row reuse a 2*block row panel
+                // in L2 instead of spilling the full matrix on every extra N tile.
+                const double row_panel = std::min(
+                    prefix_bytes,
+                    2. * guard.block * lhs->back() * launch.prelude->input_count
+                        * hardware.element_bytes
+                );
+                const double h_row =
+                    (hardware.cache_regime == resources::CacheRegime::Warm
+                     && hardware.cache_bytes > 0.
+                     && row_panel > 0.)
+                        ? 1. / (1. + std::pow(row_panel / hardware.cache_bytes, 4.))
+                        : 0.;
+                if (row_panel > hardware.cache_bytes)
+                    cost.bytes += prefix_bytes * extra;
+                prelude_req = std::max(cost.bytes, prefix_bytes * (extra + 1.));
+                prelude_ws = std::max(cost.bytes, prefix_bytes);
+                if (extra > 0.)
+                    prelude_dram_scale = (1. + extra * (1. - h_row)) / (1. + extra);
+            }
+            const double active =
+                std::clamp(cost.occupancy, std::numeric_limits<double>::min(), 1.);
+            const double scalar_comp_us =
+                scalar_rate > 0. ? 1e6 * (cost.work / (scalar_rate * active)) : 0.;
+            const double active_units =
+                active * static_cast<double>(std::max<std::size_t>(1, hardware.sms));
+            calibration::StepDemand scalar_step = calibration::step_from_hierarchy(
+                hierarchy,
+                scalar_comp_us,
+                prelude_req,
+                prelude_ws,
+                prelude_ws,
+                active_units,
+                1.,
+                hardware.launch_us,
+                0.,
+                1.,
+                1.,
+                0.,
+                0.,
+                0.,
+                regime,
+                hardware.cache_regime
+            );
+            scalar_step.tier_t_us[2] *= prelude_dram_scale;
+            calibration::ProgramDemand fused = *matrix_cost->demand;
+            auto& step = fused.steps.front();
+            step.t_compute_us = std::max(step.t_compute_us, scalar_step.t_compute_us);
+            for (std::size_t i = 0; i < step.tier_t_us.size(); ++i)
+                step.tier_t_us[i] = std::max(step.tier_t_us[i], scalar_step.tier_t_us[i]);
+            if (hardware.eager
+                && options_.backend == kernels::Backend::Triton
+                && hardware.triton_wrapper_us > 0.
+                && step.triton_wrapper_us <= 0.) {
+                step.triton_wrapper_us = hardware.triton_wrapper_us;
+                step.regime = calibration::LaunchRegime::EagerTritonPython;
+            }
+            const calibration::Prediction pred = calibration::predict(cal, fused);
+            cost.scratch = matrix_cost->scratch;
+            cost.bytes = std::max(cost.bytes, matrix_cost->bytes);
+            cost.work += matrix_cost->work;
+            cost.occupancy = std::min(cost.occupancy, matrix_cost->occupancy);
+            cost.us = pred.us;
+            cost.log_sigma = pred.log_sigma;
+            cost.demand = std::move(fused);
+            return cost;
+        }
         double cache_us{};
         if (launch.prelude) {
             // A different CTA owns each N tile. Its LHS scalar work repeats

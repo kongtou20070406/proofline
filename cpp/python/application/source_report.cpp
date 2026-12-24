@@ -220,9 +220,23 @@ execution_block(const ssa::Block& body, const Locations& loc) {
     );
 }
 
+const char*
+decision_action_name(calibration::DecisionAction action) {
+    using calibration::DecisionAction;
+    switch (action) {
+    case DecisionAction::Accept:
+        return "accept";
+    case DecisionAction::ProbeRecommended:
+        return "probe_recommended";
+    case DecisionAction::Reject:
+        return "reject";
+    }
+    return "reject";
+}
+
 py::dict
 cost(const machine::Cost& value) {
-    return record(
+    py::dict row = record(
         "work"_a = value.work,
         "bytes"_a = value.bytes,
         "scratch"_a = value.scratch,
@@ -234,6 +248,9 @@ cost(const machine::Cost& value) {
         "retained_bytes"_a = value.retained_bytes,
         "saved_activation_bytes"_a = value.saved_activation_bytes
     );
+    if (value.log_sigma > 0.)
+        row["log_sigma"] = value.log_sigma;
+    return row;
 }
 
 py::dict
@@ -251,6 +268,12 @@ decision(const machine::Decision& value) {
             "pareto"_a = variant.pareto,
             "feasible"_a = variant.feasible
         );
+        if (variant.action)
+            row["action"] = decision_action_name(*variant.action);
+        if (variant.paired_log_sigma)
+            row["paired_log_sigma"] = *variant.paired_log_sigma;
+        if (variant.effective_min_gain)
+            row["effective_min_gain"] = *variant.effective_min_gain;
         if (variant.cost.launches
             || variant.cost.us
             || variant.cost.work
@@ -271,7 +294,7 @@ decision(const machine::Decision& value) {
     std::optional<double> saved_time;
     if (original.score_us && selected.score_us)
         saved_time = *original.score_us - *selected.score_us;
-    return record(
+    py::dict out = record(
         "site"_a = value.site,
         "selected"_a = selected.name,
         "peak_saving_bytes"_a = saved_bytes,
@@ -280,6 +303,13 @@ decision(const machine::Decision& value) {
         "requested"_a = value.requested,
         "reason"_a = value.reason
     );
+    if (value.action)
+        out["action"] = decision_action_name(*value.action);
+    if (value.paired_log_sigma)
+        out["paired_log_sigma"] = *value.paired_log_sigma;
+    if (value.effective_min_gain)
+        out["effective_min_gain"] = *value.effective_min_gain;
+    return out;
 }
 
 py::dict
@@ -318,6 +348,22 @@ machine_target(const app::Request& request, const machine::Target* local = nullp
         row["dispatch_us"] = t.dispatch_us;
         row["dram_seconds"] = t.dram_seconds;
         row["minimum_gain"] = t.minimum_gain;
+        if (machine::uses_ktier(t)) {
+            row["cost_model"] = "ktier";
+            row["cache_regime"] =
+                t.cache_regime == resources::CacheRegime::Cold ? "cold" : "warm";
+            if (t.q_half_bytes > 0.)
+                row["q_half_bytes"] = t.q_half_bytes;
+            if (t.triton_wrapper_us > 0.)
+                row["triton_wrapper_us"] = t.triton_wrapper_us;
+            if (t.uncertainty_z > 0.)
+                row["uncertainty_z"] = t.uncertainty_z;
+            if (t.calibration) {
+                row["calibrated"] = true;
+                row["sigma_res"] = t.calibration->sigma_res;
+                row["group_loo_mape_pct"] = t.calibration->group_loo_mape_pct;
+            }
+        }
     }
     return row;
 }

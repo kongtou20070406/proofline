@@ -233,6 +233,125 @@ read_programs(app::Request& request, const py::dict& programs) {
     }
 }
 
+resources::TierClass
+parse_tier_class(const std::string& name) {
+    using resources::TierClass;
+    if (name == "on_chip_local")
+        return TierClass::OnChipLocal;
+    if (name == "shared_cache")
+        return TierClass::SharedCache;
+    if (name == "main_memory")
+        return TierClass::MainMemory;
+    if (name == "host_interconnect")
+        return TierClass::HostInterconnect;
+    throw std::invalid_argument("Unknown memory_tiers tier_class: " + name);
+}
+
+resources::MemoryHierarchy
+parse_memory_tiers(py::handle raw) {
+    if (!py::isinstance<py::sequence>(raw) || py::isinstance<py::str>(raw))
+        throw std::invalid_argument("Expected --profile memory_tiers to be a list of objects");
+    resources::MemoryHierarchy hierarchy;
+    for (const py::handle item : py::reinterpret_borrow<py::sequence>(raw)) {
+        if (!py::isinstance<py::dict>(item))
+            throw std::invalid_argument("Expected each --profile memory_tiers entry to be an object");
+        const auto row = py::reinterpret_borrow<py::dict>(item);
+        resources::MemoryTier tier;
+        tier.level_name = option<std::string>(row, "level_name");
+        if (tier.level_name.empty())
+            throw std::invalid_argument("Expected nonempty level_name in --profile memory_tiers");
+        tier.tier_class = parse_tier_class(option<std::string>(row, "tier_class", "main_memory"));
+        if (!row.contains("capacity_per_domain_bytes")
+            || row["capacity_per_domain_bytes"].is_none()) {
+            tier.capacity_per_domain_bytes = std::numeric_limits<double>::infinity();
+        } else if (py::isinstance<py::str>(row["capacity_per_domain_bytes"])) {
+            const auto text = trim(row["capacity_per_domain_bytes"].cast<std::string>());
+            if (text == "inf" || text == "Inf" || text == "infinity" || text == "Infinity")
+                tier.capacity_per_domain_bytes = std::numeric_limits<double>::infinity();
+            else
+                throw std::invalid_argument("Invalid capacity_per_domain_bytes in memory_tiers");
+        } else {
+            const double cap = option<double>(row, "capacity_per_domain_bytes");
+            if (cap < 0. || std::isnan(cap))
+                throw std::invalid_argument("Expected nonnegative capacity_per_domain_bytes");
+            tier.capacity_per_domain_bytes = cap;
+        }
+        tier.bandwidth_bps = option<double>(row, "bandwidth_bps", 0.);
+        if (tier.bandwidth_bps < 0. || !std::isfinite(tier.bandwidth_bps))
+            throw std::invalid_argument("Expected finite nonnegative bandwidth_bps in memory_tiers");
+        const double domains = option<double>(row, "num_domains", 1.);
+        if (domains < 1. || !std::isfinite(domains) || domains != std::floor(domains))
+            throw std::invalid_argument("Expected positive integer num_domains in memory_tiers");
+        tier.num_domains = static_cast<std::size_t>(domains);
+        tier.inclusive_with_inner = option<bool>(row, "inclusive_with_inner", false);
+        tier.peer_group_size = option<double>(row, "peer_group_size", 1.);
+        if (!(tier.peer_group_size > 0. && std::isfinite(tier.peer_group_size)))
+            throw std::invalid_argument("Expected positive peer_group_size in memory_tiers");
+        tier.persists_across_launches = option<bool>(row, "persists_across_launches", true);
+        tier.non_inclusive_storage = option<bool>(row, "non_inclusive_storage", false);
+        tier.latency_s = option<double>(row, "latency_s", 0.);
+        if (tier.latency_s < 0. || !std::isfinite(tier.latency_s))
+            throw std::invalid_argument("Expected finite nonnegative latency_s in memory_tiers");
+        tier.q_half_bytes = option<double>(row, "q_half_bytes", 0.);
+        if (tier.q_half_bytes < 0. || !std::isfinite(tier.q_half_bytes))
+            throw std::invalid_argument("Expected finite nonnegative q_half_bytes in memory_tiers");
+        const double ports = option<double>(row, "sub_ports_per_domain", 1.);
+        if (ports < 1. || !std::isfinite(ports) || ports != std::floor(ports))
+            throw std::invalid_argument(
+                "Expected positive integer sub_ports_per_domain in memory_tiers"
+            );
+        tier.sub_ports_per_domain = static_cast<std::size_t>(ports);
+        hierarchy.tiers.push_back(std::move(tier));
+    }
+    return hierarchy;
+}
+
+calibration::CalibratedProfile
+parse_calibration(py::handle raw) {
+    if (!py::isinstance<py::dict>(raw))
+        throw std::invalid_argument("Expected --profile l2_calibration to be an object");
+    const auto row = py::reinterpret_borrow<py::dict>(raw);
+    calibration::CalibratedProfile cal;
+    if (row.contains("theta") && !row["theta"].is_none()) {
+        const auto vec = row["theta"].cast<std::vector<double>>();
+        if (vec.size() != 5)
+            throw std::invalid_argument("Expected 5 elements in l2_calibration.theta");
+        for (std::size_t i = 0; i < 5; ++i) {
+            if (!std::isfinite(vec[i]))
+                throw std::invalid_argument("Expected finite numbers in l2_calibration.theta");
+            cal.theta[i] = vec[i];
+        }
+    }
+    if (row.contains("cov") && !row["cov"].is_none()) {
+        const auto vec = row["cov"].cast<std::vector<double>>();
+        if (vec.size() != 25)
+            throw std::invalid_argument("Expected 25 elements in l2_calibration.cov");
+        for (std::size_t i = 0; i < 25; ++i) {
+            if (!std::isfinite(vec[i]))
+                throw std::invalid_argument("Expected finite numbers in l2_calibration.cov");
+            cal.cov[i] = vec[i];
+        }
+    }
+    cal.p_cm = option<double>(row, "p_cm", cal.p_cm);
+    cal.p_mem = option<double>(row, "p_mem", cal.p_mem);
+    cal.sigma_res = option<double>(row, "sigma_res", cal.sigma_res);
+    cal.paired_corr_scale = option<double>(row, "paired_corr_scale", cal.paired_corr_scale);
+    cal.reg_lambda = option<double>(row, "reg_lambda", cal.reg_lambda);
+    cal.n_samples = option<std::size_t>(row, "n_samples", cal.n_samples);
+    cal.n_groups = option<std::size_t>(row, "n_groups", cal.n_groups);
+    cal.train_mape_pct = option<double>(row, "train_mape_pct", cal.train_mape_pct);
+    cal.group_loo_mape_pct = option<double>(row, "group_loo_mape_pct", cal.group_loo_mape_pct);
+    cal.converged = option<bool>(row, "converged", cal.converged);
+    cal.iterations = option<int>(row, "iterations", cal.iterations);
+    if (!(cal.p_cm >= 1. && std::isfinite(cal.p_cm))
+        || !(cal.p_mem >= 1. && std::isfinite(cal.p_mem))
+        || !(cal.sigma_res >= 0. && std::isfinite(cal.sigma_res))
+        || !(cal.paired_corr_scale > 0. && std::isfinite(cal.paired_corr_scale))
+        || !(cal.reg_lambda >= 0. && std::isfinite(cal.reg_lambda)))
+        throw std::invalid_argument("Invalid numeric parameter in --profile l2_calibration");
+    return cal;
+}
+
 void
 configure_target(app::Request& request, const py::dict& args) {
     namespace machine = transformation::machine;
@@ -245,6 +364,15 @@ configure_target(app::Request& request, const py::dict& args) {
     request.gpu = option<std::string>(args, "gpu");
     if (request.gpu.empty())
         request.gpu = option<std::string>(profile, "gpu");
+    const auto cost_model = option<std::string>(
+        args,
+        "cost_model",
+        option<std::string>(profile, "cost_model", "auto")
+    );
+    if (cost_model != "auto" && cost_model != "legacy" && cost_model != "ktier")
+        throw std::invalid_argument(
+            "Unknown cost_model '" + cost_model + "'; expected auto, legacy or ktier"
+        );
     const auto objective = option<std::string>(
         args,
         "objective",
@@ -252,7 +380,11 @@ configure_target(app::Request& request, const py::dict& args) {
     );
     const auto criterion = objective_of(objective);
     const auto budget = memory_budget(args, profile);
-    if (request.gpu.empty() && profile.empty() && objective == "latency" && !budget)
+    if (request.gpu.empty()
+        && profile.empty()
+        && objective == "latency"
+        && !budget
+        && cost_model == "auto")
         return;
     machine::Target& target = request.target.emplace();
     const auto& dtype = request.settings.dtype;
@@ -270,6 +402,7 @@ configure_target(app::Request& request, const py::dict& args) {
         if (format != catalog.formats.end())
             target.element_bytes =
                 static_cast<std::size_t>(std::ceil(format->second.storage_bytes));
+        target.eager = option<bool>(profile, "eager");
     }
 
     const auto number = [&](const char* key, double fallback) {
@@ -313,6 +446,71 @@ configure_target(app::Request& request, const py::dict& args) {
     target.peak_measurements =
         option<decltype(target.peak_measurements)>(profile, "peak_measurements");
     read_programs(request, option<py::dict>(profile, "programs"));
+
+    const auto regime_name = option<std::string>(profile, "cache_regime", "warm");
+    if (regime_name == "warm")
+        target.cache_regime = resources::CacheRegime::Warm;
+    else if (regime_name == "cold")
+        target.cache_regime = resources::CacheRegime::Cold;
+    else
+        throw std::invalid_argument(
+            "Unknown --profile cache_regime '" + regime_name + "'; expected warm or cold"
+        );
+    target.q_half_bytes = number("q_half_bytes", target.q_half_bytes);
+    target.triton_wrapper_us = number("triton_wrapper_us", target.triton_wrapper_us);
+    if (profile.contains("memory_tiers") && !profile["memory_tiers"].is_none()) {
+        target.memory_hierarchy = parse_memory_tiers(profile["memory_tiers"]);
+        target.explicit_hierarchy = !target.memory_hierarchy.empty();
+        // Hydrate scalar target fields when a custom K-tier hierarchy (e.g. CPU 3-level cache)
+        // is supplied without duplicating legacy GPU fields.
+        for (const auto& tier : target.memory_hierarchy.tiers) {
+            if (tier.tier_class == resources::TierClass::MainMemory) {
+                if (target.bandwidth <= 0. && tier.bandwidth_bps > 0.)
+                    target.bandwidth = tier.bandwidth_bps;
+                if (target.dram_seconds <= 0. && tier.latency_s > 0.)
+                    target.dram_seconds = tier.latency_s;
+                if (target.q_half_bytes <= 0. && tier.q_half_bytes > 0.)
+                    target.q_half_bytes = tier.q_half_bytes;
+            } else if (tier.tier_class == resources::TierClass::SharedCache) {
+                if (target.cache_bytes <= 0.
+                    && std::isfinite(tier.capacity_per_domain_bytes)
+                    && tier.capacity_per_domain_bytes > 0.)
+                    target.cache_bytes =
+                        tier.capacity_per_domain_bytes * static_cast<double>(tier.num_domains);
+                if (target.cache_bandwidth <= 0. && tier.bandwidth_bps > 0.)
+                    target.cache_bandwidth = tier.bandwidth_bps;
+            } else if (tier.tier_class == resources::TierClass::OnChipLocal) {
+                if (target.sms == 0 && tier.num_domains > 0)
+                    target.sms = tier.num_domains;
+            }
+        }
+    }
+    const char* cal_key = nullptr;
+    if (profile.contains("l2_calibration") && !profile["l2_calibration"].is_none())
+        cal_key = "l2_calibration";
+    else if (profile.contains("calibration") && !profile["calibration"].is_none())
+        cal_key = "calibration";
+    if (cal_key != nullptr)
+        target.calibration = parse_calibration(profile[cal_key]);
+
+    const bool has_explicit_z =
+        profile.contains("uncertainty_z") && !profile["uncertainty_z"].is_none();
+    const double default_z = target.calibration.has_value() ? 1.0 : 0.0;
+    target.uncertainty_z = number("uncertainty_z", default_z);
+    if (cost_model == "legacy") {
+        target.ktier_model = false;
+        target.explicit_hierarchy = false;
+        target.calibration.reset();
+        if (!has_explicit_z)
+            target.uncertainty_z = 0.;
+    } else if (cost_model == "ktier") {
+        target.ktier_model = true;
+    } else if (target.calibration.has_value()
+               || target.explicit_hierarchy
+               || (profile.contains("q_half_bytes") && target.q_half_bytes > 0.)
+               || (has_explicit_z && target.uncertainty_z > 0.)) {
+        target.ktier_model = true;
+    }
 
     // A lower shared-memory carveout also bounds one block's allocation.
     auto& limits = target.limits;

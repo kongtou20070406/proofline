@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, get_args
 
-from proofline.source import Backend, Dispatch, Objective, _run
+from proofline.source import Backend, CostModel, Dispatch, Objective, _run
 
 
 def _optimization_options(cmd: argparse.ArgumentParser) -> None:
@@ -77,10 +77,20 @@ def _optimization_options(cmd: argparse.ArgumentParser) -> None:
         help="Target arithmetic format (default: common floating input type or fp32)",
     )
     target.add_argument(
+        "--cost-model",
+        choices=get_args(CostModel),
+        default=None,
+        help=(
+            "Cost model for modeled pricing: auto (use ktier when calibrated or "
+            "memory_tiers/q_half_bytes are supplied), ktier (unified K-tier physics "
+            "prior), or legacy"
+        ),
+    )
+    target.add_argument(
         "--profile",
         type=Path,
         metavar="JSON",
-        help="Use device rates, per-site or whole-program measurements, and choices from JSON",
+        help="Use device rates, L2 calibration, memory tiers, measurements, and choices from JSON",
     )
     export: argparse._ArgumentGroup = cmd.add_argument_group("project export")
     export.add_argument(

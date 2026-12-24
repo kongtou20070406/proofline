@@ -278,6 +278,10 @@ Use `--memory-budget` with the default latency objective to favor the fastest
 fitting choice. The default budget scope is extra device storage, including
 retained tensors and temporary workspace. For `source optimize`, bare sizes
 are **bytes**. Write explicit units when switching to the factory workflow below.
+Pass `--cost-model ktier` for zero-shot K-tier cache pricing, or pass a
+calibrated hardware JSON via `--profile` (including `l2_calibration`,
+`memory_tiers`, or `q_half_bytes`) to enable calibrated K-tier pricing and the
+tri-state uncertainty gate documented in [machine planning](machine-plan.md).
 
 ## Export editable code
 

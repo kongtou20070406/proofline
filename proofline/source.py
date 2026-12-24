@@ -17,6 +17,7 @@ Stage = Literal["index", "extract", "compile", "link", "analyze", "optimize"]
 Backend = Literal["auto", "torch", "inductor", "triton", "cuda"]
 Dispatch = Literal["static", "multiversion", "adaptive"]
 Objective = Literal["latency", "memory"]
+CostModel = Literal["auto", "legacy", "ktier"]
 _Document = dict[str, Any]
 _Paths = str | Path | Sequence[str | Path]
 
@@ -67,6 +68,134 @@ def _arguments(
     return dict(value) if isinstance(value, Mapping) else value
 
 
+def _infer_profile_dtype(
+    dtype: str,
+    inputs: Mapping[str, object] | Sequence[str] | None,
+) -> str:
+    if dtype.strip():
+        return dtype.strip().lower()
+    raw_dtypes: list[str] = []
+    if isinstance(inputs, Mapping):
+        for spec in inputs.values():
+            if isinstance(spec, Mapping):
+                raw_dtypes.append(str(spec.get("dtype") or "").strip().lower())
+            elif isinstance(spec, tuple) and len(spec) == 2 and isinstance(spec[1], str):
+                raw_dtypes.append(spec[1].strip().lower())
+    elif isinstance(inputs, Sequence) and not isinstance(inputs, (str, bytes)):
+        for entry in inputs:
+            for item in str(entry).split(";"):
+                if ":" in item:
+                    raw_dtypes.append(item.rsplit(":", 1)[1].strip().lower())
+    found: str = ""
+    for raw in raw_dtypes:
+        if not raw:
+            continue
+        if not (raw.startswith(("fp", "float")) or raw in ("bf16", "bfloat16", "tf32")):
+            continue
+        if found and found != raw:
+            return "fp32"
+        found = raw
+    return found or "fp32"
+
+
+def _normalize_profile(
+    profile: Mapping[str, object] | None,
+    *,
+    dtype: str = "",
+    inputs: Mapping[str, object] | Sequence[str] | None = None,
+) -> dict[str, object]:
+    """Normalize source profile dicts, including KTierCalibrator objects,
+    MemoryTier entries, and calibrated hardware profiles saved by `proofline calibrate`.
+    """
+    if profile is None:
+        return {}
+    out: dict[str, object] = dict(profile)
+
+    for key in ("l2_calibration", "calibration"):
+        val = out.get(key)
+        if val is not None and not isinstance(val, Mapping) and hasattr(val, "to_dict"):
+            out[key] = val.to_dict()
+
+    tiers_raw = out.get("memory_tiers")
+    if (
+        isinstance(tiers_raw, Sequence)
+        and not isinstance(tiers_raw, (str, bytes))
+        and any(not isinstance(item, Mapping) for item in tiers_raw)
+    ):
+        from proofline.hardware.profiles import encode_memory_tiers
+
+        out["memory_tiers"] = encode_memory_tiers(tiers_raw)
+
+    is_hw_profile = ("F" in out or "BW" in out) and not (
+        "peak_flops" in out and "bandwidth" in out
+    )
+    if is_hw_profile:
+        fmt = _infer_profile_dtype(dtype, inputs)
+        fmt_aliases = {
+            "float32": "fp32",
+            "float16": "fp16",
+            "bfloat16": "bf16",
+            "float64": "fp64",
+        }
+        fmt = fmt_aliases.get(fmt, fmt)
+        rates = out.get("format_rates")
+        rates_map: dict[str, float] = {}
+        if isinstance(rates, Mapping):
+            rates_map = {str(k).lower(): float(v) for k, v in rates.items()}
+        elif isinstance(rates, Sequence) and not isinstance(rates, (str, bytes)):
+            for pair in rates:
+                if isinstance(pair, Sequence) and len(pair) == 2:
+                    rates_map[str(pair[0]).lower()] = float(pair[1])
+
+        if "peak_flops" not in out:
+            peak: object = None
+            if fmt in rates_map and rates_map[fmt] > 0:
+                peak = rates_map[fmt]
+            elif f"F_{fmt}" in out and out[f"F_{fmt}"]:
+                peak = out[f"F_{fmt}"]
+            elif fmt == "bf16" and out.get("F_fp16"):
+                peak = out["F_fp16"]
+            elif "F" in out and out["F"]:
+                peak = out["F"]
+            if peak is not None:
+                out["peak_flops"] = float(peak)  # type: ignore[arg-type]
+        if "scalar_flops" not in out:
+            scalar = out.get("F_fp32") or rates_map.get("fp32") or out.get("F")
+            if scalar is not None:
+                out["scalar_flops"] = float(scalar)  # type: ignore[arg-type]
+        if "bandwidth" not in out and out.get("BW"):
+            out["bandwidth"] = float(out["BW"])  # type: ignore[arg-type]
+        if "cache_bytes" not in out and out.get("sram_bytes"):
+            out["cache_bytes"] = float(out["sram_bytes"])  # type: ignore[arg-type]
+        if "cache_bandwidth" not in out and out.get("l2_bw_gbs"):
+            out["cache_bandwidth"] = float(out["l2_bw_gbs"]) * 1e9  # type: ignore[arg-type]
+        if "sms" not in out and out.get("sm_count"):
+            out["sms"] = int(out["sm_count"])  # type: ignore[arg-type]
+        if "shared_bytes" not in out:
+            if out.get("sm_sram_bytes"):
+                out["shared_bytes"] = float(out["sm_sram_bytes"])  # type: ignore[arg-type]
+            elif out.get("smem_per_sm_kb"):
+                out["shared_bytes"] = float(out["smem_per_sm_kb"]) * 1024.0  # type: ignore[arg-type]
+        eager_mode = bool(out.get("eager", False))
+        if "launch_us" not in out:
+            tau = out.get("tau_eager") if eager_mode else out.get("tau_graph", out.get("t"))
+            if tau is not None:
+                out["launch_us"] = float(tau) * 1e6  # type: ignore[arg-type]
+        if "host_launch_us" not in out and out.get("tau_eager") is not None:
+            out["host_launch_us"] = float(out["tau_eager"]) * 1e6  # type: ignore[arg-type]
+        if "triton_wrapper_us" not in out and out.get("tau_triton_py") is not None:
+            out["triton_wrapper_us"] = float(out["tau_triton_py"]) * 1e6  # type: ignore[arg-type]
+        if "cost_model" not in out and (
+            out.get("l2_calibration")
+            or out.get("calibration")
+            or out.get("memory_tiers")
+            or out.get("q_half_bytes")
+        ):
+            out["cost_model"] = "ktier"
+
+    return out
+
+
 def _run(
     frontend: str,
     data: object,
@@ -86,6 +215,7 @@ def _run(
     cuda_graphs: bool = True,
     gpu: str = "",
     dtype: str = "",
+    cost_model: CostModel | None = None,
     profile: Mapping[str, object] | None = None,
     objective: Objective | None = None,
     memory_budget: int | str | None = None,
@@ -115,7 +245,8 @@ def _run(
         "cuda_graphs": cuda_graphs,
         "gpu": gpu,
         "dtype": dtype,
-        "profile": dict(profile) if profile is not None else {},
+        "cost_model": cost_model,
+        "profile": _normalize_profile(profile, dtype=dtype, inputs=inputs),
         "objective": objective,
         "memory_budget": memory_budget,
         "inference": inference,
@@ -167,6 +298,7 @@ def compile_files(
     cuda_graphs: bool = True,
     gpu: str = "",
     dtype: str = "",
+    cost_model: CostModel | None = None,
     profile: Mapping[str, object] | None = None,
     objective: Objective | None = None,
     memory_budget: int | str | None = None,
@@ -231,6 +363,7 @@ def compile_files(
             cuda_graphs=cuda_graphs,
             gpu=gpu,
             dtype=dtype,
+            cost_model=cost_model,
             profile=profile,
             objective=objective,
             memory_budget=memory_budget,

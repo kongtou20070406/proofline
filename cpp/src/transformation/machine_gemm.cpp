@@ -168,6 +168,206 @@ price(
         return best;
     // GEMV, rank-one updates and the zero-depth fill use a streaming route.
     const double scalar_rate = target.scalar_flops > 0 ? target.scalar_flops : target.peak_flops;
+    const bool ktier = uses_ktier(target);
+    if (ktier) {
+        const auto hierarchy = resolved_hierarchy(target);
+        const auto cal = resolved_calibration(target);
+        const auto base_regime = target.eager ? calibration::LaunchRegime::EagerHost
+                                              : calibration::LaunchRegime::GraphReplay;
+        if (family == Family::Library && (m == 1 || n == 1 || k <= 1)) {
+            const calibration::StepDemand step = calibration::step_from_hierarchy(
+                hierarchy,
+                1e6 * (work / scalar_rate),
+                compulsory,
+                compulsory,
+                compulsory,
+                0.,
+                1.,
+                target.launch_us,
+                0.,
+                1.,
+                1.,
+                0.,
+                0.,
+                0.,
+                base_regime,
+                target.cache_regime
+            );
+            calibration::ProgramDemand prog;
+            prog.steps.push_back(step);
+            const calibration::Prediction pred = calibration::predict(cal, prog);
+            best.us = pred.us;
+            best.log_sigma = pred.log_sigma;
+            best.demand = std::move(prog);
+            return best;
+        }
+        const double cache_bound = candidates.cache_capacity > 0
+                                       ? graph::gemm_io(
+                                             m,
+                                             n,
+                                             k,
+                                             batch,
+                                             target.element_bytes,
+                                             compulsory,
+                                             candidates.cache_capacity
+                                         )
+                                       : std::numeric_limits<double>::infinity();
+        if (domain.empty()) {
+            const double requested = c * (2. * k + 1.);
+            best.bytes = std::min(requested, cache_bound);
+            const calibration::StepDemand step = calibration::step_from_hierarchy(
+                hierarchy,
+                1e6 * (work / scalar_rate),
+                requested,
+                compulsory,
+                compulsory,
+                0.,
+                1.,
+                target.launch_us,
+                0.,
+                1.,
+                1.,
+                best.bytes,
+                0.,
+                0.,
+                base_regime,
+                target.cache_regime
+            );
+            calibration::ProgramDemand prog;
+            prog.steps.push_back(step);
+            const calibration::Prediction pred = calibration::predict(cal, prog);
+            best.us = pred.us;
+            best.log_sigma = pred.log_sigma;
+            best.demand = std::move(prog);
+            return best;
+        }
+
+        const double sms = std::max<std::size_t>(1, target.sms);
+        const double bytes_per_sm = target.bandwidth * target.dram_seconds / sms;
+        const double outputs = double(batch) * m * n;
+        const double wrapper_us =
+            (family != Family::Library && target.eager) ? target.triton_wrapper_us : 0.;
+        const auto kernel_regime = (family != Family::Library && target.eager && wrapper_us > 0.)
+                                       ? calibration::LaunchRegime::EagerTritonPython
+                                       : base_regime;
+        double fastest_us = std::numeric_limits<double>::infinity();
+        const auto price_grid_ktier = [&](double split) {
+            const double steps = std::ceil(k / (split * candidates.depth));
+            const double compute_wave = 2. * sms * steps * candidates.depth / peak;
+            double workspace = 0., spill = 0.;
+            std::optional<calibration::StepDemand> reduction_step;
+            if (split > 1.) {
+                workspace =
+                    outputs * split * std::max<std::size_t>(sizeof(float), target.element_bytes);
+                spill = workspace > candidates.workspace_limit ? workspace : 0.;
+                reduction_step = calibration::step_from_hierarchy(
+                    hierarchy,
+                    1e6 * (outputs * (split - 1.) / scalar_rate),
+                    workspace + c,
+                    workspace + c,
+                    workspace + c,
+                    0.,
+                    1.,
+                    target.launch_us,
+                    0.,
+                    1.,
+                    1.,
+                    c + spill,
+                    0.,
+                    0.,
+                    base_regime,
+                    target.cache_regime
+                );
+                calibration::ProgramDemand red_prog;
+                red_prog.steps.push_back(*reduction_step);
+                if (calibration::predict(cal, red_prog).us >= fastest_us)
+                    return;
+            }
+            for (const Tile& tile : domain) {
+                const double rows = std::ceil(m / tile.m), cols = std::ceil(n / tile.n);
+                const double grid = batch * rows * cols / sms;
+                if (split > 1. && grid > candidates.max_split_waves)
+                    continue;
+                const double blocks_per_sm = grid * split;
+                const double waves = std::ceil(blocks_per_sm);
+                const double t_compute_us =
+                    1e6 * (compute_wave * waves * tile.m * tile.n / tile.efficiency);
+                const double requested = a * cols + b * rows + c;
+                const double req_eff = split > 1. ? requested - c + workspace : requested;
+                const double dram_hk = std::min(requested, cache_bound);
+                const double hk_outer =
+                    split > 1. ? std::max(0., dram_hk - c + spill) : dram_hk;
+                double fill = 1.;
+                if (bytes_per_sm > 0.) {
+                    const double panel =
+                        (m / rows + n / cols) * std::min<double>(k, tile.k) * target.element_bytes;
+                    const double inflight =
+                        tile.stages * panel * std::min(blocks_per_sm, tile.resident);
+                    fill = std::clamp(
+                        inflight / bytes_per_sm,
+                        candidates.bandwidth_floor * std::min(1., blocks_per_sm),
+                        1.
+                    );
+                }
+                const double streams =
+                    family != Family::Library || m <= candidates.panel_rows ? tile.stages : 1.;
+                const double active_sms = std::min(sms, batch * rows * cols * split);
+                const double step_ws = compulsory + workspace;
+                calibration::StepDemand main_step = calibration::step_from_hierarchy(
+                    hierarchy,
+                    t_compute_us,
+                    req_eff,
+                    step_ws,
+                    step_ws,
+                    active_sms,
+                    1.,
+                    target.launch_us,
+                    steps,
+                    streams,
+                    std::max(1., grid),
+                    hk_outer,
+                    0.,
+                    wrapper_us,
+                    kernel_regime,
+                    target.cache_regime
+                );
+                if (fill > 0. && fill < 1. && main_step.tier_t_us[2] > 0.)
+                    main_step.tier_t_us[2] /= fill;
+                if (family == Family::FixedScalar) {
+                    // Fixed scalar-ALU GEMM loops serialize dependent L2 loads, span, and FMAs.
+                    main_step.t_compute_us += main_step.t_span_us + main_step.tier_t_us[1];
+                    main_step.t_span_us = 0.;
+                    main_step.tier_t_us[1] = 0.;
+                }
+                calibration::ProgramDemand prog;
+                prog.steps.push_back(main_step);
+                if (reduction_step)
+                    prog.steps.push_back(*reduction_step);
+                const calibration::Prediction pred = calibration::predict(cal, prog);
+                if (pred.us < fastest_us) {
+                    fastest_us = pred.us;
+                    best.bytes = dram_hk + 2. * spill;
+                    best.scratch = tile.scratch;
+                    best.occupancy = tile.occupancy * (blocks_per_sm / waves);
+                    best.launches = split > 1. ? 2 : 1;
+                    best.peak_bytes = workspace;
+                    best.us = pred.us;
+                    best.log_sigma = pred.log_sigma;
+                    best.demand = std::move(prog);
+                }
+            }
+        };
+        price_grid_ktier(1.);
+        if (double(m) * n > candidates.split_output
+            && k >= candidates.split_depth
+            && k % static_cast<std::size_t>(candidates.depth) == 0) {
+            for (const std::size_t split : candidates.splits)
+                if (k >= split * candidates.split_depth)
+                    price_grid_ktier(split);
+        }
+        return best;
+    }
+
     if (family == Family::Library && (m == 1 || n == 1 || k <= 1)) {
         best.us =
             target.launch_us + 1e6 * std::max(work / scalar_rate, compulsory / target.bandwidth);

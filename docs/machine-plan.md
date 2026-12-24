@@ -148,6 +148,41 @@ temporary, downstream reads and a launch. Expensive producers or repeated
 input panels can reverse the result. Counting arithmetic alone gives
 neither behavior a useful price.
 
+## Calibrated K-tier cost model and uncertainty gate
+
+When `cost_model="ktier"` (CLI `--cost-model ktier`), or automatically
+when a profile supplies `l2_calibration`, `memory_tiers`, `q_half_bytes`,
+or a positive `uncertainty_z`, `machine::estimate`, `machine::gemm`,
+`machine::tiled_gemm` and `graph_fusion` price each launch through the
+shared [K-tier memory hierarchy](../cpp/include/proofline/resources/memory_tier.hpp)
+and [Log-MAP calibrator](../cpp/include/proofline/calibration.hpp):
+
+* **Multi-tier residency and active-domain bandwidth**: persistent cache
+  tiers (GPU L2, CPU L1d/L2/L3 per CCX, Apple SLC) apply set-associative
+  residency $h_\ell = (1 + (W / M_{\le \ell})^4)^{-1}$ in `warm` mode
+  (set `profile["cache_regime"] = "cold"` for flushed single-shot queries),
+  active-SM/core port scaling, optional Hockney cold saturation
+  `q_half_bytes`, hit-weighted latency spans, and concurrent row-panel L2
+  reuse for tiled prelude recomputation.
+* **Smooth overlap and 5-DOF Log-MAP calibration**: each step composes
+  tier transfers with $L_{p_m}$ ($p_m = 8$) and compute/memory/span with
+  $L_{p_{cm}}$ ($p_{cm} = 2$), scaled by five regularized log-multipliers
+  `theta = [log a_comp, log a_dram, log a_l2, log a_launch, log a_span]`
+  fit via `KTierCalibrator` (or loaded directly from a profile JSON saved
+  by `proofline calibrate --measure --hierarchy`). In eager mode,
+  `triton_wrapper_us` (or `tau_triton_py` in hardware profile JSON)
+  charges Python launcher overhead on emitted Triton kernels.
+* **Tri-state Laplace uncertainty gate**: for modeled (`!paired`)
+  comparisons when `uncertainty_z > 0` (default `1.0` whenever
+  `l2_calibration` is provided), `machine::choose` computes the paired
+  log-speedup uncertainty $\hat{\sigma}_\Delta$ from the Laplace
+  covariance and Group-LOO residual variance, recording `action`
+  (`accept`, `probe_recommended`, or `reject`), `paired_log_sigma`, and
+  `effective_min_gain` on the decision and its alternatives. Marginal wins
+  inside $\pm z \hat{\sigma}_\Delta$ retain the original until a paired
+  hardware measurement resolves the tie; set `profile["uncertainty_z"] = 0`
+  to disable gating.
+
 ## The peak/latency frontier
 
 The [frontier solver](../cpp/src/transformation/machine_memory.cpp) considers
