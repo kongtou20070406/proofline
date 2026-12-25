@@ -2,13 +2,14 @@ from collections.abc import Sequence
 from enum import Enum
 
 class Candidate:
+    parent_id: str
     def __init__(
         self,
         id: str,
         revision: str,
         estimated_us: float,
         components: Sequence[float] | None,
-        /,
+        parent_id: str = ...,
     ) -> None: ...
 
 class TrialKey:
@@ -32,6 +33,9 @@ class Observation:
     parity_passed: bool
     ptx_blocked: bool
     evidence_id: str
+    instance_us: list[tuple[str, float]]
+    ci_half_width_us: float
+    max_abs_diff: float
     def __init__(
         self,
         key: TrialKey,
@@ -39,7 +43,9 @@ class Observation:
         parity_passed: bool,
         ptx_blocked: bool,
         evidence_id: str,
-        /,
+        instance_us: Sequence[tuple[str, float]] = ...,
+        ci_half_width_us: float = ...,
+        max_abs_diff: float = ...,
     ) -> None: ...
 
 class Stop(Enum):
@@ -53,6 +59,24 @@ class Receipt:
     promoted: bool
     replayed: bool
     stop: Stop
+    noisy_skip: bool
+
+class InstanceBest:
+    instance: str
+    candidate_id: str
+    best_us: float
+
+class MergePair:
+    left_id: str
+    right_id: str
+    ancestor_id: str
+    left_wins: list[str]
+    right_wins: list[str]
+
+class Frontier:
+    per_instance: list[InstanceBest]
+    pareto_ids: list[str]
+    noisy_ids: list[str]
 
 class Progress:
     round: int
@@ -102,11 +126,13 @@ class TuningSession:
         options: tuple[float, float, float, float, int],
         candidates: Sequence[Candidate],
         observations: Sequence[Observation],
-        /,
+        max_rel_noise: float = ...,
     ) -> None: ...
     def add(self, candidate: Candidate, /) -> None: ...
     def observe(self, rows: Sequence[Observation], /) -> list[Receipt]: ...
     def calibration(self) -> Calibration: ...
+    def frontier(self) -> Frontier: ...
+    def merge_pairs(self) -> list[MergePair]: ...
     def next_batch(self, size: int, preview: bool = ...) -> Batch: ...
 
 class Family(Enum):
@@ -132,4 +158,11 @@ def neighbors(
     ],
     /,
 ) -> list[tuple[Parameter, int, bool]]: ...
+def three_way_merge(
+    family: Family,
+    ancestor: tuple[int, int, int, int, int, int, bool, bool],
+    left: tuple[int, int, int, int, int, int, bool, bool],
+    right: tuple[int, int, int, int, int, int, bool, bool],
+    prefer_left: bool = ...,
+) -> tuple[int, int, int, int, int, int, bool, bool]: ...
 def lower_registers(registers: int, cliffs: Sequence[int], /) -> int: ...

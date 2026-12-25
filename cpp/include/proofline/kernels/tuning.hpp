@@ -6,6 +6,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace proofline::kernels::tuning {
@@ -16,6 +17,7 @@ struct Policy {
     std::size_t max_trials;
     std::size_t patience;
     launch::Solver solver;
+    double max_rel_noise{0.10};
 };
 
 enum class Family { Products, Attention, Other };
@@ -42,11 +44,20 @@ struct Move {
 
 [[nodiscard]] std::vector<Move> neighbors(Family family, const Knobs& seed, const Ladders& ladders);
 
+[[nodiscard]] Knobs three_way_merge(
+    Family family,
+    const Knobs& ancestor,
+    const Knobs& left,
+    const Knobs& right,
+    bool prefer_left = true
+);
+
 struct Candidate {
     std::string id;
     std::string revision;
     double estimated_us;
     std::optional<launch::Factors> components;
+    std::string parent_id{};
 };
 
 // One observation per candidate revision, including when a worker loses the
@@ -69,6 +80,9 @@ struct Observation {
     bool parity_passed;
     bool ptx_blocked;
     std::string evidence_id;
+    std::vector<std::pair<std::string, double>> instance_us{};
+    double ci_half_width_us{};
+    double max_abs_diff{};
     bool operator==(const Observation&) const = default;
 };
 
@@ -88,6 +102,27 @@ struct Receipt {
     bool promoted;
     bool replayed;
     Stop stop;
+    bool noisy_skip{false};
+};
+
+struct InstanceBest {
+    std::string instance;
+    std::string candidate_id;
+    double best_us{};
+};
+
+struct MergePair {
+    std::string left_id;
+    std::string right_id;
+    std::string ancestor_id;
+    std::vector<std::string> left_wins;
+    std::vector<std::string> right_wins;
+};
+
+struct Frontier {
+    std::vector<InstanceBest> per_instance;
+    std::vector<std::string> pareto_ids;
+    std::vector<std::string> noisy_ids;
 };
 
 struct Forecast {
@@ -150,6 +185,8 @@ public:
     }
 
     [[nodiscard]] Calibration calibration() const;
+    [[nodiscard]] Frontier frontier() const;
+    [[nodiscard]] std::vector<MergePair> merge_pairs() const;
     [[nodiscard]] Batch next_batch(std::size_t size, bool preview = false) const;
     // Atomic even with duplicates, stale revisions or an invalid last sample.
     // Previously issued observations are accepted after stopping.

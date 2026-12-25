@@ -67,5 +67,55 @@ main() {
     assert(moves[4].knob == Parameter::Persistent && moves[4].reset_other);
     assert(moves[5].knob == Parameter::Splits && moves[5].reset_other);
     assert(moves.back().knob == Parameter::Registers && moves.back().value == 64);
+
+    // Multi-instance Pareto frontier, common-ancestor 3-way merge, and Curator noise gate.
+    {
+        const Policy mp{5.0, 0.99, 10, 4, {0.1, 10, 0.001, 1e-8, 20}, 0.10};
+        const std::vector<Candidate> mport{
+            {"root", "r1", 20.0, {}, ""},
+            {"small_fast", "r1", 15.0, {}, "root"},
+            {"large_fast", "r1", 15.0, {}, "root"},
+            {"dominated", "r1", 25.0, {}, "root"},
+            {"noisy", "r1", 10.0, {}, "root"},
+        };
+        TuningSession ms("multi", mp, mport);
+        const auto mrec = ms.observe(std::vector<Observation>{
+            {{"multi", "root", "r1"}, 20.0, true, false, "e0", {{"M1", 10.0}, {"M1024", 100.0}}, 0.2, 0.0},
+            {{"multi", "small_fast", "r1"}, 18.0, true, false, "e1", {{"M1", 6.0}, {"M1024", 95.0}}, 0.2, 0.0},
+            {{"multi", "large_fast", "r1"}, 18.5, true, false, "e2", {{"M1", 9.0}, {"M1024", 70.0}}, 0.2, 0.0},
+            {{"multi", "dominated", "r1"}, 25.0, true, false, "e3", {{"M1", 11.0}, {"M1024", 110.0}}, 0.2, 0.0},
+            // 20% relative CI half-width triggers noisy_skip (blocked from promotion, no stagnation strike).
+            {{"multi", "noisy", "r1"}, 12.0, true, false, "e4", {{"M1", 5.0}, {"M1024", 60.0}}, 2.4, 0.0},
+        });
+        assert(mrec[0].promoted && !mrec[0].noisy_skip);
+        assert(mrec[1].promoted && !mrec[1].noisy_skip);
+        assert(!mrec[2].promoted && !mrec[2].noisy_skip);
+        assert(!mrec[4].promoted && mrec[4].noisy_skip);
+        assert(ms.progress().winner == "small_fast");
+        assert(ms.progress().stagnant == 2); // large_fast + dominated; noisy_skip did not add strike
+
+        const Frontier f = ms.frontier();
+        assert(f.per_instance.size() == 2);
+        assert(f.per_instance[0].instance == "M1" && f.per_instance[0].candidate_id == "small_fast");
+        assert(f.per_instance[1].instance == "M1024" && f.per_instance[1].candidate_id == "large_fast");
+        assert(f.pareto_ids.size() == 2);
+        assert(f.noisy_ids.size() == 1 && f.noisy_ids[0] == "noisy");
+
+        const auto pairs = ms.merge_pairs();
+        assert(pairs.size() == 1);
+        assert(pairs[0].left_id == "small_fast" && pairs[0].right_id == "large_fast");
+        assert(pairs[0].ancestor_id == "root");
+
+        // 3-way Knobs merge keeps disjoint innovations and enforces persistent/split_k mutual exclusion.
+        const Knobs anc{128, 128, 4, 2, 1, 128, false, false};
+        const Knobs left{64, 128, 4, 2, 2, 64, false, false};   // innovated rows=64, splits=2, regs=64
+        const Knobs right{128, 128, 4, 4, 1, 128, true, false}; // innovated stages=4, persistent=true
+        const Knobs merged_l = three_way_merge(Family::Products, anc, left, right, true);
+        assert(merged_l.rows == 64 && merged_l.stages == 4 && merged_l.registers == 64);
+        assert(!merged_l.persistent && merged_l.splits == 2);
+        const Knobs merged_r = three_way_merge(Family::Products, anc, left, right, false);
+        assert(merged_r.rows == 64 && merged_r.stages == 4 && merged_r.registers == 64);
+        assert(merged_r.persistent && merged_r.splits == 1);
+    }
     return 0;
 }
