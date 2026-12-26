@@ -261,10 +261,10 @@ def _pl_chunked_ce(
                     end = min(start + csize, n_tok)
                     logits_c = _pl_torch.nn.functional.linear(
                         h_2d[start:end], weight, bias
-                    ).float()
+                    )
                     loss_sum = loss_sum + _pl_torch.nn.functional.cross_entropy(
                         logits_c, t_1d[start:end], ignore_index=ign, reduction="sum"
-                    )
+                    ).float()
                 out = loss_sum / valid_count if red == "mean" else loss_sum
                 ctx.save_for_backward(h, weight, bias, t, valid_count)
                 ctx.ignore_index = ign
@@ -360,24 +360,22 @@ def _pl_chunked_ce(
                     tc = t_1d[start:end]
                     valid_c = tc != ign
                     safe_tc = _pl_torch.where(valid_c, tc, 0)
-                    logits_c = _pl_torch.nn.functional.linear(
-                        hc, weight, bias
-                    ).float()
+                    logits_c = _pl_torch.nn.functional.linear(hc, weight, bias)
                     dlogits = _pl_torch.softmax(logits_c, dim=-1)
-                    dlogits[
-                        _pl_torch.arange(end - start, device=hc.device), safe_tc
-                    ] -= 1.0
-                    dlogits.mul_(valid_c.to(_pl_torch.float32).unsqueeze(1) * scale)
+                    del logits_c
+                    valid_f = valid_c.to(dlogits.dtype).unsqueeze(1)
+                    dlogits.scatter_add_(1, safe_tc.unsqueeze(1), -valid_f)
+                    dlogits.mul_(valid_f)
                     if db is not None:
-                        db.add_(dlogits.sum(dim=0))
-                    dlogits_cast = dlogits.to(h.dtype)
+                        db.add_(dlogits.sum(dim=0, dtype=_pl_torch.float32))
                     if dh_2d is not None:
-                        dh_2d[start:end] = dlogits_cast @ weight
+                        dh_2d[start:end] = (dlogits @ weight).float().mul_(scale).to(h.dtype)
                     if dw is not None:
-                        dw.add_((dlogits_cast.t() @ hc).float())
+                        dw.add_((dlogits.t() @ hc).float())
+                    del dlogits
                 dh = dh_2d.reshape(h.shape) if dh_2d is not None else None
-                dw_out = dw.to(weight.dtype) if dw is not None else None
-                db_out = db.to(bias.dtype) if db is not None else None
+                dw_out = dw.mul_(scale).to(weight.dtype) if dw is not None else None
+                db_out = db.mul_(scale).to(bias.dtype) if db is not None else None
                 return (dh, dw_out, db_out, None, None, None, None)
 
         fn = _ChunkedLinearCE

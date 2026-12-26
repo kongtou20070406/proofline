@@ -457,13 +457,32 @@ def _replayable(module: nn.Module) -> bool:
         node: ast.stmt = ast.parse(source).body[0]
         if not isinstance(node, ast.FunctionDef) or node.decorator_list:
             return False
+        if node.args.vararg is not None or node.args.kwarg is not None:
+            return False
+        if getattr(fwd_fn, "__closure__", None):
+            return False
         fn_globals: dict[str, Any] = getattr(fwd_fn, "__globals__", {})
-        all_params: list[ast.arg] = (
-            node.args.posonlyargs + node.args.args + node.args.kwonlyargs
-        )
-        owner: str = all_params[0].arg
-        tensor_locals: set[str] = {p.arg for p in all_params[1:]}
-        scalar_locals: set[str] = set()
+        pos_params: list[ast.arg] = node.args.posonlyargs + node.args.args
+        if not pos_params:
+            return False
+        owner: str = pos_params[0].arg
+        non_self_pos: list[ast.arg] = pos_params[1:]
+        pos_defaults: tuple[Any, ...] = getattr(fwd_fn, "__defaults__", None) or ()
+        kw_defaults: dict[str, Any] = getattr(fwd_fn, "__kwdefaults__", None) or {}
+        if len(pos_defaults) > len(non_self_pos):
+            return False
+        # Default-valued params may hold arbitrary stateful objects (e.g. logger=meter):
+        # allow only immutable primitive defaults and never classify them as tensor_locals.
+        if any(not isinstance(val, _SAFE_PRIMITIVES) for val in pos_defaults):
+            return False
+        if any(not isinstance(val, _SAFE_PRIMITIVES) for val in kw_defaults.values()):
+            return False
+        n_req_pos: int = len(non_self_pos) - len(pos_defaults)
+        tensor_locals: set[str] = {p.arg for p in non_self_pos[:n_req_pos]}
+        scalar_locals: set[str] = {
+            *(p.arg for p in non_self_pos[n_req_pos:]),
+            *(p.arg for p in node.args.kwonlyargs),
+        }
         for statement in node.body:
             if isinstance(statement, ast.Assign):
                 if any(not isinstance(t, ast.Name) for t in statement.targets):
@@ -547,21 +566,20 @@ def _measure(
             assert isinstance(sample, torch.Tensor)
             src_st_bytes: int = int(sample.untyped_storage().nbytes())
             src_elem_size: int = max(1, int(sample.element_size()))
-            scaled_elems: int = max(
-                int(sample.numel()),
-                (src_st_bytes + src_elem_size - 1) // src_elem_size,
-            )
-            if sample.numel() > 0:
+            storage_elems: int = (src_st_bytes + src_elem_size - 1) // src_elem_size
+            if sample.numel() > 0 and all(int(st_) >= 0 for st_ in sample.stride()):
                 span = (
                     int(sample.storage_offset())
                     + sum(
-                        (int(s) - 1) * abs(int(st_))
+                        (int(s) - 1) * int(st_)
                         for s, st_ in zip(sample.shape, sample.stride())
                         if int(s) > 0
                     )
                     + 1
                 )
-                scaled_elems = max(scaled_elems, span)
+                scaled_elems: int = max(storage_elems, span)
+            else:
+                scaled_elems = max(int(sample.numel()), storage_elems)
             req_elems = max(req_elems, scaled_elems)
         backing: torch.Tensor = torch.empty(
             (max(req_elems, 0),), device="meta", dtype=precision

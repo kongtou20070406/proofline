@@ -271,9 +271,36 @@ class _GlobalPropertyLoop(nn.Module):
         return h
 
 
+_DEFAULT_METER = _StatefulMeter()
+
+
+class _DefaultArgMeterCore(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.up = nn.Linear(16, 32)
+        self.down = nn.Linear(32, 16)
+
+    def forward(
+        self, h: torch.Tensor, anchor: torch.Tensor, logger: Any = _DEFAULT_METER
+    ) -> torch.Tensor:
+        return self.down(torch.relu(self.up(logger.log(h)))) + anchor
+
+
+class _DefaultArgMeterLoop(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.core = _DefaultArgMeterCore()
+
+    def forward(self, h: torch.Tensor, anchor: torch.Tensor) -> torch.Tensor:
+        for _ in range(4):
+            h = self.core(h, anchor)
+        return h
+
+
 def test_checkpoint_rejects_stateful_member_method_and_accounts_distinct_anchor() -> None:
-    # P0-3a: self.meter.log(h) and local alias `meter = self.meter; meter.log(h)` must BOTH be rejected!
-    for bad_model in (_StatefulRecurrentLoop(), _StatefulAliasLoop()):
+    # P0-3a: self.meter.log(h), local alias `meter = self.meter`, and stateful default arg must ALL be rejected with 0 calls!
+    _DEFAULT_METER.count = 0
+    for bad_model in (_StatefulRecurrentLoop(), _StatefulAliasLoop(), _DefaultArgMeterLoop()):
         plan_bad = plan_source(
             bad_model,
             (torch.randn(8, 16), torch.randn(8, 16)),
@@ -284,6 +311,7 @@ def test_checkpoint_rejects_stateful_member_method_and_accounts_distinct_anchor(
         dec_bad = plan_bad.explain()["decisions"][0]
         assert dec_bad["status"] == "skipped"
         assert "pure" in dec_bad["reason"]
+    assert _DEFAULT_METER.count == 0
 
     # P1: Static purity inspection must NEVER evaluate @property on arbitrary globals!
     _GLOBAL_SPY.reads = 0
@@ -346,4 +374,17 @@ def test_checkpoint_rejects_stateful_member_method_and_accounts_distinct_anchor(
     )
     dec_shared = plan_shared.explain()["decisions"][0]
     assert dec_shared["status"] == "applied"
+
+    # Expanded view anchor (128 B backing storage): total retained = 4x4 KiB + 128 B = 16,512 B!
+    expanded_anchor = torch.randn(1, 32).expand(32, 32)
+    plan_expand = plan_source(
+        distinct,
+        (h, expanded_anchor),
+        mode="training",
+        dtype="fp32",
+        memory_budget_mb=0.0166,
+    )
+    dec_expand = plan_expand.explain()["decisions"][0]
+    assert dec_expand["status"] == "applied"
+    assert dec_expand["saved_bytes_after"] <= 16512
     assert dec_ok["saved_bytes_after"] <= 21 * 1024
