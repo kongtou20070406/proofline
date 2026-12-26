@@ -41,8 +41,47 @@ bind_tuning(py::module_& m) {
             return result;
         }
     );
+    m.def(
+        "three_way_merge",
+        [](Family family,
+           const std::tuple<int, int, int, int, int, int, bool, bool>& ancestor,
+           const std::tuple<int, int, int, int, int, int, bool, bool>& left,
+           const std::tuple<int, int, int, int, int, int, bool, bool>& right,
+           bool prefer_left) {
+            const Knobs m_knobs = three_way_merge(
+                family,
+                std::make_from_tuple<Knobs>(ancestor),
+                std::make_from_tuple<Knobs>(left),
+                std::make_from_tuple<Knobs>(right),
+                prefer_left
+            );
+            return std::make_tuple(
+                m_knobs.rows,
+                m_knobs.columns,
+                m_knobs.warps,
+                m_knobs.stages,
+                m_knobs.splits,
+                m_knobs.registers,
+                m_knobs.persistent,
+                m_knobs.fast_math
+            );
+        },
+        py::arg("family"),
+        py::arg("ancestor"),
+        py::arg("left"),
+        py::arg("right"),
+        py::arg("prefer_left") = true
+    );
     py::class_<Candidate>(m, "Candidate")
-        .def(py::init<std::string, std::string, double, std::optional<launch::Factors>>());
+        .def(
+            py::init<std::string, std::string, double, std::optional<launch::Factors>, std::string>(),
+            py::arg("id"),
+            py::arg("revision"),
+            py::arg("estimated_us"),
+            py::arg("components"),
+            py::arg("parent_id") = ""
+        )
+        .def_readonly("parent_id", &Candidate::parent_id);
     py::class_<TrialKey>(m, "TrialKey")
         .def(py::init<std::string, std::string, std::string>())
         .def_readonly("session_id", &TrialKey::session_id)
@@ -56,10 +95,31 @@ bind_tuning(py::module_& m) {
         .def_readonly("pending", &Batch::pending)
         .def_readonly("neighbor_slots", &Batch::neighbor_slots);
     py::class_<Observation>(m, "Observation")
-        .def(py::init<TrialKey, double, bool, bool, std::string>())
+        .def(
+            py::init<
+                TrialKey,
+                double,
+                bool,
+                bool,
+                std::string,
+                std::vector<std::pair<std::string, double>>,
+                double,
+                double>(),
+            py::arg("key"),
+            py::arg("measured_us"),
+            py::arg("parity_passed"),
+            py::arg("ptx_blocked"),
+            py::arg("evidence_id"),
+            py::arg("instance_us") = std::vector<std::pair<std::string, double>>{},
+            py::arg("ci_half_width_us") = 0.0,
+            py::arg("max_abs_diff") = 0.0
+        )
         .def_readonly("parity_passed", &Observation::parity_passed)
         .def_readonly("ptx_blocked", &Observation::ptx_blocked)
-        .def_readonly("evidence_id", &Observation::evidence_id);
+        .def_readonly("evidence_id", &Observation::evidence_id)
+        .def_readonly("instance_us", &Observation::instance_us)
+        .def_readonly("ci_half_width_us", &Observation::ci_half_width_us)
+        .def_readonly("max_abs_diff", &Observation::max_abs_diff);
     py::enum_<Stop>(m, "Stop")
         .value("CONTINUE", Stop::Running)
         .value("STOP_BUDGET_REACHED", Stop::Budget)
@@ -69,7 +129,22 @@ bind_tuning(py::module_& m) {
         .def_readonly("round", &Receipt::round)
         .def_readonly("promoted", &Receipt::promoted)
         .def_readonly("replayed", &Receipt::replayed)
-        .def_readonly("stop", &Receipt::stop);
+        .def_readonly("stop", &Receipt::stop)
+        .def_readonly("noisy_skip", &Receipt::noisy_skip);
+    py::class_<InstanceBest>(m, "InstanceBest")
+        .def_readonly("instance", &InstanceBest::instance)
+        .def_readonly("candidate_id", &InstanceBest::candidate_id)
+        .def_readonly("best_us", &InstanceBest::best_us);
+    py::class_<MergePair>(m, "MergePair")
+        .def_readonly("left_id", &MergePair::left_id)
+        .def_readonly("right_id", &MergePair::right_id)
+        .def_readonly("ancestor_id", &MergePair::ancestor_id)
+        .def_readonly("left_wins", &MergePair::left_wins)
+        .def_readonly("right_wins", &MergePair::right_wins);
+    py::class_<Frontier>(m, "Frontier")
+        .def_readonly("per_instance", &Frontier::per_instance)
+        .def_readonly("pareto_ids", &Frontier::pareto_ids)
+        .def_readonly("noisy_ids", &Frontier::noisy_ids);
     py::class_<Progress>(m, "Progress")
         .def_readonly("round", &Progress::round)
         .def_readonly("stagnant", &Progress::stagnant)
@@ -106,7 +181,8 @@ bind_tuning(py::module_& m) {
                         std::size_t patience,
                         const Options& options,
                         const std::vector<Candidate>& candidates,
-                        const std::vector<Observation>& observations) {
+                        const std::vector<Observation>& observations,
+                        double max_rel_noise) {
                 py::gil_scoped_release release;
                 return TuningSession(
                     std::move(session_id),
@@ -114,13 +190,25 @@ bind_tuning(py::module_& m) {
                      efficiency,
                      budget,
                      patience,
-                     std::make_from_tuple<launch::Solver>(options)},
+                     std::make_from_tuple<launch::Solver>(options),
+                     max_rel_noise},
                     candidates,
                     observations
                 );
-            })
+            }),
+            py::arg("session_id"),
+            py::arg("floor_us"),
+            py::arg("efficiency"),
+            py::arg("budget"),
+            py::arg("patience"),
+            py::arg("options"),
+            py::arg("candidates"),
+            py::arg("observations"),
+            py::arg("max_rel_noise") = 0.10
         )
         .def_property_readonly("progress", &TuningSession::progress, py::return_value_policy::copy)
+        .def("frontier", &TuningSession::frontier)
+        .def("merge_pairs", &TuningSession::merge_pairs)
         .def("add", &TuningSession::add)
         .def(
             "observe",

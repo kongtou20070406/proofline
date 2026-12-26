@@ -21,12 +21,16 @@ from proofline.compiler.tuning.features import (
     _extract_physical_features,
 )
 from proofline.compiler.tuning.mutations import Mutation, prepare_mutation
-from proofline.compiler.tuning.neighbors import generate_neighbors
+from proofline.compiler.tuning.neighbors import (
+    generate_merged_candidates,
+    generate_neighbors,
+)
 from proofline.compiler.tuning.observations import (
     Measurement,
     Pending,
     Snapshot,
     calibration_report,
+    frontier_report,
     key_fields,
 )
 from proofline.compiler.tuning.portfolio import auto_optimize_operator
@@ -63,6 +67,10 @@ class OperatorOptSession:
         min_sqnr_db: float | None = None,
         input_bound: float | None = None,
         outlier_ratio: float | None = None,
+        eval_shapes: Sequence[Mapping[str, Any]] | None = None,
+        heldout_shapes: Sequence[Mapping[str, Any]] | None = None,
+        max_rel_noise: float = 0.10,
+        use_merge: bool = False,
     ) -> OperatorOptSession:
         options: dict[str, Any] = effective_settings("autoopt")
         gpu = options["gpu"] if gpu is None else gpu
@@ -124,6 +132,16 @@ class OperatorOptSession:
             "best_measured_us": None,
             "best_efficiency": 0.0,
             "stop_status": "CONTINUE",
+            "max_rel_noise": float(max_rel_noise),
+            "use_merge": bool(use_merge),
+            "eval_shapes": [dict(s) for s in eval_shapes] if eval_shapes else [],
+            "heldout_shapes": [dict(s) for s in heldout_shapes] if heldout_shapes else [],
+            "pareto_frontier": {
+                "per_instance": {},
+                "pareto_ids": [],
+                "noisy_ids": [],
+                "merge_pairs": [],
+            },
             "bench_harness_code": plan["bench_harness_code"],
         }
         sess: OperatorOptSession = cls(state_path, state)
@@ -195,18 +213,42 @@ class OperatorOptSession:
         _strict_bool(explore_neighbors, "explore_neighbors")
         state: dict[str, Any] = self._checkpoint()
         added: list[dict[str, Any]] = []
+        merged_ids: list[str] = []
         pending: Pending = Pending(state)
         batch: tuning.Batch = pending.rank(size, preview)
         if explore_neighbors and batch.neighbor_slots:
             with use_config({"catalogs": {"tuning": {"default": state["tuning_policy"]}}}):
-                added = generate_neighbors(state, pending, batch.neighbor_slots)
+                slots_left: int = batch.neighbor_slots
+                if state.get("use_merge", False):
+                    merge_budget: int = (
+                        max(1, slots_left // 2) if slots_left > 1 else 1
+                    )
+                    merged: list[dict[str, Any]] = generate_merged_candidates(
+                        state, pending, merge_budget
+                    )
+                    if merged:
+                        state["candidates"] = dict(state["candidates"])
+                        state["seen_signatures"] = list(state["seen_signatures"])
+                        for candidate in merged:
+                            pending.candidates.append(pending.bind(candidate))
+                            state["candidates"][candidate["candidate_id"]] = candidate
+                            state["seen_signatures"].append(candidate["config_signature"])
+                            merged_ids.append(candidate["candidate_id"])
+                        added.extend(merged)
+                        slots_left -= len(merged)
+                if slots_left > 0:
+                    nbrs: list[dict[str, Any]] = generate_neighbors(
+                        state, pending, slots_left
+                    )
+                    if nbrs:
+                        state["candidates"] = dict(state["candidates"])
+                        state["seen_signatures"] = list(state["seen_signatures"])
+                        for candidate in nbrs:
+                            pending.candidates.append(pending.bind(candidate))
+                            state["candidates"][candidate["candidate_id"]] = candidate
+                            state["seen_signatures"].append(candidate["config_signature"])
+                        added.extend(nbrs)
         if added:
-            state["candidates"] = dict(state["candidates"])
-            state["seen_signatures"] = list(state["seen_signatures"])
-            for candidate in added:
-                pending.candidates.append(pending.bind(candidate))
-                state["candidates"][candidate["candidate_id"]] = candidate
-                state["seen_signatures"].append(candidate["config_signature"])
             batch = pending.rank(size, preview)
         if added or "session_id" not in self.state:
             self._commit(state)
@@ -225,6 +267,7 @@ class OperatorOptSession:
             "calibration": state["calibration"],
             "proposed_candidates": picked,
             "explored_neighbor_ids": [c["candidate_id"] for c in added],
+            "merged_candidate_ids": merged_ids,
             "n_pending_total": batch.pending,
             "bench_harness_code": state["bench_harness_code"],
         }
@@ -242,6 +285,9 @@ class OperatorOptSession:
         ncu_csv: str | None = None,
         error_report: Mapping[str, Any] | None = None,
         bench_report: Mapping[str, Any] | None = None,
+        instance_us: Mapping[str, float] | None = None,
+        ci_half_width_us: float | None = None,
+        heldout_us: Mapping[str, float] | None = None,
     ) -> dict[str, Any]:
         cid: str = str(candidate_id).strip()
         if cid not in self.state["candidates"]:
@@ -259,6 +305,9 @@ class OperatorOptSession:
             "ncu_csv": ncu_csv,
             "error_report": error_report,
             "bench_report": bench_report,
+            "instance_us": instance_us,
+            "ci_half_width_us": ci_half_width_us,
+            "heldout_us": heldout_us,
         }
         receipt: dict[str, Any] = self._observe([row], legacy_id=cid)["receipts"][0]
         trial: dict[str, Any] = self.state["trials"][receipt["round"] - 1]
@@ -266,10 +315,12 @@ class OperatorOptSession:
             "kind": "operator_autoopt_trial_result",
             "trial": trial,
             "promoted": receipt["promoted"],
+            "noisy_skip": receipt["noisy_skip"],
             "best_candidate_id": self.state["best_candidate_id"],
             "best_measured_us": self.state["best_measured_us"],
             "best_efficiency": self.state["best_efficiency"],
             "calibration": self.state["calibration"],
+            "pareto_frontier": self.state.get("pareto_frontier"),
             "spawned_candidate_id": receipt["spawned_candidate_id"],
             "mutation_changes": trial["applied_changes"],
             "stop_status": self.state["stop_status"],
@@ -298,7 +349,14 @@ class OperatorOptSession:
                         "trial_key": key_fields(snapshot.keys[legacy_id]),
                     }
                 ]
-            rows: list[Measurement] = [Measurement.read(row) for row in observations]
+            heldout_names: frozenset[str] = frozenset(
+                str(s["name"]).strip()
+                for s in (state.get("heldout_shapes") or [])
+                if isinstance(s, Mapping) and isinstance(s.get("name"), str) and s["name"].strip()
+            )
+            rows: list[Measurement] = [
+                Measurement.read(row, heldout_names=heldout_names) for row in observations
+            ]
             return self._commit_batch(state, snapshot, rows)
 
     def _commit_batch(
@@ -334,7 +392,18 @@ class OperatorOptSession:
                 passed = passed and not mutations[cid].parity_failed
             else:
                 blocked = False  # The session validates candidate and revision together.
-            batch.append(tuning.Observation(row.key, row.measured_us, passed, blocked, row.identity()))
+            batch.append(
+                tuning.Observation(
+                    row.key,
+                    row.measured_us,
+                    passed,
+                    blocked,
+                    row.identity(),
+                    sorted(row.instance_us.items()),
+                    row.ci_half_width_us,
+                    float(row.max_abs_diff or 0.0),
+                )
+            )
 
         decisions: list[tuning.Receipt] = snapshot.session.observe(batch)
         accepted: int = sum(not d.replayed for d in decisions)
@@ -360,6 +429,9 @@ class OperatorOptSession:
                 best_efficiency=progress.efficiency,
                 stop_status=progress.stop.name,
                 calibration=calibration_report(snapshot.session.calibration()),
+                pareto_frontier=frontier_report(
+                    snapshot.session.frontier(), snapshot.session.merge_pairs()
+                ),
             )
             self._commit(state)
         return {
@@ -371,6 +443,7 @@ class OperatorOptSession:
                     "trial_key": key_fields(row.key),
                     "round": decision.round,
                     "promoted": decision.promoted,
+                    "noisy_skip": decision.noisy_skip,
                     "replayed": decision.replayed,
                     "stop_status": decision.stop.name,
                     "spawned_candidate_id": state["trials"][decision.round - 1].get("spawned_candidate_id"),
@@ -394,9 +467,15 @@ class OperatorOptSession:
             status="measured",
             measured_us=row.measured_us,
             parity_passed=item.parity_passed,
+            noisy_skip=bool(decision.noisy_skip),
         )
+        if row.instance_us:
+            cand["instance_us"] = dict(row.instance_us)
+        if row.heldout_us:
+            cand["heldout_us"] = dict(row.heldout_us)
         state["candidates"][cid] = cand
         cand_feats: tuple[float, float, float, float] | None = _extract_physical_features(cand)
+        is_noisy: bool = bool(decision.noisy_skip)
         trial_entry: dict[str, Any] = {
             "round": decision.round,
             "candidate_id": cid,
@@ -406,18 +485,25 @@ class OperatorOptSession:
             "measured_us": row.measured_us,
             "parity_passed": item.parity_passed,
             "ptx_blocked": item.ptx_blocked,
+            "noisy_skip": is_noisy,
             "max_abs_diff": row.max_abs_diff,
             "promoted": decision.promoted,
-            "mutation_verdict": mut["verdict"],
-            "applied_changes": mut["applied_changes"],
+            "mutation_verdict": "NOISY_SKIP" if is_noisy else mut["verdict"],
+            "applied_changes": [] if is_noisy else mut["applied_changes"],
         }
+        if row.instance_us:
+            trial_entry["instance_us"] = dict(row.instance_us)
+        if row.heldout_us:
+            trial_entry["heldout_us"] = dict(row.heldout_us)
+        if row.ci_half_width_us > 0.0:
+            trial_entry["ci_half_width_us"] = row.ci_half_width_us
         if cand_feats is not None:
             _attach_physical_features(trial_entry, *cand_feats)
         state["trials"].append(trial_entry)
 
-        # Spawn concrete next-round mutated candidate if novel and not stopping
+        # Spawn concrete next-round mutated candidate if novel, non-noisy, and not stopping
         spawned_id: str | None = None
-        if decision.stop == tuning.Stop.CONTINUE and mut["applied_changes"]:
+        if not is_noisy and decision.stop == tuning.Stop.CONTINUE and mut["applied_changes"]:
             sig: str = str(mut["config_signature"])
             if sig not in state["seen_signatures"]:
                 state["seen_signatures"].append(sig)
@@ -482,6 +568,13 @@ class OperatorOptSession:
             else None,
             "best_efficiency": float(self.state["best_efficiency"]),
             "calibration": self.state["calibration"],
+            "pareto_frontier": self.state.get("pareto_frontier")
+            or {
+                "per_instance": {},
+                "pareto_ids": [],
+                "noisy_ids": [],
+                "merge_pairs": [],
+            },
             "n_candidates_total": len(self.state["candidates"]),
             "n_candidates_pending": sum(
                 1 for c in self.state["candidates"].values() if c.get("status") == "pending"
@@ -490,6 +583,86 @@ class OperatorOptSession:
             "accuracy_pareto_summary": self.state.get("accuracy_pareto_summary"),
             "winning_config": best_cand.get("config") if best_cand else None,
             "winning_code_available": bool(best_cand and best_cand.get("code")),
+        }
+
+    def export_dispatch_table(
+        self, *, min_specialization_gain: float = 0.02
+    ) -> dict[str, Any]:
+        """Export per-instance Pareto routes, specializing only when gain clears noise & margin."""
+        frontier: Mapping[str, Any] = self.state.get("pareto_frontier") or {}
+        per_inst: Mapping[str, Any] = frontier.get("per_instance") or {}
+        cands: Mapping[str, Any] = self.state.get("candidates") or {}
+        trials_by_cid: dict[str, Mapping[str, Any]] = {
+            str(t["candidate_id"]): t for t in self.state.get("trials") or []
+        }
+        global_id: str | None = self.state.get("best_candidate_id")
+        global_row: Mapping[str, Any] = cands.get(global_id) or {} if global_id else {}
+        global_inst: Mapping[str, Any] = global_row.get("instance_us") or {}
+
+        routes: dict[str, Any] = {}
+        for inst, info in sorted(per_inst.items()):
+            sp_cid: str = str(info["candidate_id"])
+            sp_us: float = float(info["best_us"])
+            chosen_cid: str = sp_cid
+            chosen_us: float = sp_us
+            specialized: bool = True
+            gain_pct: float = 0.0
+            if global_id and sp_cid != global_id and inst in global_inst:
+                gb_us: float = float(global_inst[inst])
+                sp_trial: Mapping[str, Any] = trials_by_cid.get(sp_cid) or {}
+                sp_gm: float = float(sp_trial.get("measured_us") or 0.0)
+                sp_ci_hw: float = float(sp_trial.get("ci_half_width_us") or 0.0)
+                rel_ci: float = (sp_ci_hw / sp_gm) if (sp_gm > 0.0 and sp_ci_hw > 0.0) else 0.0
+                gain_frac: float = (gb_us - sp_us) / max(gb_us, 1e-9)
+                clears_margin: bool = gain_frac >= max(0.0, float(min_specialization_gain))
+                clears_ci: bool = (rel_ci <= 0.0) or (sp_us * (1.0 + rel_ci) < gb_us)
+                if clears_margin and clears_ci:
+                    gain_pct = round(gain_frac * 100.0, 2)
+                else:
+                    chosen_cid = global_id
+                    chosen_us = gb_us
+                    specialized = False
+            elif global_id and sp_cid == global_id:
+                specialized = False
+            row: Mapping[str, Any] = cands.get(chosen_cid) or {}
+            routes[inst] = {
+                "candidate_id": chosen_cid,
+                "best_us": chosen_us,
+                "specialized": specialized,
+                "gain_vs_global_pct": gain_pct,
+                "backend": row.get("backend"),
+                "launch_mode": row.get("launch_mode"),
+                "config": row.get("config"),
+            }
+        if not routes and global_id:
+            routes["default"] = {
+                "candidate_id": global_id,
+                "best_us": float(self.state["best_measured_us"]),
+                "specialized": False,
+                "gain_vs_global_pct": 0.0,
+                "backend": global_row.get("backend"),
+                "launch_mode": global_row.get("launch_mode"),
+                "config": global_row.get("config"),
+            }
+        fallback_route: dict[str, Any] | None = (
+            {
+                "candidate_id": global_id,
+                "best_us": float(self.state["best_measured_us"]),
+                "backend": global_row.get("backend"),
+                "launch_mode": global_row.get("launch_mode"),
+                "config": global_row.get("config"),
+            }
+            if global_id and self.state.get("best_measured_us") is not None
+            else None
+        )
+        return {
+            "kind": "operator_autoopt_dispatch_table",
+            "gpu": self.state["gpu"],
+            "dtype": self.state["dtype"],
+            "min_specialization_gain": float(min_specialization_gain),
+            "routes": routes,
+            "fallback": fallback_route,
+            "heldout_shapes": list(self.state.get("heldout_shapes") or []),
         }
 
     def export_winner(self, out_path: str | Path) -> dict[str, Any]:

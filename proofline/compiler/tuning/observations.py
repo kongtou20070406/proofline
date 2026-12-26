@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -43,6 +43,21 @@ def _key(row: Mapping[str, Any]) -> tuning.TrialKey:
     return tuning.TrialKey(key["session_id"], key["candidate_id"], key["revision"])
 
 
+def _parse_timing_map(raw: Any, field_name: str) -> dict[str, float]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{field_name} must be a mapping of instance name -> positive latency_us")
+    out: dict[str, float] = {}
+    for key, val in raw.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(f"{field_name} keys must be nonempty strings")
+        out[key.strip()] = strict_float(
+            val, f"{field_name}[{key!r}]", min_val=0.0, exclusive_min=True
+        )
+    return out
+
+
 @dataclass(frozen=True, slots=True)
 class Measurement:
     key: tuning.TrialKey
@@ -50,9 +65,17 @@ class Measurement:
     parity_passed: bool
     max_abs_diff: float | None
     evidence: dict[str, Any]
+    instance_us: dict[str, float]
+    ci_half_width_us: float
+    heldout_us: dict[str, float]
 
     @classmethod
-    def read(cls, row: Mapping[str, Any]) -> Measurement:
+    def read(
+        cls,
+        row: Mapping[str, Any],
+        *,
+        heldout_names: frozenset[str] = frozenset(),
+    ) -> Measurement:
         if not isinstance(row, Mapping):
             raise TypeError("Expected a mapping per observation")
         key: tuning.TrialKey = _key(row)
@@ -63,6 +86,26 @@ class Measurement:
         diff: Any = row.get("max_abs_diff")
         if diff is not None:
             diff = strict_float(diff, "max_abs_diff", min_val=0.0)
+        ci_raw: Any = row.get("ci_half_width_us")
+        ci_half_width: float = (
+            strict_float(ci_raw, "ci_half_width_us", min_val=0.0)
+            if ci_raw is not None
+            else 0.0
+        )
+        raw_inst: dict[str, float] = _parse_timing_map(
+            row.get("instance_us"), "instance_us"
+        )
+        heldout: dict[str, float] = _parse_timing_map(
+            row.get("heldout_us"), "heldout_us"
+        )
+        # Enforce strict held-out isolation: any held-out shape reported inside
+        # instance_us is quarantined into heldout_us and never enters tuning Pareto.
+        inst: dict[str, float] = {}
+        for k, v in raw_inst.items():
+            if k in heldout_names:
+                heldout.setdefault(k, v)
+            else:
+                inst[k] = v
         evidence: dict[str, Any] = {}
         for name in (
             "ptx_source",
@@ -82,10 +125,21 @@ class Measurement:
             elif not isinstance(field, str):
                 raise ValueError(f"{name} must be a string")
             evidence[name] = field
-        return cls(key, measured, passed, diff, evidence)
+        return cls(key, measured, passed, diff, evidence, inst, ci_half_width, heldout)
 
     def identity(self) -> str:
-        return _digest((self.parity_passed, self.max_abs_diff, self.evidence))
+        if not self.instance_us and self.ci_half_width_us == 0.0 and not self.heldout_us:
+            return _digest((self.parity_passed, self.max_abs_diff, self.evidence))
+        return _digest(
+            (
+                self.parity_passed,
+                self.max_abs_diff,
+                self.evidence,
+                sorted(self.instance_us.items()),
+                self.ci_half_width_us,
+                sorted(self.heldout_us.items()),
+            )
+        )
 
 
 class _Catalog:
@@ -113,7 +167,8 @@ class _Catalog:
             (self.domain, row.get("backend"), row.get("config"), row.get("code"))
         )
         self.keys[cid] = tuning.TrialKey(self.session_id, cid, revision)
-        return tuning.Candidate(cid, revision, estimate, features)
+        parent_id: str = str(row.get("parent_id") or "")
+        return tuning.Candidate(cid, revision, estimate, features, parent_id)
 
 
 class Pending(_Catalog):
@@ -170,6 +225,12 @@ class Snapshot(_Catalog):
                 row["parity_passed"],
                 bool(row.get("ptx_blocked", False)),
                 row.get("evidence_id", ""),
+                sorted(
+                    (str(k), float(v))
+                    for k, v in (row.get("instance_us") or {}).items()
+                ),
+                float(row.get("ci_half_width_us") or 0.0),
+                float(row.get("max_abs_diff") or 0.0),
             )
             for row in state["trials"]
         ]
@@ -182,7 +243,34 @@ class Snapshot(_Catalog):
             MultiFactorCalibrator()._options(),
             candidates,
             observations,
+            float(state.get("max_rel_noise", 0.10)),
         )
+
+
+def frontier_report(
+    frontier: tuning.Frontier, pairs: Sequence[tuning.MergePair]
+) -> dict[str, Any]:
+    return {
+        "per_instance": {
+            item.instance: {
+                "candidate_id": item.candidate_id,
+                "best_us": item.best_us,
+            }
+            for item in frontier.per_instance
+        },
+        "pareto_ids": list(frontier.pareto_ids),
+        "noisy_ids": list(frontier.noisy_ids),
+        "merge_pairs": [
+            {
+                "left_id": pair.left_id,
+                "right_id": pair.right_id,
+                "ancestor_id": pair.ancestor_id,
+                "left_wins": list(pair.left_wins),
+                "right_wins": list(pair.right_wins),
+            }
+            for pair in pairs
+        ],
+    }
 
 
 def calibration_report(fit: tuning.Calibration) -> dict[str, Any]:
