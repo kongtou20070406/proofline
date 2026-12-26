@@ -416,6 +416,10 @@ class _Editor:
                     + f"{self.prefix}cse_input({reuse.operand})",
                 )
             return
+        ce: patterns.ChunkedCE | None = patterns.cross_entropy_linear(node, self.owner)
+        if ce is not None:
+            self.chunked_ce(node, ce)
+            return
         outer: tuple[str, ast.expr] | None = patterns.one_input(node, self.owner)
         if outer and isinstance(
             _pl_member(self.model, outer[0]), nn.modules.batchnorm._BatchNorm
@@ -453,6 +457,129 @@ class _Editor:
                         f"{self.prefix}fold({x}, {self.owner}.{inner[0]}, {self.owner}.{outer[0]})",
                         f"{self.prefix}can_fold({x}, {self.member(inner[0])}, {self.member(outer[0])})",
                     )
+
+    def chunked_ce(
+        self,
+        first: ast.expr | ast.stmt,
+        ce: patterns.ChunkedCE,
+        *,
+        last: ast.stmt | None = None,
+        return_stmt: bool = False,
+        assign_target: str = "",
+    ) -> None:
+        is_module: bool = ce.linear_kind == "module"
+        obj: object = _pl_member(self.model, ce.head_member)
+        if is_module:
+            if type(obj) is not nn.Linear:
+                return
+            weight = obj.weight
+        else:
+            if not isinstance(obj, torch.Tensor) or obj.ndim != 2:
+                return
+            weight = obj
+        vocab: int = int(weight.shape[0])
+        if ce.vocab_literal is not None and ce.vocab_literal != vocab:
+            self.record(
+                first,
+                "chunked_linear_ce",
+                "reshape target width does not match linear output vocab size",
+                last=last,
+                vocab=vocab,
+            )
+            return
+        x_shape: tuple[int, ...] = self.shapes.get(ce.x_name, ())
+        tokens: int = math.prod(x_shape[:-1]) if len(x_shape) >= 2 else 0
+        logits_bytes: int = tokens * vocab * 4
+        if self.mode != "training":
+            self.record(
+                first,
+                "chunked_linear_ce",
+                "chunked linear cross-entropy targets training activation memory",
+                last=last,
+                vocab=vocab,
+            )
+            return
+        if self.semantics == "exact":
+            self.record(
+                first,
+                "chunked_linear_ce",
+                "chunked accumulation changes reduction order under exact semantics",
+                last=last,
+                vocab=vocab,
+            )
+            return
+        if vocab < 4096 and logits_bytes < 32 * 1024 * 1024:
+            self.record(
+                first,
+                "chunked_linear_ce",
+                "logits buffer is below the chunking memory threshold",
+                last=last,
+                vocab=vocab,
+                logits_bytes=logits_bytes,
+            )
+            return
+        chunk_size: int = max(256, min(2048, (32 * 1024 * 1024) // max(vocab * 4, 1)))
+        chunk_bytes: int = min(tokens or chunk_size, chunk_size) * vocab * 4
+        record: dict[str, Any] = self.record(
+            first,
+            "chunked_linear_ce",
+            "chunked linear + cross-entropy avoids materializing the full (N, V) logits buffer",
+            last=last,
+            vocab=vocab,
+            chunk_size=chunk_size,
+            logits_bytes_before=logits_bytes,
+            logits_bytes_after=chunk_bytes,
+            head=ce.head_member,
+        )
+        checks: list[str] = [
+            f"{ce.ce_func} is {self.prefix}torch.nn.functional.cross_entropy"
+        ]
+        if not is_module:
+            checks.append(
+                f"{ce.linear_func} is {self.prefix}torch.nn.functional.linear"
+            )
+        require_2d: bool = not ce.flattened_2d
+        checks.append(
+            f"{self.prefix}can_chunk_ce({ce.x_name}, {self.member(ce.head_member)}, "
+            f"{ce.target_name}, {is_module!r}, {require_2d!r}, {ce.target_flattened!r}, {ce.target_used_view!r})"
+        )
+        if ce.vocab_literal is not None:
+            w_expr = (
+                f"{self.owner}.{ce.head_member}.out_features"
+                if is_module
+                else f"{self.owner}.{ce.head_member}.shape[0]"
+            )
+            checks.append(f"{w_expr} == {ce.vocab_literal!r}")
+        guard: str = " and ".join(checks)
+        call: str = (
+            f"{self.prefix}chunked_ce({ce.x_name}, {self.owner}.{ce.head_member}, "
+            f"{ce.target_name}, {is_module!r}, {ce.ignore_index!r}, {ce.reduction!r}, {chunk_size!r})"
+        )
+        if isinstance(first, ast.expr):
+            self.conditional(first, record, call, guard)
+            return
+        span: tuple[int, int] = self.span(first, last)
+        indent: str = self.code[self.lines[first.lineno - 1] : span[0]].decode()
+        assert last and last.end_lineno
+        suffix: bytes = self.code[span[1] : self.lines[last.end_lineno]].lstrip()
+        if (
+            indent.strip()
+            or suffix.startswith(b";")
+            or b";" in self.code[span[0] : span[1]]
+        ):
+            record["reason"] = "inline suite retained"
+            return
+        nl: str = self.newline
+        original: str = self.code[slice(*span)].decode()
+        unit: str = "\t" if indent.endswith("\t") else "    "
+        fallback: str = textwrap.indent(indent + original, unit)
+        head_stmt: str = (
+            f"return {call}" if return_stmt else f"{assign_target} = {call}"
+        )
+        text: str = (
+            f"if {guard}:{nl}{indent}{unit}{head_stmt}{nl}{indent}else:{nl}{fallback}"
+        )
+        self.edits.append(_Edit(span, text, record))
 
     def projection(self, node: ast.expr) -> _Projection | None:
         call: tuple[str, ast.expr] | None = patterns.one_input(node, self.owner)
@@ -551,11 +678,19 @@ class _Editor:
         self.edits.append(_Edit(span, text, record))
 
     def block(self, body: list[ast.stmt]) -> None:
+        inlined_ce_lines: tuple[int, int] | None = None
         if not self.captures_locals:
             expanded: ast.expr | None = patterns.inline_return(body, self.uses)
             if expanded is not None:
+                before_records: int = len(self.records)
                 self.suites.add(expanded)
                 self.expression(expanded)
+                if any(
+                    r["kind"] == "chunked_linear_ce"
+                    for r in self.records[before_records:]
+                ):
+                    assert expanded.end_lineno is not None
+                    inlined_ce_lines = (expanded.lineno, expanded.end_lineno)
         group: list[tuple[ast.Assign, _Projection, str]] = []
 
         def flush() -> None:
@@ -568,7 +703,7 @@ class _Editor:
                 )
             group.clear()
 
-        for statement in body:
+        for idx, statement in enumerate(body):
             if (
                 not isinstance(statement, (ast.Return, ast.Assign, ast.AnnAssign))
                 or statement.value is None
@@ -576,6 +711,50 @@ class _Editor:
                 flush()
                 continue
             value: ast.expr = statement.value
+            # Detect adjacent 2-statement LM head + CE where logits is dead after CE:
+            #   logits = self.lm_head(x)
+            #   return/loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1))
+            if (
+                not self.captures_locals
+                and idx + 1 < len(body)
+                and isinstance(statement, ast.Assign)
+                and len(statement.targets) == 1
+                and not (
+                    inlined_ce_lines is not None
+                    and inlined_ce_lines[0] <= statement.lineno
+                    and (body[idx + 1].end_lineno or 0) <= inlined_ce_lines[1]
+                )
+            ):
+                logits_var: str = patterns.name(statement.targets[0])
+                proj_info = (
+                    patterns.linear_projection(value, self.owner)
+                    if logits_var
+                    else None
+                )
+                nxt = body[idx + 1]
+                if (
+                    proj_info is not None
+                    and isinstance(nxt, (ast.Return, ast.Assign))
+                    and nxt.value is not None
+                ):
+                    ce_pair = patterns.cross_entropy_linear(
+                        nxt.value, self.owner, logits_alias=(logits_var, proj_info)
+                    )
+                    if ce_pair is not None and not any(
+                        use.lineno < statement.lineno or use.lineno > nxt.lineno
+                        for use in self.uses.get(logits_var, ())
+                    ):
+                        if isinstance(nxt, ast.Return):
+                            self.chunked_ce(
+                                statement, ce_pair, last=nxt, return_stmt=True
+                            )
+                        elif len(nxt.targets) == 1 and patterns.name(nxt.targets[0]):
+                            self.chunked_ce(
+                                statement,
+                                ce_pair,
+                                last=nxt,
+                                assign_target=patterns.name(nxt.targets[0]),
+                            )
             self.expression(value)
             if isinstance(value, ast.Tuple) and len(value.elts) >= 2:
                 parts: list[_Projection] = [

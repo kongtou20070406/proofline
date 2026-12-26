@@ -1,3 +1,4 @@
+#include "../../src/kernels/emit_rotary.hpp"
 #include "../../src/kernels/emission_internal.hpp"
 #include "../../src/kernels/emit_library.hpp"
 
@@ -419,9 +420,9 @@ triton_autograd_vjp() {
     assert(supports_autograd(rms));
     assert(supports_autograd(ln));
     assert(supports_autograd(sm));
+    assert(supports_autograd(bcast));
     assert(!supports_autograd(gemm));
     assert(!supports_autograd(approx));
-    assert(!supports_autograd(bcast));
 
     const std::string sg_code = emit_autograd_launcher(swiglu, "swiglu");
     assert(sg_code.contains("def _fwd_kernel_swiglu("));
@@ -431,6 +432,72 @@ triton_autograd_vjp() {
     assert(sg_code.contains("_sig_2 = tl.sigmoid(v0)"));
     assert(sg_code.contains("grad_out.contiguous()"));
     assert(!sg_code.contains("atomic_add"));
+
+    // Broadcast-input VJP: emits _span, FP32 scratch, exact host reduction, zero atomics
+    const std::string bcast_code = emit_autograd_launcher(bcast, "bc");
+    assert(bcast_code.contains("def _span("));
+    assert(bcast_code.contains("((offsets // span_1) % n_1)"));
+    assert(bcast_code.contains("dx1_full = torch.empty((size,)"));
+    assert(bcast_code.contains("dx1_full.view(size // (n_1 * span_1), n_1, span_1).sum(dim=(0, 2))"));
+    assert(!bcast_code.contains("atomic_add"));
+
+    // Pure-identity pointwise (x + y): zero backward kernel, zero saved tensors, zero-copy dy
+    const KernelProgram pure_add{KernelFamily::Pointwise, 2, {{Op::Add, {0, 1}}}};
+    const std::string add_code = emit_autograd_launcher(pure_add, "padd");
+    assert(!add_code.contains("def _bwd_kernel_padd("));
+    assert(!add_code.contains("ctx.save_for_backward("));
+    assert(add_code.contains("dx0 = dy if need_0 else None"));
+    assert(add_code.contains("dx1 = dy if need_1 else None"));
+
+    // Fern-R erasure-combine: x0 + sigmoid(lam) * ht + sigmoid(g) * (a_t + y_ffn)
+    // x0 is zero-copy identity (never saved/loaded/stored); a_t & y_ffn share ONE dx buffer!
+    const KernelProgram erasure_full{
+        KernelFamily::Pointwise,
+        6,
+        {
+            {Op::Sigmoid, {1}},       // v6 = sigmoid(lam)
+            {Op::Mul, {6, 2}},        // v7 = v6 * ht
+            {Op::Add, {0, 7}},        // v8 = x0 + v7
+            {Op::Sigmoid, {3}},       // v9 = sigmoid(g)
+            {Op::Add, {4, 5}},        // v10 = a_t + y_ffn
+            {Op::Mul, {9, 10}},       // v11 = v9 * v10
+            {Op::Add, {8, 11}},       // v12 = v8 + v11
+        }
+    };
+    const std::string er_code = emit_autograd_launcher(erasure_full, "er");
+    assert(er_code.contains("dx0 = dy if need_0 else None"));
+    assert(er_code.contains("need_grp_4: bool = need_4 or need_5"));
+    assert(er_code.contains("dx4 = dx_buf_4 if need_4 else None"));
+    assert(er_code.contains("dx5 = dx_buf_4 if need_5 else None"));
+    assert(!er_code.contains("NEED_0"));
+    assert(!er_code.contains("NEED_5"));
+    assert(er_code.contains("ctx.save_for_backward(x1, x2, x3, x4, x5)"));
+
+    // Rotary forward + backward autograd (both LAYOUT and RotaryAxes direct)
+    const KernelProgram rope{
+        KernelFamily::Pointwise,
+        4,
+        {
+            {Op::Mul, {0, 2}},
+            {Op::Mul, {1, 3}},
+            {Op::Mul, {0, 3}},
+            {Op::Mul, {1, 2}},
+            {Op::Sub, {4, 5}},
+            {Op::Add, {6, 7}},
+        }
+    };
+    const std::string rope_prep = rotary_autograd_launcher(rope, "rp", false);
+    assert(rope_prep.contains("def _fwd_rotary_rp("));
+    assert(rope_prep.contains("def _bwd_rotary_rp("));
+    assert(rope_prep.contains("class _RotaryAutograd_rp(torch.autograd.Function):"));
+    assert(rope_prep.contains("s0 = x0 if (x2.requires_grad or x3.requires_grad) else None"));
+    assert(rope_prep.contains("LOAD_0: tl.constexpr"));
+    assert(!rope_prep.contains("atomic_add"));
+    RotaryAxes axes{4, {{{{0, 0}, {1, 1}, {2, 2}, {3, 3}}, {{0, 0}, {1, 1}, {2, 2}, {3, 3}}, {{1, 1}, {3, 3}}, {{1, 1}, {3, 3}}}}};
+    const std::string rope_direct = rotary_autograd_launcher(rope, "rd", true, axes);
+    assert(rope_direct.contains("DIMS: tl.constexpr, STEPS: tl.constexpr"));
+    assert(rope_direct.contains("ctx.dims = dims"));
+    assert(!rope_direct.contains("_Layout"));
 
     const std::string rms_code = emit_autograd_launcher(rms_dyn, "rmsd", true);
     assert(rms_code.contains("SAVE_STATS: tl.constexpr"));

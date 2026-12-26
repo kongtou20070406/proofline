@@ -557,6 +557,274 @@ def test_source_optimize_training_triton(tmp_dir: Path):
     assert any(k.startswith("triton_interpreter:autograd:") for k in row["counts"]), row
 
 
+def test_broadcast_identity_and_shared_grad():
+    torch.manual_seed(77)
+    # 1. Broadcast VJP: (B, S, 1) * (B, S, D), (1, H, 1, 1), (D,), 0-D scalar
+    h = torch.randn(4, 12, 16)
+    r0 = torch.randn(4, 12, 1)
+    _check_parity(
+        "bcast_bs1_mul",
+        emission.KernelProgram("pointwise", 2, [("mul", [0, 1], None)], broadcast_inputs=[1]),
+        lambda a, b: a * b,
+        [h, r0],
+        atol=2e-5,
+    )
+    # Detached broadcast operand -> zero scratch & zero reduction
+    _check_parity(
+        "bcast_bs1_detached",
+        emission.KernelProgram("pointwise", 2, [("mul", [0, 1], None)], broadcast_inputs=[1]),
+        lambda a, b: a * b,
+        [h, r0],
+        req_mask=(True, False),
+        atol=2e-5,
+    )
+    q = torch.randn(2, 4, 8, 12)
+    scales = torch.randn(1, 4, 1, 1)
+    _check_parity(
+        "bcast_1h11",
+        emission.KernelProgram("pointwise", 2, [("mul", [0, 1], None)], broadcast_inputs=[1]),
+        lambda a, b: a * b,
+        [q, scales],
+        atol=2e-5,
+    )
+    bias_d = torch.randn(16)
+    _check_parity(
+        "bcast_bias_identity",
+        emission.KernelProgram("pointwise", 2, [("add", [0, 1], None)], broadcast_inputs=[1]),
+        lambda a, b: a + b,
+        [h, bias_d],
+        atol=2e-5,
+    )
+    scalar_0d = torch.tensor(0.35)
+    _check_parity(
+        "bcast_scalar_0d",
+        emission.KernelProgram("pointwise", 2, [("mul", [0, 1], None)], broadcast_inputs=[1]),
+        lambda a, b: a * b,
+        [h, scalar_0d],
+        atol=2e-5,
+    )
+    # Broadcast prefix + RMSNorm
+    w_rms = torch.randn(16)
+    _check_parity(
+        "bcast_prefix_rmsnorm",
+        emission.KernelProgram(
+            "rmsnorm", 3, [("add", [0, 1], None)], epsilon=1e-5, bias=True, broadcast_inputs=[1]
+        ),
+        lambda a, b, wt: F.rms_norm(a + b, (a.shape[-1],), wt, 1e-5),
+        [h, bias_d, w_rms],
+        block=32,
+        atol=3e-5,
+    )
+    # Finite-difference gradcheck on broadcast VJP
+    bc_prog = emission.KernelProgram(
+        "pointwise", 3, [("sigmoid", [1], None), ("mul", [0, 3], None), ("add", [4, 2], None)],
+        broadcast_inputs=[1, 2],
+    )
+    bc_launch, _ = _exec_launcher(bc_prog, "gc_bcast")
+    assert torch.autograd.gradcheck(
+        lambda a, s, b: bc_launch((a, s, b), 64, 4),
+        (
+            torch.randn(2, 4, 6, requires_grad=True),
+            torch.randn(2, 4, 1, requires_grad=True),
+            torch.randn(6, requires_grad=True),
+        ),
+        eps=1e-3,
+        atol=2e-2,
+        rtol=2e-2,
+        check_undefined_grad=False,
+    )
+
+    # 2. Pure identity pointwise (x + y): zero _bwd_kernel, zero saved tensors, true zero-copy even for expanded grad_out
+    add_prog = emission.KernelProgram("pointwise", 2, [("add", [0, 1], None)])
+    add_launch, add_src = _exec_launcher(add_prog, "id_add")
+    assert "def _bwd_kernel_id_add(" not in add_src
+    assert "ctx.save_for_backward(" not in add_src
+    assert "grad_out.contiguous()" not in add_src
+    _check_parity("id_add", add_prog, lambda a, b: a + b, [h, torch.randn_like(h)])
+    _check_parity(
+        "id_add_expanded_grad",
+        add_prog,
+        lambda a, b: a + b,
+        [h, torch.randn_like(h)],
+        grad_out=torch.tensor(1.0).expand_as(h),
+    )
+
+    # P1-5: saved_tensors_hooks re-striding MUST NOT corrupt Broadcast VJP backward!
+    bc_mul_prog = emission.KernelProgram("pointwise", 2, [("mul", [0, 1], None)], broadcast_inputs=[1])
+    bc_mul_launch, _ = _exec_launcher(bc_mul_prog, "bc_restride")
+    xa = torch.randn(2, 3, 4, requires_grad=True)
+    xb = torch.randn(3, 4, requires_grad=True)
+    xa_ref = xa.detach().clone().requires_grad_(True)
+    xb_ref = xb.detach().clone().requires_grad_(True)
+    g_rs = torch.randn(2, 3, 4)
+
+    def _restride_pack(t: torch.Tensor) -> torch.Tensor:
+        if t.ndim >= 2:
+            return t.detach().transpose(-2, -1).contiguous().transpose(-2, -1)
+        return t.detach()
+
+    with torch.autograd.graph.saved_tensors_hooks(_restride_pack, lambda t: t):
+        y_rs = bc_mul_launch((xa, xb), 64, 4)
+    y_rs.backward(g_rs)
+    (xa_ref * xb_ref).backward(g_rs)
+    torch.testing.assert_close(xa.grad, xa_ref.grad, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(xb.grad, xb_ref.grad, atol=1e-5, rtol=1e-5)
+
+    # 3. Fern-R erasure-combine: x0 + sigmoid(lam)*ht + sigmoid(g)*(a_t + y_ffn)
+    er_prog = emission.KernelProgram(
+        "pointwise",
+        6,
+        [
+            ("sigmoid", [1], None),
+            ("mul", [6, 2], None),
+            ("add", [0, 7], None),
+            ("sigmoid", [3], None),
+            ("add", [4, 5], None),
+            ("mul", [9, 10], None),
+            ("add", [8, 11], None),
+        ],
+    )
+    _, er_src = _exec_launcher(er_prog, "fernr_er")
+    assert "dx0 = dy if need_0 else None" in er_src
+    assert "need_grp_4: bool = need_4 or need_5" in er_src
+    assert "NEED_0" not in er_src and "NEED_5" not in er_src
+    xs = [torch.randn(4, 12, 16) for _ in range(6)]
+    _check_parity(
+        "fernr_er",
+        er_prog,
+        lambda x0, lam, ht, g, at, yf: x0 + torch.sigmoid(lam) * ht + torch.sigmoid(g) * (at + yf),
+        xs,
+        atol=2e-5,
+    )
+    # Partial grad on shared group: need_4=False, need_5=True
+    _check_parity(
+        "fernr_er_partial_grp",
+        er_prog,
+        lambda x0, lam, ht, g, at, yf: x0 + torch.sigmoid(lam) * ht + torch.sigmoid(g) * (at + yf),
+        xs,
+        req_mask=(True, False, True, True, False, True),
+        atol=2e-5,
+    )
+
+
+def test_source_optimize_training_rotary(tmp_dir: Path):
+    for dispatch in ("multiversion", "static"):
+        proj = tmp_dir / f"rope_{dispatch}"
+        proj.mkdir()
+        rope_path = proj / "rope.py"
+        rope_path.write_text(
+            "import torch\n"
+            "class RotaryBlock(torch.nn.Module):\n"
+            "    def forward(self, q, k, cos, sin):\n"
+            "        qr, qi = q.reshape(q.shape[:-1] + (-1, 2)).unbind(-1)\n"
+            "        kr, ki = k.reshape(k.shape[:-1] + (-1, 2)).unbind(-1)\n"
+            "        qre = qr * cos - qi * sin\n"
+            "        qim = qr * sin + qi * cos\n"
+            "        kre = kr * cos - ki * sin\n"
+            "        kim = kr * sin + ki * cos\n"
+            "        qo = torch.stack([qre, qim], dim=-1).flatten(3)\n"
+            "        ko = torch.stack([kre, kim], dim=-1).flatten(3)\n"
+            "        return qo, ko\n",
+            encoding="utf-8",
+        )
+        shapes = {
+            "q": {"shape": [2, 12, 4, 16], "dtype": "fp32"},
+            "k": {"shape": [2, 12, 2, 16], "dtype": "fp32"},
+            "cos": {"shape": [1, 12, 1, 8], "dtype": "fp32"},
+            "sin": {"shape": [1, 12, 1, 8], "dtype": "fp32"},
+        }
+        out_dir = tmp_dir / f"rope_out_{dispatch}"
+        rep = compile_files(
+            rope_path,
+            project_root=proj,
+            stage="optimize",
+            entry="RotaryBlock",
+            inputs=shapes,
+            training=True,
+            backend="triton",
+            dispatch=dispatch,
+            semantics="numerical",
+            instrument_dispatch=True,
+            emit_source=out_dir,
+        )
+        cuts = [d for d in rep["deployment"]["decisions"] if d["rule"] == "gpu_rotary"]
+        assert [c["selected"] for c in cuts] == ["triton.rotary"] * 2, rep["deployment"]
+
+        spec_ref = importlib.util.spec_from_file_location(f"rope_ref_{dispatch}", rope_path)
+        assert spec_ref and spec_ref.loader
+        ref_mod = importlib.util.module_from_spec(spec_ref)
+        spec_ref.loader.exec_module(ref_mod)
+
+        spec_opt = importlib.util.spec_from_file_location(f"rope_opt_{dispatch}", out_dir / "rope.py")
+        assert spec_opt and spec_opt.loader
+        opt_mod = importlib.util.module_from_spec(spec_opt)
+        spec_opt.loader.exec_module(opt_mod)
+        gpu_helper = getattr(opt_mod, "_proofline_gpu")
+
+        ref_m = ref_mod.RotaryBlock().train()
+        opt_m = opt_mod.RotaryBlock().train()
+
+        for diff_freq in (False, True):
+            torch.manual_seed(303 + int(diff_freq))
+            q0 = torch.randn(2, 12, 4, 16)
+            k0 = torch.randn(2, 12, 2, 16)
+            ang = torch.randn(1, 12, 1, 8)
+            c0, s0 = ang.cos(), ang.sin()
+
+            q_r = q0.clone().requires_grad_(True)
+            k_r = k0.clone().requires_grad_(True)
+            c_r = c0.clone().requires_grad_(diff_freq)
+            s_r = s0.clone().requires_grad_(diff_freq)
+            q_o = q0.clone().requires_grad_(True)
+            k_o = k0.clone().requires_grad_(True)
+            c_o = c0.clone().requires_grad_(diff_freq)
+            s_o = s0.clone().requires_grad_(diff_freq)
+
+            qo_r, ko_r = ref_m(q_r, k_r, c_r, s_r)
+            qo_o, ko_o = opt_m(q_o, k_o, c_o, s_o)
+            torch.testing.assert_close(qo_o, qo_r, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(ko_o, ko_r, atol=1e-5, rtol=1e-5)
+
+            gq, gk = torch.randn_like(qo_r), torch.randn_like(ko_r)
+            (qo_r * gq).sum().add((ko_r * gk).sum()).backward()
+            (qo_o * gq).sum().add((ko_o * gk).sum()).backward()
+            torch.testing.assert_close(q_o.grad, q_r.grad, atol=2e-5, rtol=2e-5)
+            torch.testing.assert_close(k_o.grad, k_r.grad, atol=2e-5, rtol=2e-5)
+            if diff_freq:
+                torch.testing.assert_close(c_o.grad, c_r.grad, atol=5e-5, rtol=5e-5)
+                torch.testing.assert_close(s_o.grad, s_r.grad, atol=5e-5, rtol=5e-5)
+            else:
+                assert c_o.grad is None and s_o.grad is None
+
+        # P1-5: saved_tensors_hooks making unpacked strided qr/qi contiguous must NEVER read OOB!
+        q_h = q0.clone().requires_grad_(True)
+        k_h = k0.clone().requires_grad_(True)
+        c_h = c0.clone().requires_grad_(True)
+        s_h = s0.clone().requires_grad_(True)
+        q_hr = q0.clone().requires_grad_(True)
+        k_hr = k0.clone().requires_grad_(True)
+        c_hr = c0.clone().requires_grad_(True)
+        s_hr = s0.clone().requires_grad_(True)
+        with torch.autograd.graph.saved_tensors_hooks(
+            lambda t: t.detach().contiguous(), lambda t: t
+        ):
+            qo_h, ko_h = opt_m(q_h, k_h, c_h, s_h)
+        qo_hr, ko_hr = ref_m(q_hr, k_hr, c_hr, s_hr)
+        gq_h, gk_h = torch.randn_like(qo_hr), torch.randn_like(ko_hr)
+        (qo_h * gq_h).sum().add((ko_h * gk_h).sum()).backward()
+        (qo_hr * gq_h).sum().add((ko_hr * gk_h).sum()).backward()
+        torch.testing.assert_close(q_h.grad, q_hr.grad, atol=2e-5, rtol=2e-5)
+        torch.testing.assert_close(k_h.grad, k_hr.grad, atol=2e-5, rtol=2e-5)
+        torch.testing.assert_close(c_h.grad, c_hr.grad, atol=5e-5, rtol=5e-5)
+        torch.testing.assert_close(s_h.grad, s_hr.grad, atol=5e-5, rtol=5e-5)
+
+        stats = gpu_helper.proofline_dispatch_stats()
+        assert len(stats) == 2
+        for row in stats.values():
+            assert "reference:grad" not in row["counts"], row
+            assert any(k.startswith("triton_interpreter:autograd:") for k in row["counts"]), row
+
+
 if __name__ == "__main__":
     root = Path(sys.argv[1])
     test_all_pointwise_ops()
@@ -564,6 +832,8 @@ if __name__ == "__main__":
     test_finite_difference_gradcheck()
     test_lower_regions_training_ffn(root)
     test_source_optimize_training_triton(root)
+    test_broadcast_identity_and_shared_grad()
+    test_source_optimize_training_rotary(root)
     print("ALL_AUTOGRAD_INTERPRET_TESTS_PASSED")
 '''
 
@@ -589,9 +859,9 @@ def test_supports_autograd_native_contract() -> None:
     assert emission.supports_autograd(rms)
     assert emission.supports_autograd(ln)
     assert emission.supports_autograd(sm)
+    assert emission.supports_autograd(bcast)
     assert not emission.supports_autograd(gemm)
     assert not emission.supports_autograd(approx)
-    assert not emission.supports_autograd(bcast)
 
     src = emission.emit_autograd_launcher(swiglu, "sg")
     assert "class _Autograd_sg(torch.autograd.Function):" in src
