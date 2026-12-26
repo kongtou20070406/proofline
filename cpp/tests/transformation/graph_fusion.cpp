@@ -599,6 +599,78 @@ private_shape(fusion::Options settings) {
     }));
 }
 
+void
+sfu_approx_planning() {
+    const std::vector<Term> body{op(0, "argument"), op(1, "sigmoid", {0})};
+    // Exact and algebraic semantics must never admit SFU approximations.
+    for (Policy policy : {Policy::Exact, Policy::Algebraic}) {
+        fusion::Options strict;
+        strict.numerics = policy;
+        assert(plan(body, {1}, strict).empty());
+    }
+
+    // Numerical semantics admits single-op sigmoid with both exact fuse and
+    // zero-SFU Estrin fuse_sfu_fma, but untimed cuts never pick approx blindly.
+    {
+        fusion::Options untimed;
+        untimed.numerics = Policy::Numerical;
+        const auto choices = plan(body, {1}, untimed);
+        assert(choices.size() == 1);
+        const auto& choice = choices.front();
+        const auto approx =
+            std::ranges::find(choice.alternatives, fusion::Strategy::FuseApprox, &fusion::Candidate::strategy);
+        assert(approx != choice.alternatives.end());
+        assert(approx->launches.front().kernel.program.approx_sfu);
+        const machine::Target unpriced;
+        const auto decision = fusion::assess(choice, unpriced, choice.id);
+        assert(decision.variants.at(decision.selected).name != "fuse_sfu_fma");
+    }
+
+    // Memory-bound target: removing SFU ops cannot beat HBM wall -> keep original.
+    {
+        machine::Target mem_bound;
+        mem_bound.peak_flops = 1e14;
+        mem_bound.scalar_flops = 1e14;
+        mem_bound.sfu_flops = 1e15;
+        mem_bound.bandwidth = 5e11;
+        mem_bound.launch_us = 2.;
+        mem_bound.sms = 64;
+        fusion::Options opts;
+        opts.target = &mem_bound;
+        opts.numerics = Policy::Numerical;
+        const auto choices = plan(body, {1}, opts);
+        assert(choices.size() == 1);
+        const auto decision = fusion::assess(choices.front(), mem_bound, choices.front().id);
+        assert(decision.selected == 0);
+    }
+
+    // SFU-bound target: dropping sfu_ops to zero strictly reduces latency and
+    // causes the unified physical planner to select fuse_sfu_fma automatically.
+    {
+        machine::Target sfu_bound;
+        sfu_bound.peak_flops = 1e14;
+        sfu_bound.scalar_flops = 1e14;
+        sfu_bound.sfu_flops = 1e10;
+        sfu_bound.bandwidth = 1e13;
+        sfu_bound.launch_us = 2.;
+        sfu_bound.sms = 64;
+        fusion::Options opts;
+        opts.target = &sfu_bound;
+        opts.numerics = Policy::Numerical;
+        const auto choices = plan(body, {1}, opts);
+        assert(choices.size() == 1);
+        const auto& choice = choices.front();
+        const auto approx =
+            std::ranges::find(choice.alternatives, fusion::Strategy::FuseApprox, &fusion::Candidate::strategy);
+        assert(approx != choice.alternatives.end());
+        assert(choice.original && choice.original->sfu_ops > 0.);
+        assert(approx->cost && approx->cost->sfu_ops == 0.);
+        assert(approx->cost->us < choice.original->us);
+        const auto decision = fusion::assess(choice, sfu_bound, choice.id);
+        assert(decision.variants.at(decision.selected).name == "fuse_sfu_fma");
+    }
+}
+
 } // namespace
 
 int
@@ -622,4 +694,5 @@ main() {
     private_shape(settings);
     arithmetic_domains(settings);
     library_provider(settings);
+    sfu_approx_planning();
 }

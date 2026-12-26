@@ -128,6 +128,8 @@ name(Strategy strategy) {
     switch (strategy) {
     case Strategy::Fuse:
         return "fuse";
+    case Strategy::FuseApprox:
+        return "fuse_sfu_fma";
     case Strategy::Materialize:
         return "materialize";
     case Strategy::Recompute:
@@ -912,14 +914,24 @@ public:
                 if (auto choice = tile(root, program))
                     result.push_back(std::move(*choice));
             }
-            if (providers.library
-                || count(program) > 1
-                || program.program.family == KernelFamily::LayerNorm
-                || program.program.family == KernelFamily::RmsNorm) {
+            const bool fusion_choice = providers.library
+                                       || count(program) > 1
+                                       || program.program.family == KernelFamily::LayerNorm
+                                       || program.program.family == KernelFamily::RmsNorm;
+            const bool sfu_approx = options_.numerics == rewrites::Numerics::Numerical
+                                    && providers.generated
+                                    && kernels::has_sfu_approx_ops(program.program);
+            if (fusion_choice || sfu_approx) {
                 Choice choice{root, program.members};
                 const bool projection = providers.library == Strategy::NamedLibrary;
                 if (providers.generated) {
-                    add(choice, Strategy::Fuse, {{root, program}});
+                    if (fusion_choice)
+                        add(choice, Strategy::Fuse, {{root, program}});
+                    if (sfu_approx) {
+                        Kernel approx = program;
+                        approx.program.approx_sfu = true;
+                        add(choice, Strategy::FuseApprox, {{root, std::move(approx)}});
+                    }
                     if (!projection && program.program.family == KernelFamily::Gemm)
                         add_prepared(choice, {root, program});
                 }
@@ -989,6 +1001,13 @@ plan(const tensor_ir::Function& function, const Options& query) {
                        }))
                     candidate.structural_adjustment =
                         -std::max(0., structural_gain(choice, candidate));
+        // Never select a numerical SFU approximation structurally without
+        // timing evidence showing an SFU wall win (or an explicit pin).
+        for (Candidate& candidate : choice.alternatives)
+            if (candidate.strategy == Strategy::FuseApprox
+                && (!candidate.cost || !candidate.cost->us))
+                candidate.structural_adjustment =
+                    -std::max(0.25, structural_gain(choice, candidate));
         choice.id = function.symbol + ":gpu:" + std::to_string(choice.root) + ":";
         if (choice.pattern && !projection) {
             choice.id += choice.pattern->op;

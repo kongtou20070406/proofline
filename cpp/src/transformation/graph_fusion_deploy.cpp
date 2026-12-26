@@ -33,6 +33,8 @@ description(gpu::Strategy strategy) {
     switch (strategy) {
     case gpu::Strategy::Fuse:
         return "Fuse the tensor subgraph into one GPU launch";
+    case gpu::Strategy::FuseApprox:
+        return "Offload SFU activations to zero-SFU Estrin FP32 FMA polynomials";
     case gpu::Strategy::Materialize:
         return "Materialize a shared tensor between fused consumers";
     case gpu::Strategy::Recompute:
@@ -71,6 +73,12 @@ profile_rule(const gpu::Choice& choice, const semantics::Computation& computatio
                 for (Id input : launch.kernel.inputs)
                     if (const auto* port = computation.state(input); port && port->implicit)
                         return "gpu_linear";
+    if (choice.topology == gpu::Topology::Fusion
+        && !choice.alternatives.empty()
+        && std::ranges::all_of(choice.alternatives, [](const gpu::Candidate& c) {
+               return c.strategy == gpu::Strategy::FuseApprox;
+           }))
+        return "gpu_sfu_approx";
     return choice.topology == gpu::Topology::Fusion ? "gpu_fusion" : "gpu_tile";
 }
 
@@ -85,6 +93,8 @@ profile_strategy(std::string_view rule, gpu::Strategy strategy) {
             return "linear_tile";
         if (strategy == gpu::Strategy::Fuse)
             return "linear_epilogue";
+        if (strategy == gpu::Strategy::FuseApprox)
+            return "linear_epilogue_sfu_fma";
     }
     return gpu::name(strategy);
 }

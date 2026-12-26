@@ -489,6 +489,10 @@ configure_target(
         supplied("scalar_flops")
             ? measurement(profile["scalar_flops"], "scalar_flops")
             : positive_rate(target.scalar_flops, {"F_fp32", "F"});
+    target.sfu_flops =
+        supplied("sfu_flops")
+            ? measurement(profile["sfu_flops"], "sfu_flops")
+            : positive_rate(target.sfu_flops, {"F_sfu"});
     if (supplied("format_rates")) {
         // Both the editable mapping and serialized [format, rate] pairs
         // carry the same override table.

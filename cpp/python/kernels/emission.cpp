@@ -20,7 +20,8 @@ make_program(
     bool bias,
     std::vector<std::size_t> broadcast,
     std::vector<std::size_t> normalized_shape,
-    bool weight
+    bool weight,
+    bool approx_sfu
 ) {
     KernelProgram kernel{
         parse_family(family),
@@ -31,7 +32,9 @@ make_program(
         bias,
         std::move(broadcast),
         std::move(normalized_shape),
-        weight
+        weight,
+        {},
+        approx_sfu
     };
     kernel.program.reserve(program.size());
     for (const auto& [name, inputs, literal] : program)
@@ -57,7 +60,8 @@ bind_emission(py::module_& module) {
             py::arg("bias") = false,
             py::arg("broadcast_inputs") = std::vector<std::size_t>{},
             py::arg("normalized_shape") = std::vector<std::size_t>{},
-            py::arg("weight") = false
+            py::arg("weight") = false,
+            py::arg("approx_sfu") = false
         )
         .def(
             "spec",

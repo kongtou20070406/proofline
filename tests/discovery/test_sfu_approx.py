@@ -220,6 +220,20 @@ def test_tight_budget_returns_real_misses_without_exceeding_degree_cap() -> None
         assert not p["meets_eps"] and p["max_abs_err"] > 1e-12
     closest = min(result["plans"], key=lambda p: p["max_abs_err"])
     assert result["best_gpu"] == result["best_npu"] == closest
+    assert result["recommended_gpu"] is None and result["recommended_npu"] is None
+
+
+@pytest.mark.parametrize("fn", ["exp", "exp2", "gelu", "silu", "sigmoid", "tanh", "ln", "atan", "rsqrt"])
+def test_all_nine_builtins_pass_1e3_across_all_three_families(fn: str) -> None:
+    report = sfu.synthesize_scalar_approx(fn, max_abs_err=1e-3, cert_grid_n=1024)
+    assert report["recommended_gpu"] is not None and report["recommended_gpu"]["meets_eps"]
+    assert report["recommended_npu"] is not None and report["recommended_npu"]["meets_eps"]
+    for fam in sfu.APPROX_FAMILIES:
+        plan = report["best_by_family"][fam]
+        assert plan["meets_eps"], f"{fn}/{fam} missed 1e-3: {plan['max_abs_err']}"
+        assert plan["max_abs_err"] <= 1e-3
+        if fam != "estrin_poly":
+            assert plan["pole_margin"] >= 0.05
 
 
 def test_exp_does_not_substitute_another_family_for_a_varpro_miss() -> None:
@@ -274,6 +288,9 @@ def test_roofline_uses_execution_cost_and_keeps_accuracy_separate(peak: float, b
     assert rows["fast_exp2_sfu"]["binding"] == binding
     assert rows["fast_exp2_sfu"]["provenance"] == "ASSUMED_BASELINE_ERROR"
     assert not any(row["meets_eps"] for row in rows.values())
+    assert report["admissible_methods"] == []
+    assert report["recommended_method"] is None
+    assert report["recommended_speedup_vs_fast_sfu"] == 1.0
     assert "removes" not in report["regime_note"]
     assert rows["estrin_poly"]["t_sfu_us"] == 0
     assert rows["pade_1div"]["t_sfu_us"] == pytest.approx(1024e6 / peak)

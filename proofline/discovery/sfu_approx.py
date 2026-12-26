@@ -1008,14 +1008,35 @@ def _varpro_pf_solve(
     ys: list[float],
     poles: list[float],
     min_b: float,
+    *,
+    allow_right: bool = False,
+    min_margin: float | None = None,
 ) -> tuple[float, float, list[float], float] | None:
-    """Inner regularized linear least squares for C + sum_i A_i / (u + B_i) given poles B_i >= min_b."""
+    """Inner regularized linear least squares for C + sum_i A_i / (u + B_i).
+
+    When ``allow_right`` is False (default), enforces left-side poles
+    ``B_i >= min_b`` with ``u + B_i > 0``. When True, allows poles on either
+    side strictly outside ``[min(us), max(us)]`` with ``|u + B_i| >= min_margin``
+    and no zero-crossing on the interval.
+    """
     n = len(poles)
     if not poles or not us or len(us) != len(ys):
         return None
     u_min = min(us)
-    if any(not math.isfinite(b) or b < min_b or u_min + b <= 0 for b in poles):
-        return None
+    u_max = max(us)
+    if allow_right:
+        pad = 0.05 if min_margin is None else min_margin
+        for b in poles:
+            if not math.isfinite(b):
+                return None
+            lo_d, hi_d = u_min + b, u_max + b
+            if (lo_d <= 0.0 <= hi_d) or min(abs(lo_d), abs(hi_d)) < pad:
+                return None
+        margin = min(min(abs(u_min + b), abs(u_max + b)) for b in poles)
+    else:
+        if any(not math.isfinite(b) or b < min_b or u_min + b <= 0 for b in poles):
+            return None
+        margin = u_min + min(poles)
     # Keep distinct poles to prevent singular Cauchy columns.
     sp = sorted(poles)
     for i in range(n - 1):
@@ -1031,7 +1052,6 @@ def _varpro_pf_solve(
         abs(c0 + math.fsum(a / (u + b) for a, b in zip(residues, poles)) - y)
         for u, y in zip(us, ys)
     )
-    margin = u_min + min(poles)
     return max_err, c0, residues, margin
 
 
@@ -1065,69 +1085,101 @@ def _synthesize_partial_fraction_varpro(
 
     span = max(u_hi - u_lo, 1e-3)
     pole_pad = max(0.15, 0.08 * span)
-    min_b = -u_lo + pole_pad  # guarantees u + B_i >= pole_pad > 0 for all u in [u_lo, u_hi]
+    min_b = -u_lo + pole_pad  # left poles: u + B_i >= pole_pad > 0
+    max_b = -u_hi - pole_pad  # right poles: u + B_i <= -pole_pad < 0
     best_plan: ApproxPlan | None = None
 
+    def _decode(zs: list[float], signs: list[int]) -> list[float]:
+        return [
+            (min_b + math.exp(z)) if s > 0 else (max_b - math.exp(z))
+            for z, s in zip(zs, signs)
+        ]
+
     for n_terms in range(2, min(max_degree, 6) + 1):
+        side_configs: list[list[int]] = [[1] * n_terms]
+        if sym == "none":
+            side_configs.append([-1] * n_terms)
+            if n_terms >= 3:
+                n_left = n_terms // 2
+                side_configs.append([1] * n_left + [-1] * (n_terms - n_left))
+
         # Multi-start geometric pole spacing strictly outside the domain.
-        for scale_mult in (0.35, 1.0, 2.5):
-            poles = [
-                min_b + scale_mult * span * ((2.6**k - 1.0) / max(1.0, 2.6**n_terms - 1.0) + 0.05 * k)
-                for k in range(n_terms)
-            ]
-            # B_i = min_b + exp(z_i). The first seed has z = log(1e-3).
-            # The bounded sweep count limits displacement without clipping
-            # either search direction to a value above that seed.
-            zs = [math.log(max(b - min_b, 1e-3)) for b in poles]
-            cur = _varpro_pf_solve(us, ys, [min_b + math.exp(z) for z in zs], min_b)
-            if cur is None:
-                continue
-            step = 0.6
-            for _ in range(18):
-                improved = False
-                for idx in range(n_terms):
-                    for delta in (-step, step):
-                        cand_z = zs[:]
-                        cand_z[idx] += delta
-                        cand_p = [min_b + math.exp(z) for z in cand_z]
-                        trial = _varpro_pf_solve(us, ys, cand_p, min_b)
-                        if trial is not None and trial[0] < cur[0] * 0.999:
-                            zs = cand_z
-                            cur = trial
-                            improved = True
+        for signs in side_configs:
+            allow_right = any(s < 0 for s in signs)
+            for scale_mult in (0.35, 1.0, 2.5):
+                left_k, right_k = 0, 0
+                n_left = sum(1 for s in signs if s > 0)
+                n_right = n_terms - n_left
+                zs: list[float] = []
+                for s in signs:
+                    if s > 0:
+                        k, tot = left_k, max(1, n_left)
+                        left_k += 1
+                    else:
+                        k, tot = right_k, max(1, n_right)
+                        right_k += 1
+                    off = scale_mult * span * ((2.6**k - 1.0) / max(1.0, 2.6**tot - 1.0) + 0.05 * k)
+                    zs.append(math.log(max(off, 1e-3)))
+                cur = _varpro_pf_solve(
+                    us, ys, _decode(zs, signs), min_b,
+                    allow_right=allow_right, min_margin=0.05,
+                )
+                if cur is None:
+                    continue
+                step = 0.6
+                for _ in range(18):
+                    improved = False
+                    for idx in range(n_terms):
+                        for delta in (-step, step):
+                            cand_z = zs[:]
+                            cand_z[idx] += delta
+                            trial = _varpro_pf_solve(
+                                us, ys, _decode(cand_z, signs), min_b,
+                                allow_right=allow_right, min_margin=0.05,
+                            )
+                            if trial is not None and trial[0] < cur[0] * 0.999:
+                                zs = cand_z
+                                cur = trial
+                                improved = True
+                                break
+                    if not improved:
+                        step *= 0.55
+                        if step < 0.03:
                             break
-                if not improved:
-                    step *= 0.55
-                    if step < 0.03:
-                        break
-            cur_poles = [min_b + math.exp(z) for z in zs]
-            # Cancellation can reverse the ranking after FP32 quantization.
-            # Replay every refined start before choosing a winner.
-            _, c0, residues, _ = cur
-            p32 = tuple(_f32(b) for b in cur_poles)
-            r32 = tuple(_f32(a) for a in residues)
-            c32 = _f32(c0)
-            # Re-check FP32 denominator margin strictly positive.
-            margin32 = min(_f32(u + b) for u in (u_lo, u_hi) for b in p32)
-            if margin32 <= 0.01 or len(set(p32)) != n_terms:
-                continue
-            # The half-x product can run in parallel with the division tree.
-            extra_depth = extra_fma - int(sym == "x_half_plus_odd")
-            cand = ApproxPlan(
-                function=name, family="partial_fraction_varpro", domain=domain, tail_clamp=clamp,
-                symmetry=sym, degree_p=0, degree_q=n_terms, num_terms=n_terms,
-                center=0.0, scale=1.0, knot=None, coeffs_p=(), coeffs_p2=(),
-                center2=0.0, scale2=1.0, coeffs_q=(), poles=p32, residues=r32, constant=c32,
-                max_abs_err=math.inf, max_rel_err=math.inf, rms_err=math.inf, worst_x=0.0,
-                pole_margin=float(margin32), fma_ops=2 * n_terms + extra_fma, sfu_ops=n_terms,
-                dep_depth=2 + math.ceil(math.log2(n_terms + 1)) + extra_depth,
-                meets_eps=False, cert_grid_n=cert_grid_n,
-            )
-            cert = _certify_plan(cand, ref, max_abs_err, cert_grid_n)
-            if best_plan is None or cert.max_abs_err < best_plan.max_abs_err:
-                best_plan = cert
-        if best_plan is not None and best_plan.meets_eps:
-            return best_plan
+                cur_poles = _decode(zs, signs)
+                # Cancellation can reverse the ranking after FP32 quantization.
+                # Replay every refined start before choosing a winner.
+                _, c0, residues, _ = cur
+                p32 = tuple(_f32(b) for b in cur_poles)
+                r32 = tuple(_f32(a) for a in residues)
+                c32 = _f32(c0)
+                # Re-check FP32 denominator strictly singularity-free across [u_lo, u_hi].
+                if len(set(p32)) != n_terms:
+                    continue
+                if any(_f32(u_lo + b) <= 0.0 <= _f32(u_hi + b) for b in p32):
+                    continue
+                margin32 = min(
+                    min(abs(_f32(u_lo + b)), abs(_f32(u_hi + b))) for b in p32
+                )
+                if margin32 < 0.05:
+                    continue
+                # The half-x product can run in parallel with the division tree.
+                extra_depth = extra_fma - int(sym == "x_half_plus_odd")
+                cand = ApproxPlan(
+                    function=name, family="partial_fraction_varpro", domain=domain, tail_clamp=clamp,
+                    symmetry=sym, degree_p=0, degree_q=n_terms, num_terms=n_terms,
+                    center=0.0, scale=1.0, knot=None, coeffs_p=(), coeffs_p2=(),
+                    center2=0.0, scale2=1.0, coeffs_q=(), poles=p32, residues=r32, constant=c32,
+                    max_abs_err=math.inf, max_rel_err=math.inf, rms_err=math.inf, worst_x=0.0,
+                    pole_margin=float(margin32), fma_ops=2 * n_terms + extra_fma, sfu_ops=n_terms,
+                    dep_depth=2 + math.ceil(math.log2(n_terms + 1)) + extra_depth,
+                    meets_eps=False, cert_grid_n=cert_grid_n,
+                )
+                cert = _certify_plan(cand, ref, max_abs_err, cert_grid_n)
+                if best_plan is None or cert.max_abs_err < best_plan.max_abs_err:
+                    best_plan = cert
+            if best_plan is not None and best_plan.meets_eps:
+                return best_plan
     return best_plan
 
 
@@ -1185,6 +1237,9 @@ def synthesize_scalar_approx(
 
     best_gpu = min(plans, key=_gpu_rank)
     best_npu = min(plans, key=_npu_rank)
+    feasible = [p for p in plans if p.meets_eps]
+    recommended_gpu = min(feasible, key=_gpu_rank).to_dict() if feasible else None
+    recommended_npu = min(feasible, key=_npu_rank).to_dict() if feasible else None
     return {
         "kind": "scalar_approx_synthesis",
         "function": name,
@@ -1194,6 +1249,8 @@ def synthesize_scalar_approx(
         "best_by_family": best_by_family,
         "best_gpu": best_gpu.to_dict(),
         "best_npu": best_npu.to_dict(),
+        "recommended_gpu": recommended_gpu,
+        "recommended_npu": recommended_npu,
     }
 
 
@@ -1295,10 +1352,22 @@ def compare_scalar_approx_on_gpu(
         r["speedup_vs_libm"] = round(base_libm["t_total_us"] / r["t_total_us"], 4)
         r["speedup_vs_fast_sfu"] = round(base_fast["t_total_us"] / r["t_total_us"], 4)
 
+    admissible = [r for r in rows if r["meets_eps"]]
+    rec_row = min(admissible, key=lambda r: (r["t_total_us"], r["max_abs_err"])) if admissible else None
+    rec_speedup_fast = (
+        round(base_fast["t_total_us"] / rec_row["t_total_us"], 4)
+        if rec_row is not None and rec_row["t_total_us"] < base_fast["t_total_us"]
+        else 1.0
+    )
+
     estrin_row = next((r for r in rows if r["method"] == "estrin_poly"), None)
     pf_row = next((r for r in rows if r["method"] == "partial_fraction_varpro"), None)
     notes: list[str] = []
-    if base_libm["binding"] == "memory":
+    if rec_row is None:
+        notes.append(
+            "No candidate satisfies target_max_abs_err; keep original execution path."
+        )
+    elif base_libm["binding"] == "memory":
         notes.append(
             "HBM memory-bound baseline. Removing SFU work cannot lower the memory floor."
         )
@@ -1326,6 +1395,9 @@ def compare_scalar_approx_on_gpu(
         "ops_per_elem": k_ops,
         "bytes_per_elem": int(bytes_per_elem),
         "target_max_abs_err": float(max_abs_err),
+        "admissible_methods": [r["method"] for r in admissible],
+        "recommended_method": rec_row["method"] if rec_row is not None else None,
+        "recommended_speedup_vs_fast_sfu": rec_speedup_fast,
         "rows": rows,
         "regime_note": " ".join(notes),
         "synthesis": synth,
