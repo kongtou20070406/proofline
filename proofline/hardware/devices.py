@@ -182,10 +182,50 @@ class GPU:
 
         tiers_out: list[MemoryTier] = []
         on_chip = self.sm_onchip_bytes()
+        onchip_name = (
+            "core_onchip"
+            if self.vendor == "apple"
+            else "aicore_ub_l1"
+            if self.vendor == "huawei"
+            else "vmem"
+            if self.vendor == "google"
+            else "tpc_local"
+            if self.vendor == "habana"
+            else "sm_onchip"
+        )
+        shared_name = (
+            "l2_slc"
+            if self.vendor == "apple"
+            else "shared_sram"
+            if self.vendor in ("google", "habana")
+            else "l2"
+        )
+        shared_lat = (
+            45e-9
+            if self.vendor == "apple"
+            else 50e-9
+            if self.vendor == "google"
+            else 65e-9
+            if self.vendor == "habana"
+            else 70e-9
+            if self.vendor == "huawei"
+            else 120e-9
+        )
+        mem_lat = (
+            160e-9
+            if self.vendor == "apple"
+            else 220e-9
+            if self.vendor == "google"
+            else 260e-9
+            if self.vendor == "huawei"
+            else 270e-9
+            if self.vendor == "habana"
+            else 300e-9
+        )
         if on_chip > 0.0:
             tiers_out.append(
                 MemoryTier(
-                    level_name="core_onchip" if self.vendor == "apple" else "sm_onchip",
+                    level_name=onchip_name,
                     capacity_per_domain_bytes=on_chip,
                     bandwidth_bps=0.0,
                     num_domains=p_sm,
@@ -201,7 +241,7 @@ class GPU:
         if self.sram_bytes > 0.0:
             tiers_out.append(
                 MemoryTier(
-                    level_name="l2_slc" if self.vendor == "apple" else "l2",
+                    level_name=shared_name,
                     capacity_per_domain_bytes=float(self.sram_bytes),
                     bandwidth_bps=l2_bw,
                     num_domains=1,
@@ -210,7 +250,7 @@ class GPU:
                     persists_across_launches=True,
                     non_inclusive_storage=False,
                     tier_class="shared_cache",
-                    latency_s=45e-9 if self.vendor == "apple" else 120e-9,
+                    latency_s=shared_lat,
                     sub_ports_per_domain=p_sm,
                 )
             )
@@ -225,7 +265,7 @@ class GPU:
                 persists_across_launches=True,
                 non_inclusive_storage=False,
                 tier_class="main_memory",
-                latency_s=160e-9 if self.vendor == "apple" else 300e-9,
+                latency_s=mem_lat,
                 q_half_bytes=max(0.0, float(self.q_half_bytes)),
             )
         )

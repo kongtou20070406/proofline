@@ -78,6 +78,7 @@ EXPORTS: dict[str, tuple[str, ...]] = {
         "HornerPiece",
         "SFUApproximation",
         "TARGET_FUNCTIONS",
+        "compare_scalar_approx_on_accelerator",
         "compare_scalar_approx_on_gpu",
         "emit_triton_approx_expr",
         "eval_approx_scalar",

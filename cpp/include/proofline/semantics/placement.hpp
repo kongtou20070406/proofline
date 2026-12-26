@@ -66,6 +66,30 @@ same_device_domain(std::string_view a, std::string_view b) {
     return common_device(a, b).has_value();
 }
 
+// Known non-CUDA PyTorch/accelerator device prefixes recognized as concrete
+// placements distinct from host CPU and NVIDIA CUDA.
+[[nodiscard]] constexpr bool
+known_non_cuda_backend(std::string_view type) {
+    return type == "meta"
+           || type == "xpu"
+           || type == "mps"
+           || type == "hpu"
+           || type == "npu"
+           || type == "mlu"
+           || type == "musa"
+           || type == "tpu"
+           || type == "xla"
+           || type == "hip"
+           || type == "rocm"
+           || type == "vulkan"
+           || type == "mtia"
+           || type == "maia"
+           || type == "ipu"
+           || type == "dml"
+           || type == "sdaa"
+           || type == "privateuseone";
+}
+
 // Profiles historically store both device identifiers and marketing
 // labels in the same field. Only a known identifier constrains execution.
 [[nodiscard]] constexpr Placement
@@ -74,18 +98,7 @@ device_hint(std::string_view description) {
     if (place != Placement::Other)
         return place;
     const std::string_view type = description.substr(0, description.find(':'));
-    if (type == "meta"
-        || type == "xpu"
-        || type == "mps"
-        || type == "hpu"
-        || type == "xla"
-        || type == "hip"
-        || type == "rocm"
-        || type == "vulkan"
-        || type == "mtia"
-        || type == "maia"
-        || type == "ipu"
-        || type == "privateuseone")
+    if (known_non_cuda_backend(type))
         return Placement::Other;
     return Placement::Unspecified;
 }
