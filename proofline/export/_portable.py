@@ -332,7 +332,11 @@ def _pl_chunked_ce(
                         if need_h:
                             dh_chunks.append(dlogits_cast @ weight)
                         if need_w:
-                            part_w = (dlogits_cast.t() @ hc).float()
+                            part_w = (
+                                dlogits_cast.t().float() @ hc.float()
+                                if h.dtype in (_pl_torch.float16, _pl_torch.bfloat16)
+                                else dlogits_cast.t() @ hc
+                            )
                             dw_acc = part_w if dw_acc is None else dw_acc + part_w
                     dh = (
                         _pl_torch.cat(dh_chunks, dim=0).reshape(h.shape)

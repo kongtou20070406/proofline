@@ -744,19 +744,22 @@ def test_chunked_ce_regression_counterexamples() -> None:
     assert xd_c.grad.abs().item() > 1e-3
     torch.testing.assert_close(xd_c.grad, xd_r.grad, atol=1e-4, rtol=2e-2)
 
-    # FP32 & BF16 huge-magnitude mean reduction (1e36) must stay finite (matching pre-GEMM scaling)!
-    for dt_hi in (torch.float32, torch.bfloat16):
+    # FP32 & BF16 huge-magnitude mean reduction (1e36) must stay finite and execute _ChunkedLinearCEBackward!
+    for dt_hi, rtol_all in ((torch.float32, 1e-4), (torch.bfloat16, 2e-2)):
         x36 = torch.full((2048, 1), 1e36, dtype=dt_hi)
         t36 = torch.zeros(2048, dtype=torch.long)
         b36, c36, _ = _edit(body_fp16, x36, t36, semantics="numerical", mode="training")
         b36, c36 = b36.to(dt_hi), c36.to(dt_hi)
         c36.load_state_dict(b36.state_dict())
-        b36(x36, t36).backward()
-        c36(x36, t36).backward()
+        out_r36 = b36(x36, t36)
+        out_c36 = c36(x36, t36)
+        assert out_c36.grad_fn is not None and out_c36.grad_fn.__class__.__name__ == "_ChunkedLinearCEBackward"
+        out_r36.backward()
+        out_c36.backward()
         assert torch.isfinite(c36.lm_head.weight.grad).all()
-        torch.testing.assert_close(c36.lm_head.weight.grad[0], b36.lm_head.weight.grad[0], atol=0.0, rtol=1e-2)
+        torch.testing.assert_close(c36.lm_head.weight.grad, b36.lm_head.weight.grad, atol=0.0, rtol=rtol_all)
 
-    # BF16 3-chunk exact cancellation ([1024, 2048, -3072], mean): FP32-output dW GEMM avoids -2 drift!
+    # BF16 3-chunk exact cancellation ([1024, 2048, -3072], mean) for BOTH 1st-order & create_graph=True!
     xbf = torch.cat(
         [
             torch.full((2048, 1), 1024.0, dtype=torch.bfloat16),
@@ -769,6 +772,17 @@ def test_chunked_ce_regression_counterexamples() -> None:
     bbf, cbf, _ = _edit(body_fp16, xbf, tbf, semantics="numerical", mode="training")
     bbf, cbf = bbf.bfloat16(), cbf.bfloat16()
     cbf.load_state_dict(bbf.state_dict())
-    bbf(xbf, tbf).backward()
-    cbf(xbf, tbf).backward()
-    torch.testing.assert_close(cbf.lm_head.weight.grad[0], bbf.lm_head.weight.grad[0], atol=0.0, rtol=0.0)
+    out_rbf = bbf(xbf, tbf)
+    out_cbf = cbf(xbf, tbf)
+    assert out_cbf.grad_fn is not None and out_cbf.grad_fn.__class__.__name__ == "_ChunkedLinearCEBackward"
+    out_rbf.backward()
+    out_cbf.backward()
+    torch.testing.assert_close(cbf.lm_head.weight.grad, bbf.lm_head.weight.grad, atol=0.0, rtol=0.0)
+
+    # 2nd-order (create_graph=True) BF16 3-chunk cancellation must also produce exact 0 and finite 2nd grad!
+    out_cbf2 = cbf(xbf, tbf)
+    assert out_cbf2.grad_fn is not None and out_cbf2.grad_fn.__class__.__name__ == "_ChunkedLinearCEBackward"
+    g1_bf = torch.autograd.grad(out_cbf2, cbf.lm_head.weight, create_graph=True)[0]
+    torch.testing.assert_close(g1_bf, torch.zeros_like(g1_bf), atol=0.0, rtol=0.0)
+    g2_bf = torch.autograd.grad(g1_bf.pow(2).sum(), cbf.lm_head.weight)[0]
+    assert torch.isfinite(g2_bf).all()
