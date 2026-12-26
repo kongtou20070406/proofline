@@ -1,5 +1,6 @@
 #include "emission_internal.hpp"
 #include "scalar_expression.hpp"
+#include "sfu_approx_emit.hpp"
 
 #include <algorithm>
 
@@ -105,8 +106,19 @@ values(const KernelProgram& kernel, const std::string& indent, const Addressing&
     }
     std::size_t slot = kernel.input_count;
     for (const Instruction& ins : kernel.program) {
-        const std::string id = std::to_string(slot++);
-        const std::string expr = scalar_expression<Backend::Cuda>(ins);
+        const std::size_t idx = slot++;
+        const std::string id = std::to_string(idx);
+        const sfu_approx::Plan* approx =
+            kernel.approx_sfu ? sfu_approx::lookup(ins.op) : nullptr;
+        const std::string expr =
+            approx ? sfu_approx::emit_cuda(
+                         *approx,
+                         "v" + std::to_string(ins.inputs.at(0)),
+                         "_a" + id + "_",
+                         code,
+                         sep
+                     )
+                   : scalar_expression<Backend::Cuda>(ins);
         if (comparison(ins.op))
             code += "bool v" + id + " = " + expr + sep;
         else

@@ -63,6 +63,7 @@ struct FormatTargets::Cache {
                     .cache_bytes = source.cache_bytes,
                     .shared_bytes = source.shared_bytes,
                     .scalar_flops = source.scalar_flops,
+                    .sfu_flops = source.sfu_flops,
                     .sms = source.sms,
                     .element_bytes = rate.element_bytes,
                     .reuse = source.reuse,
@@ -125,6 +126,7 @@ from_profile(const resources::ResourceProfile& profile, std::string_view dtype, 
     target.cache_bandwidth = profile.cache_bandwidth();
     target.scalar_flops = device.channels.contains("F_fp32") ? device.channels.at("F_fp32")
                                                              : profile.peak_flops("fp32");
+    target.sfu_flops = profile.sfu_flops(0.125);
     target.sms = static_cast<std::size_t>(std::max(1., device.sms));
     target.element_bytes = static_cast<std::size_t>(std::ceil(profile.storage_bytes(format)));
     target.limits = arch.carveout.supported && device.register_file_bytes > 0 ? arch.limits(profile)
@@ -219,21 +221,23 @@ estimate(const Target& target, Cost demand) {
     const double rate = target.scalar_flops > 0 ? target.scalar_flops : target.peak_flops;
     if (!(rate > 0. && target.bandwidth > 0.))
         return demand;
+    const double sfu_s =
+        (demand.sfu_ops > 0. && target.sfu_flops > 0.) ? (demand.sfu_ops / target.sfu_flops) : 0.;
+    const double compute_s = std::max(demand.work / rate, sfu_s);
     if (!uses_ktier(target)) {
         const double active = std::clamp(demand.occupancy, std::numeric_limits<double>::min(), 1.);
-        const double execution =
-            std::max(demand.work / rate, demand.bytes / target.bandwidth) / active;
+        const double execution = std::max(compute_s, demand.bytes / target.bandwidth) / active;
         demand.us = target.launch_us * demand.launches + 1e6 * execution;
         return demand;
     }
-    if (demand.launches == 0 && demand.work <= 0. && demand.bytes <= 0.) {
+    if (demand.launches == 0 && demand.work <= 0. && demand.sfu_ops <= 0. && demand.bytes <= 0.) {
         demand.us = 0.;
         demand.log_sigma = 0.;
         demand.demand = calibration::ProgramDemand{};
         return demand;
     }
     const double active = std::clamp(demand.occupancy, std::numeric_limits<double>::min(), 1.);
-    const double t_compute_us = 1e6 * (demand.work / (rate * active));
+    const double t_compute_us = 1e6 * (compute_s / active);
     const double active_units = active * static_cast<double>(std::max<std::size_t>(1, target.sms));
     const auto hierarchy = resolved_hierarchy(target);
     const auto cal = resolved_calibration(target);
@@ -272,7 +276,12 @@ sequence(Cost first, const Cost& next) {
     // a forward tape stays live during the suffix's forward and backward.
     // Callers account for other tensor edges crossing the boundary.
     const auto empty_cost = [](const Cost& cost) {
-        return !cost.launches && !cost.bytes && !cost.work && !cost.us && !cost.setup_us;
+        return !cost.launches
+               && !cost.bytes
+               && !cost.work
+               && !cost.sfu_ops
+               && !cost.us
+               && !cost.setup_us;
     };
     const bool first_empty = empty_cost(first);
     const bool next_empty = empty_cost(next);
@@ -283,6 +292,7 @@ sequence(Cost first, const Cost& next) {
             && !cost.launches
             && !cost.bytes
             && !cost.work
+            && !cost.sfu_ops
             && !cost.us
             && !cost.setup_us)
             return cost.retained_bytes + cost.saved_activation_bytes.value_or(0.);
@@ -300,6 +310,7 @@ sequence(Cost first, const Cost& next) {
             first.saved_activation_bytes.value_or(0.) + *next.saved_activation_bytes;
     first.retained_bytes += next.retained_bytes;
     first.work += next.work;
+    first.sfu_ops += next.sfu_ops;
     first.bytes += next.bytes;
     first.scratch = std::max(first.scratch, next.scratch);
     first.us += next.us;

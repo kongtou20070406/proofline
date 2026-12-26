@@ -1,5 +1,6 @@
 #include "emission_internal.hpp"
 #include "scalar_expression.hpp"
+#include "sfu_approx_emit.hpp"
 
 #include <algorithm>
 
@@ -245,8 +246,15 @@ compute(const KernelProgram& kernel, Launch& launch, std::string_view indent = "
     std::size_t next = kernel.input_count;
     std::string result = "v0";
     for (const Instruction& instruction : kernel.program) {
-        result = slot(next++);
-        const std::string code = scalar_expression<Backend::Triton>(instruction, tanh);
+        const std::size_t idx = next++;
+        result = slot(idx);
+        const sfu_approx::Plan* approx =
+            kernel.approx_sfu ? sfu_approx::lookup(instruction.op) : nullptr;
+        const std::string code =
+            approx ? sfu_approx::emit_triton(
+                         *approx, slot(instruction.inputs.at(0)), "_a" + std::to_string(idx) + "_", line
+                     )
+                   : scalar_expression<Backend::Triton>(instruction, tanh);
         if (comparison(instruction.op))
             line(result + " = " + code);
         else {

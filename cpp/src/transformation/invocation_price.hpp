@@ -29,6 +29,7 @@ scale_demand(Cost& cost, double factor) {
 inline void
 scale_execution(Cost& cost, std::size_t visits) {
     cost.work *= visits;
+    cost.sfu_ops *= visits;
     cost.bytes *= visits;
     cost.us *= visits;
     cost.launches *= visits;
@@ -73,6 +74,7 @@ public:
             return {};
         Cost mean = total_;
         mean.work /= visits_;
+        mean.sfu_ops /= visits_;
         mean.bytes /= visits_;
         mean.us /= visits_;
         mean.setup_us /= visits_;

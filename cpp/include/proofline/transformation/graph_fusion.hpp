@@ -53,6 +53,7 @@ struct Launch {
 
 enum class Strategy {
     Fuse,
+    FuseApprox,
     Materialize,
     Recompute,
     TileRecompute,

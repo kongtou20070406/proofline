@@ -112,9 +112,19 @@ storage_width(const Term& term, const machine::Target& target) {
 }
 
 // Count scalar instructions in the mathematical expression. In particular
-// a sigmoid is not a cheap copy. This is a work proxy, not SFU throughput.
+// a sigmoid is not a cheap copy. Transcendental SFU work is priced on the
+// separate sfu_ops channel below so SFU throughput changes move cost.
 double
-scalar_ops(const Terms& terms, const Term& term) {
+scalar_ops(const Terms& terms, const Term& term, bool approx_sfu = false) {
+    if (approx_sfu) {
+        // Each FP32 FMA performs 2 FLOPs against scalar_flops (FLOP/s).
+        if (term.op == "tanh" || term.op == "sigmoid")
+            return 28;
+        if (term.op == "silu")
+            return 22;
+        if (term.op == "gelu")
+            return semantics::gelu_mode(term, terms) == semantics::GeluMode::Tanh ? 22 : 20;
+    }
     if (term.op == "layer_norm")
         return 8;
     if (term.op == "silu" || term.op == "softmax" || term.op == "rms_norm")
@@ -126,6 +136,33 @@ scalar_ops(const Terms& terms, const Term& term) {
         return semantics::gelu_mode(term, terms) == semantics::GeluMode::Tanh ? 10 : 6;
     }
     return 1;
+}
+
+double
+sfu_ops(const Term& term, bool approx_sfu = false) {
+    if (approx_sfu
+        && (term.op == "sigmoid"
+            || term.op == "silu"
+            || term.op == "tanh"
+            || term.op == "gelu"))
+        return 0;
+    if (term.op == "softmax")
+        return 2;
+    if (term.op == "sigmoid"
+        || term.op == "silu"
+        || term.op == "tanh"
+        || term.op == "gelu"
+        || term.op == "exp"
+        || term.op == "log"
+        || term.op == "sin"
+        || term.op == "cos"
+        || term.op == "sqrt"
+        || term.op == "rsqrt"
+        || term.op == "div"
+        || term.op == "layer_norm"
+        || term.op == "rms_norm")
+        return 1;
+    return 0;
 }
 
 } // namespace
@@ -295,7 +332,10 @@ Pricing::original(std::span<const Id> members) const {
             std::move(total),
             machine::estimate(
                 hardware,
-                {.work = scalar_ops(terms_, term) * *writes, .bytes = traffic, .launches = 1}
+                {.work = scalar_ops(terms_, term) * *writes,
+                 .sfu_ops = sfu_ops(term) * *writes,
+                 .bytes = traffic,
+                 .launches = 1}
             )
         );
     }
@@ -345,7 +385,8 @@ Pricing::execution(const Launch& launch, std::span<const Id> outputs) const {
             return {};
     }
     const Term* matrix{};
-    double work{}, prefix_work{};
+    double work{}, prefix_work{}, sfu{}, prefix_sfu{};
+    const bool approx = !library && kernel.program.approx_sfu;
     for (const Id id : kernel.members) {
         const Term& term = *terms_.at(id);
         const auto kind = tensor_ir::classify(term);
@@ -358,10 +399,14 @@ Pricing::execution(const Launch& launch, std::span<const Id> outputs) const {
         const auto count = size(id);
         if (!count)
             return {};
-        const double instructions = scalar_ops(terms_, term) * *count;
+        const double instructions = scalar_ops(terms_, term, approx) * *count;
+        const double special = sfu_ops(term, approx) * *count;
         work += instructions;
-        if (!matrix && launch.prelude)
+        sfu += special;
+        if (!matrix && launch.prelude) {
             prefix_work += instructions;
+            prefix_sfu += special;
+        }
     }
     double traffic =
         outputs.empty() ? *writes * storage_width(*terms_.at(launch.root), hardware) : 0.;
@@ -380,7 +425,7 @@ Pricing::execution(const Launch& launch, std::span<const Id> outputs) const {
             return {};
         traffic += *count * storage_width(*terms_.at(id), hardware);
     }
-    Cost cost{.work = work, .bytes = traffic, .launches = 1, .peak_bytes = 0.};
+    Cost cost{.work = work, .sfu_ops = sfu, .bytes = traffic, .launches = 1, .peak_bytes = 0.};
     if (!matrix) {
         if (kernel.program.family != KernelFamily::Pointwise)
             cost.scratch = guard.block * sizeof(float);
@@ -425,6 +470,7 @@ Pricing::execution(const Launch& launch, std::span<const Id> outputs) const {
         if (hardware.sms)
             cost.occupancy = std::min(1., std::ceil(m / guard.block) * columns / hardware.sms);
         cost.work += prefix_work * (columns - 1.);
+        cost.sfu_ops += prefix_sfu * (columns - 1.);
         const double prefix_bytes = volume * launch.prelude->input_count * hardware.element_bytes;
         // Sibling CTAs share two tile rows of the input panel. Legacy
         // bandwidth estimates use whole-input residency instead.
@@ -453,8 +499,10 @@ Pricing::execution(const Launch& launch, std::span<const Id> outputs) const {
         const double scalar_rate =
             hardware.scalar_flops > 0 ? hardware.scalar_flops : hardware.peak_flops;
         const double active = std::clamp(cost.occupancy, std::numeric_limits<double>::min(), 1.);
-        const double scalar_comp_us =
-            scalar_rate > 0. ? 1e6 * (cost.work / (scalar_rate * active)) : 0.;
+        const double alu_s = scalar_rate > 0. ? cost.work / scalar_rate : 0.;
+        const double sfu_s =
+            (cost.sfu_ops > 0. && hardware.sfu_flops > 0.) ? cost.sfu_ops / hardware.sfu_flops : 0.;
+        const double scalar_comp_us = 1e6 * (std::max(alu_s, sfu_s) / active);
         const double active_units =
             active * static_cast<double>(std::max<std::size_t>(1, hardware.sms));
         calibration::StepDemand scalar_step = calibration::step_from_hierarchy(

@@ -70,6 +70,9 @@ struct KernelProgram {
     std::vector<std::size_t> normalized_shape{};
     bool weight{}; // LayerNorm scale; affine ports follow data in scale, shift order.
     MatrixSchedule matrix{};
+    // Explicit opt-in (Semantics::Numerical only) to lower supported SFU
+    // activations to zero-SFU Estrin FP32 FMA polynomials (<= 1e-3 abs err).
+    bool approx_sfu{};
 
     [[nodiscard]] bool
     weighted() const {
@@ -101,6 +104,23 @@ struct KernelArtifact {
 
 [[nodiscard]] bool supports_library_epilogue(const KernelProgram& program, std::string_view dtype);
 [[nodiscard]] std::string_view library_epilogue_symbol(const KernelProgram& program);
+
+[[nodiscard]] constexpr bool
+supports_sfu_approx(Op op) noexcept {
+    return op == Op::Sigmoid
+           || op == Op::Tanh
+           || op == Op::Silu
+           || op == Op::Gelu
+           || op == Op::GeluTanh;
+}
+
+[[nodiscard]] inline bool
+has_sfu_approx_ops(const KernelProgram& program) noexcept {
+    for (const Instruction& ins : program.program)
+        if (supports_sfu_approx(ins.op))
+            return true;
+    return false;
+}
 
 [[nodiscard]] Backend parse_backend(std::string_view name);
 [[nodiscard]] Op parse_opcode(std::string_view name);

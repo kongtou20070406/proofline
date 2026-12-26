@@ -19,6 +19,7 @@ class KernelProgram:
         broadcast_inputs: Sequence[int] = (),
         normalized_shape: Sequence[int] = (),
         weight: bool = False,
+        approx_sfu: bool = False,
     ) -> None: ...
     def spec(self, backend: str, dtype: str, semantics: str) -> KernelSpec: ...
 

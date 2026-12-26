@@ -376,6 +376,8 @@ plan_kernel(
     std::string_view semantics,
     std::span<const std::int64_t> shape
 ) {
+    if (program.approx_sfu && semantics != "numerical")
+        return unsupported("SFU polynomial approximation requires numerical semantics");
     return plan(
         {program.family, backend, dtype, semantics, program.program.empty()},
         shape,

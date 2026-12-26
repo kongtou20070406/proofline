@@ -35,7 +35,8 @@ struct Rate {
 // Rates are in FLOP/s or bytes/s. Observations describe the region per call;
 // dispatch and one-off preparation are separate costs of the replacement.
 struct Target {
-    double peak_flops{}, bandwidth{}, launch_us{}, cache_bytes{}, shared_bytes{}, scalar_flops{};
+    double peak_flops{}, bandwidth{}, launch_us{}, cache_bytes{}, shared_bytes{}, scalar_flops{},
+        sfu_flops{};
     std::size_t sms{}, element_bytes{4}, reuse{1};
     double dispatch_us{};
     std::map<std::string, std::map<std::string, double>> measurements;
@@ -98,7 +99,7 @@ from_profile(const resources::ResourceProfile& profile, std::string_view dtype, 
 // work counts useful arithmetic. Tile padding, wave occupancy and traffic
 // determine us. Scratch is the peak per-workgroup fast-memory requirement.
 struct Cost {
-    double work{}, bytes{}, scratch{}, us{}, setup_us{}, occupancy{1};
+    double work{}, sfu_ops{}, bytes{}, scratch{}, us{}, setup_us{}, occupancy{1};
     std::size_t launches{};
     std::optional<double> peak_bytes; // Live temporary device storage, excluding common outputs.
     double retained_bytes{};          // New persistent storage already included in peak_bytes.

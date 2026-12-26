@@ -40,6 +40,7 @@ class Kernel:
     broadcast_inputs: tuple[int, ...] = ()
     normalized_shape: tuple[int, ...] = ()
     weight: bool = False
+    approx_sfu: bool = False
 
     @property
     def data_inputs(self) -> tuple[str, ...]:
@@ -59,6 +60,7 @@ class Kernel:
             self.broadcast_inputs,
             self.normalized_shape,
             self.weight,
+            self.approx_sfu,
         )
 
 

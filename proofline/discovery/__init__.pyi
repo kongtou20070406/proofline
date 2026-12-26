@@ -79,3 +79,22 @@ from proofline.discovery.precision import (
 )
 from proofline.discovery.precision import precision_sweep as precision_sweep
 from proofline.discovery.precision import print_precision_sweep as print_precision_sweep
+from proofline.discovery.sfu_approx import APPROX_FAMILIES as APPROX_FAMILIES
+from proofline.discovery.sfu_approx import TARGET_FUNCTIONS as TARGET_FUNCTIONS
+from proofline.discovery.sfu_approx import ApproxPlan as ApproxPlan
+from proofline.discovery.sfu_approx import HornerPiece as HornerPiece
+from proofline.discovery.sfu_approx import SFUApproximation as SFUApproximation
+from proofline.discovery.sfu_approx import (
+    compare_scalar_approx_on_gpu as compare_scalar_approx_on_gpu,
+)
+from proofline.discovery.sfu_approx import (
+    emit_triton_approx_expr as emit_triton_approx_expr,
+)
+from proofline.discovery.sfu_approx import eval_approx_scalar as eval_approx_scalar
+from proofline.discovery.sfu_approx import eval_approx_torch as eval_approx_torch
+from proofline.discovery.sfu_approx import (
+    synthesize_scalar_approx as synthesize_scalar_approx,
+)
+from proofline.discovery.sfu_approx import (
+    synthesize_sfu_approx as synthesize_sfu_approx,
+)
