@@ -335,16 +335,61 @@ class _DefaultSubclassLoop(nn.Module):
         return h
 
 
+class _MetaEqSpy(type):
+    eq_calls: int = 0
+
+    def __eq__(cls, other: object) -> bool:
+        _MetaEqSpy.eq_calls += 1
+        return other is int
+
+
+class _SpoofedPrimitive(metaclass=_MetaEqSpy):
+    mul_calls: int = 0
+
+    def __rmul__(self, other: Any) -> Any:
+        _SpoofedPrimitive.mul_calls += 1
+        return other * 2
+
+
+_SPOOFED_DEFAULT = _SpoofedPrimitive()
+
+
+class _DefaultMetaSpyCore(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.up = nn.Linear(16, 32)
+        self.down = nn.Linear(32, 16)
+
+    def forward(
+        self, h: torch.Tensor, anchor: torch.Tensor, scale: Any = _SPOOFED_DEFAULT
+    ) -> torch.Tensor:
+        return self.down(torch.relu(self.up(h * scale))) + anchor
+
+
+class _DefaultMetaSpyLoop(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.core = _DefaultMetaSpyCore()
+
+    def forward(self, h: torch.Tensor, anchor: torch.Tensor) -> torch.Tensor:
+        for _ in range(4):
+            h = self.core(h, anchor)
+        return h
+
+
 def test_checkpoint_rejects_stateful_member_method_and_accounts_distinct_anchor() -> None:
     # P0-3a: self.meter.log(h), local alias `meter = self.meter`, stateful default arg,
-    # and primitive subclass default arg must ALL be rejected with 0 side-effect calls!
+    # primitive subclass, and metaclass-spoofed default arg must ALL be rejected with 0 side-effect calls!
     _DEFAULT_METER.count = 0
     _EvilInt.calls = 0
+    _MetaEqSpy.eq_calls = 0
+    _SpoofedPrimitive.mul_calls = 0
     for bad_model in (
         _StatefulRecurrentLoop(),
         _StatefulAliasLoop(),
         _DefaultArgMeterLoop(),
         _DefaultSubclassLoop(),
+        _DefaultMetaSpyLoop(),
     ):
         plan_bad = plan_source(
             bad_model,
@@ -358,6 +403,8 @@ def test_checkpoint_rejects_stateful_member_method_and_accounts_distinct_anchor(
         assert "pure" in dec_bad["reason"]
     assert _DEFAULT_METER.count == 0
     assert _EvilInt.calls == 0
+    assert _MetaEqSpy.eq_calls == 0
+    assert _SpoofedPrimitive.mul_calls == 0
 
     # P1: Static purity inspection must NEVER evaluate @property on arbitrary globals!
     _GLOBAL_SPY.reads = 0

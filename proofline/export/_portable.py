@@ -354,7 +354,16 @@ def _pl_chunked_ce(
                     if (need_b and bias is not None)
                     else None
                 )
-                scale_d = scale.to(h.dtype)
+                is_fp16: bool = h.dtype == _pl_torch.float16
+                w_scale: _pl_torch.Tensor | None = None
+                w_safe: _pl_torch.Tensor = weight
+                if is_fp16 and dh_2d is not None:
+                    # Row L1 norm of (softmax - one_hot) is <= 2; scale weight on-device if |w| > 16384
+                    # so dlogits @ w_safe is mathematically bounded <= 32768 (zero FP16 overflow, zero host sync).
+                    w_scale = (
+                        weight.abs().amax().float().mul(2.0 / 32768.0).clamp_min(1.0)
+                    )
+                    w_safe = (weight.float() / w_scale).to(_pl_torch.float16)
                 for start in range(0, n_tok, csize):
                     end = min(start + csize, n_tok)
                     hc = h_2d[start:end]
@@ -366,19 +375,34 @@ def _pl_chunked_ce(
                     del logits_c
                     valid_f = valid_c.to(dlogits.dtype).unsqueeze(1)
                     dlogits.scatter_add_(1, safe_tc.unsqueeze(1), -valid_f)
-                    # Scale BEFORE GEMM in native dtype to match eager log_softmax_backward
-                    # and prevent FP16 matmul overflow on large mean-reduced batches!
-                    dlogits.mul_(valid_f * scale_d)
+                    dlogits.mul_(valid_f)
                     if db is not None:
                         db.add_(dlogits.sum(dim=0, dtype=_pl_torch.float32))
                     if dh_2d is not None:
-                        dh_2d[start:end] = dlogits @ weight
+                        dh_c = (dlogits @ w_safe).float()
+                        if w_scale is not None:
+                            dh_c.mul_(w_scale)
+                        dh_2d[start:end] = dh_c.mul_(scale).to(h.dtype)
                     if dw is not None:
-                        dw.add_((dlogits.t() @ hc).float())
+                        if is_fp16:
+                            # |dlogits| <= 1, so scaling tiny (chunk, D) hc by max(|hc|)*chunk/16384
+                            # bounds every FP16 GEMM output entry <= 16384 while accumulating exact
+                            # unscaled cross-chunk cancellation in FP32 (zero FP16 overflow & zero NaN!).
+                            c_scale = (
+                                hc.abs()
+                                .amax()
+                                .float()
+                                .mul(float(end - start) / 16384.0)
+                                .clamp_min(1.0)
+                            )
+                            hc_safe = (hc.float() / c_scale).to(_pl_torch.float16)
+                            dw.add_((dlogits.t() @ hc_safe).float().mul_(c_scale))
+                        else:
+                            dw.add_((dlogits.t() @ hc).float())
                     del dlogits
                 dh = dh_2d.reshape(h.shape) if dh_2d is not None else None
-                dw_out = dw.to(weight.dtype) if dw is not None else None
-                db_out = db.to(bias.dtype) if db is not None else None
+                dw_out = dw.mul_(scale).to(weight.dtype) if dw is not None else None
+                db_out = db.mul_(scale).to(bias.dtype) if db is not None else None
                 return (dh, dw_out, db_out, None, None, None, None)
 
         fn = _ChunkedLinearCE

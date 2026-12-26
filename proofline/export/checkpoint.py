@@ -296,11 +296,17 @@ def _trusted_torch_module(receiver: ast.expr, fn_globals: dict[str, Any]) -> boo
     return False
 
 
+def _is_primitive_type(t: type[Any]) -> bool:
+    """Strict identity check for built-in primitives (never calls metaclass __eq__)."""
+    return any(t is allowed for allowed in _SAFE_PRIMITIVES)
+
+
 def _is_exact_primitive(val: Any) -> bool:
-    """Exact built-in primitive check (rejects int/float/str subclasses with overridden operators)."""
-    if type(val) in _SAFE_PRIMITIVES:
+    """Exact built-in primitive check (rejects subclasses and custom metaclasses without invoking __eq__)."""
+    t = type(val)
+    if _is_primitive_type(t):
         return True
-    return type(val) is tuple and all(type(v) in _SAFE_PRIMITIVES for v in val)
+    return t is tuple and all(_is_primitive_type(type(v)) for v in val)
 
 
 def _is_safe_owner_attr(child: nn.Module, attr: str) -> bool:
@@ -326,7 +332,7 @@ def _check_replay_expr(
 ) -> tuple[bool, bool]:
     """Validate an AST expression is pure & side-effect-free. Returns `(is_safe, produces_tensor)`."""
     if isinstance(expr, ast.Constant):
-        return type(expr.value) in _SAFE_PRIMITIVES, False
+        return _is_primitive_type(type(expr.value)), False
     if isinstance(expr, ast.Name):
         if expr.id in tensor_locals:
             return True, True

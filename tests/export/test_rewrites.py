@@ -634,3 +634,33 @@ def test_chunked_ce_regression_counterexamples() -> None:
     l16_c.backward()
     assert torch.isfinite(cand_16.lm_head.weight.grad).all()
     torch.testing.assert_close(cand_16.lm_head.weight.grad[0], base_16.lm_head.weight.grad[0], atol=0.5, rtol=1e-2)
+
+    # FP16 cross-chunk cancellation with large upstream GradScaler / sum gradients (no -inf + +inf = NaN!)
+    for red, val, g_up in (("mean", 4.0, 65504.0), ("sum", 1.0, 64.0)):
+        body_cancel = f"""
+            import torch.nn.functional as F
+
+            class Network(nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.lm_head = nn.Linear(1, {vocab}, bias=False)
+                    with torch.no_grad():
+                        self.lm_head.weight.zero_()
+
+                def forward(self, x, targets):
+                    return F.cross_entropy(self.lm_head(x), targets, reduction={red!r})
+        """
+        xc_in = torch.cat(
+            [torch.full((2048, 1), val, dtype=torch.float16), torch.full((2048, 1), -val, dtype=torch.float16)],
+            dim=0,
+        )
+        tc_in = torch.zeros(4096, dtype=torch.long)
+        b_c, c_c, res_c = _edit(body_cancel, xc_in, tc_in, semantics="numerical", mode="training")
+        assert any(d["kind"] == "chunked_linear_ce" and d["status"] == "applied" for d in res_c.decisions)
+        b_c, c_c = b_c.half(), c_c.half()
+        c_c.load_state_dict(b_c.state_dict())
+        g_t = torch.tensor(g_up, dtype=torch.float16)
+        b_c(xc_in, tc_in).backward(g_t)
+        c_c(xc_in, tc_in).backward(g_t)
+        assert torch.isfinite(c_c.lm_head.weight.grad).all()
+        torch.testing.assert_close(c_c.lm_head.weight.grad[0], b_c.lm_head.weight.grad[0], atol=1e-2, rtol=1e-2)
