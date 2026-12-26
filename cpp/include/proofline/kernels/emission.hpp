@@ -167,6 +167,13 @@ emit_launcher(const KernelProgram& program, Backend backend, const std::string& 
     bool packed
 );
 
+[[nodiscard]] bool supports_autograd(const KernelProgram& program) noexcept;
+[[nodiscard]] std::string emit_autograd_launcher(
+    const KernelProgram& program,
+    const std::string& key,
+    bool dynamic_epsilon = false
+);
+
 // Triton RMSNorm with a live epsilon instead of a baked-in literal. The
 // launcher takes one extra float after the program's tensor arguments.
 [[nodiscard]] std::string emit_dynamic_norm(const KernelProgram& kernel, const std::string& key);
@@ -184,6 +191,7 @@ struct LaunchDomain {
     std::size_t hot_threshold{1};
     std::size_t capacity{};
     Admission admission{};
+    bool autograd{};
 };
 
 // Bind a site's own shape table and counters to an existing launcher. A

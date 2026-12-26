@@ -337,7 +337,12 @@ device_implementation(
                     return unplaced(
                         "The module type of " + module.receiver + " is outside the lexical scope"
                     );
-                gpu::observe_module_entry(*site, variant, original.parameters.front());
+                gpu::observe_module_entry(
+                    *site,
+                    variant,
+                    original.parameters.front(),
+                    ctx.settings.allows_training_autograd()
+                );
                 site->module_guards.push_back(
                     site->alias + "._pl_module(" + module.receiver + ", " + module.expected + ")"
                 );
@@ -389,7 +394,14 @@ bind_standard(
             continue;
         }
         if (candidate.strategy == gpu::Strategy::Fuse) {
-            if (emit_device)
+            if (emit_device
+                && (!ctx.settings.allows_training_autograd()
+                    || (!candidate.launches.empty()
+                        && std::ranges::all_of(candidate.launches, [](const gpu::Launch& launch) {
+                               return launch.kernel.implementation == gpu::Implementation::Generated
+                                      && !launch.prelude.has_value()
+                                      && kernels::supports_autograd(launch.kernel.program);
+                           }))))
                 device = &candidate;
             continue;
         }

@@ -37,4 +37,5 @@ class Engine:
         semantics: str,
         mode: str,
         dynamic: bool,
+        autograd: bool = False,
     ) -> Compilation: ...

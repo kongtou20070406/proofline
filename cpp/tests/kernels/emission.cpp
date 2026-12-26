@@ -400,6 +400,73 @@ graph_launchers() {
 }
 } // namespace
 
+void
+triton_autograd_vjp() {
+    using namespace proofline::kernels;
+    using namespace proofline::kernels::emission;
+    const KernelProgram swiglu{KernelFamily::Pointwise, 2, {{Op::Silu, {0}}, {Op::Mul, {2, 1}}}};
+    const KernelProgram rms{KernelFamily::RmsNorm, 2, {}, 1e-5, false, true};
+    const KernelProgram rms_dyn{KernelFamily::RmsNorm, 2, {}, {}, false, true};
+    const KernelProgram ln{KernelFamily::LayerNorm, 3, {}, 1e-5, false, true, {}, {}, true};
+    const KernelProgram sm{KernelFamily::Softmax, 1, {}};
+    const KernelProgram gemm{KernelFamily::Gemm, 2, {}};
+    KernelProgram approx = swiglu;
+    approx.approx_sfu = true;
+    KernelProgram bcast = swiglu;
+    bcast.broadcast_inputs = {1};
+
+    assert(supports_autograd(swiglu));
+    assert(supports_autograd(rms));
+    assert(supports_autograd(ln));
+    assert(supports_autograd(sm));
+    assert(!supports_autograd(gemm));
+    assert(!supports_autograd(approx));
+    assert(!supports_autograd(bcast));
+
+    const std::string sg_code = emit_autograd_launcher(swiglu, "swiglu");
+    assert(sg_code.contains("def _fwd_kernel_swiglu("));
+    assert(sg_code.contains("def _bwd_kernel_swiglu("));
+    assert(sg_code.contains("class _Autograd_swiglu(torch.autograd.Function):"));
+    assert(sg_code.contains("NEED_0: tl.constexpr, NEED_1: tl.constexpr"));
+    assert(sg_code.contains("_sig_2 = tl.sigmoid(v0)"));
+    assert(sg_code.contains("grad_out.contiguous()"));
+    assert(!sg_code.contains("atomic_add"));
+
+    const std::string rms_code = emit_autograd_launcher(rms_dyn, "rmsd", true);
+    assert(rms_code.contains("SAVE_STATS: tl.constexpr"));
+    assert(rms_code.contains("NEED_WEIGHT: tl.constexpr"));
+    assert(rms_code.contains("partial_dw.sum(dim=0)"));
+    assert(rms_code.contains("float(args[-1])"));
+    assert(!rms_code.contains("atomic_add"));
+
+    const std::string ln_code = emit_autograd_launcher(ln, "ln");
+    assert(ln_code.contains("ctx.save_for_backward(x0, x1, mean, rstd)"));
+    assert(ln_code.contains("partial_dw.sum(dim=0)"));
+    assert(ln_code.contains("partial_db.sum(dim=0)"));
+    assert(!ln_code.contains("atomic_add"));
+
+    const std::string sm_code = emit_autograd_launcher(sm, "sm");
+    assert(sm_code.contains("ctx.save_for_backward(out)"));
+    assert(sm_code.contains("def _bwd_kernel_sm(out_ptr, dy_ptr, dx0,"));
+
+    const std::string prep = triton_autograd(swiglu, "p", false, LaunchMode::Prepared);
+    assert(prep.contains("@_triton_definitions.append"));
+    assert(prep.contains("global _fwd_kernel_p, _bwd_kernel_p"));
+    assert(prep.contains("return out, lambda values: _run_p(values, block, warps)"));
+
+    LaunchDomain domain;
+    domain.shapes = {{16, 64}};
+    domain.autograd = true;
+    const auto site = emit_site(swiglu, Backend::Triton, "fp32", "numerical", domain, "sg");
+    assert(site.guard.supported);
+    assert(site.source.contains("autograd=True"));
+    assert(site.source.contains("class _Autograd_sg(torch.autograd.Function):"));
+    const auto declined_cuda = emit_site(swiglu, Backend::Cuda, "fp32", "numerical", domain, "sg");
+    assert(!declined_cuda.guard.supported);
+    const auto declined_gemm = emit_site(gemm, Backend::Triton, "fp32", "numerical", domain, "mm");
+    assert(!declined_gemm.guard.supported);
+}
+
 int
 main() {
     library_product();
@@ -410,6 +477,7 @@ main() {
     fixed_row_width();
     fixed_input_maps();
     output_order();
+    triton_autograd_vjp();
     using namespace proofline::kernels;
     const KernelProgram pointwise{
         KernelFamily::Pointwise,

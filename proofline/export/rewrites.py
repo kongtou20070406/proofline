@@ -390,6 +390,14 @@ class _Editor:
             node, self.prefix + "value"
         )
         if reuse:
+            if self.mode == "training":
+                self.record(
+                    node,
+                    "cse",
+                    "training mode omits inference-only CSE guard",
+                    expression=reuse.expression,
+                )
+                return
             decision = plans.cse(
                 pure=reuse.operations.isdisjoint(
                     resolve_rewrite_policy(self.policy).impure

@@ -252,7 +252,7 @@ project(const Context& context, std::span<const Family> ssa, Projection view) {
                 continue;
             }
             if (choice.pattern && choice.pattern->kind == gpu::Pattern::Kind::Rotary) {
-                if (emit_device)
+                if (emit_device && !settings.allows_training_autograd())
                     if (auto named = gpu::bind_rotary(context, *original, function, choice, source))
                         result.push_back(std::move(*named));
                 continue;
@@ -262,6 +262,15 @@ project(const Context& context, std::span<const Family> ssa, Projection view) {
                     return false;
                 if (candidate.strategy == gpu::Strategy::NamedLibrary)
                     return library;
+                if (settings.allows_training_autograd()) {
+                    if (candidate.library_call || candidate.pack)
+                        return false;
+                    return std::ranges::all_of(candidate.launches, [](const gpu::Launch& launch) {
+                        return launch.kernel.implementation == gpu::Implementation::Generated
+                               && !launch.prelude.has_value()
+                               && kernels::supports_autograd(launch.kernel.program);
+                    });
+                }
                 return candidate.library_call ? emit_library : emit_device;
             };
             if (std::ranges::none_of(choice.alternatives, admitted))

@@ -184,6 +184,7 @@ class _Dispatch:
         capacity: int,
         normalized_shape: _Shape = (),
         weight: bool = False,
+        autograd: bool = False,
     ) -> None:
         self.launcher: _Launcher = launcher
         self.backend: str = backend
@@ -193,6 +194,7 @@ class _Dispatch:
         self.broadcast: tuple[int, ...] = broadcast
         self.transpose_b: bool = transpose_b
         self.bias: bool = bias
+        self.autograd: bool = autograd
         self.affine_inputs: int = int(weight) + int(bias)
         self.normalized_shape: _Shape = normalized_shape
         self.width: int = prod(normalized_shape) if normalized_shape else 0
@@ -257,7 +259,7 @@ class _Dispatch:
                 return "tensor"
             if value.dtype != self.dtype:
                 return "dtype"
-            if torch.is_grad_enabled() and value.requires_grad:
+            if not self.autograd and torch.is_grad_enabled() and value.requires_grad:
                 return "grad"
             if (
                 value.layout != torch.strided
@@ -363,7 +365,16 @@ class _Dispatch:
                         return reference()
                     result: torch.Tensor = self.launcher(args, *tile)
                 execution: str = self.backend if x.is_cuda else "triton_interpreter"
-                self._record(f"{execution}:{path}:{tile[0]}x{tile[1]}")
+                grad_tag: str = (
+                    ":autograd"
+                    if (
+                        self.autograd
+                        and torch.is_grad_enabled()
+                        and any(v.requires_grad for v in args)
+                    )
+                    else ""
+                )
+                self._record(f"{execution}{grad_tag}:{path}:{tile[0]}x{tile[1]}")
                 return result
             miss = path
         self._record("reference:" + miss)

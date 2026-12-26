@@ -143,8 +143,13 @@ Settings::kernel_name() const {
 
 DevicePolicy
 Settings::device_policy() const {
-    if (training)
-        return DevicePolicy::Training;
+    if (training) {
+        if (backend != Backend::Triton)
+            return DevicePolicy::Training;
+        if (const auto reason = incompatible(*this))
+            return *reason;
+        return dispatch == Dispatch::Static ? DevicePolicy::Direct : DevicePolicy::Portable;
+    }
     if (backend == Backend::Torch || backend == Backend::Inductor)
         return DevicePolicy::Framework;
     if (const auto reason = incompatible(*this))
@@ -166,7 +171,14 @@ Settings::allows_device_kernels() const {
 }
 
 bool
+Settings::allows_training_autograd() const {
+    return training && backend == Backend::Triton && !incompatible(*this);
+}
+
+bool
 Settings::allows_library_regions() const {
+    if (training)
+        return false;
     // Framework-only publication uses ordinary public operators. A
     // device-specific library entry has a host implementation, so unlike
     // a generated launch its static form can use an open device domain.

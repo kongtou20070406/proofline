@@ -402,8 +402,9 @@ KernelCall::KernelCall(const RegionLaunch& source, const PortFacts& ports, const
     const bool dense_inputs = std::ranges::all_of(facts, [](const auto& item) {
         return item.invariant.contiguous == true;
     });
-    strided = site().rotary || (pointwise && runtime.triton && !runtime.direct && !dense_inputs);
-    if (runtime.direct) {
+    strided = !runtime.autograd
+              && (site().rotary || (pointwise && runtime.triton && !runtime.direct && !dense_inputs));
+    if (runtime.direct && !runtime.autograd) {
         if (site().rotary) {
             rotary = rotary_axes(facts);
             strided = !rotary;
@@ -452,6 +453,16 @@ KernelCall::launcher(
             product,
             source.kernel.dynamic_epsilon()
         );
+    if (runtime.autograd) {
+        return kernels::emission::triton_autograd(
+            program,
+            key,
+            source.kernel.dynamic_epsilon(),
+            direct ? kernels::emission::LaunchMode::Direct
+                   : kernels::emission::LaunchMode::Prepared,
+            fixed_width
+        );
+    }
     const auto form = source.packed                                   ? TritonForm::PackedGemm
                       : source.kernel.dynamic_epsilon()               ? TritonForm::DynamicNorm
                       : program.family == kernels::KernelFamily::Gemm ? TritonForm::TiledGemm

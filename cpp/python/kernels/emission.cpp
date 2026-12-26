@@ -79,8 +79,16 @@ bind_emission(py::module_& module) {
         .def_readonly("guard", &KernelArtifact::guard)
         .def_readonly("source", &KernelArtifact::source);
     module.def("parse_backend", &parse_backend);
+    module.def("supports_autograd", &supports_autograd, py::arg("program"));
     module.def("kernel_preamble", &kernel_preamble);
     module.def("emit_launcher", &emit_launcher);
+    module.def(
+        "emit_autograd_launcher",
+        &emit_autograd_launcher,
+        py::arg("program"),
+        py::arg("key"),
+        py::arg("dynamic_epsilon") = false
+    );
     module.def(
         "emit_kernel",
         [](const KernelProgram& p,

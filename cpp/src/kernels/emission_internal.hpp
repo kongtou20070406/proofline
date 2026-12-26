@@ -74,6 +74,13 @@ launch_arguments(std::size_t tensors, bool scalar) {
     const KernelProgram* prefix = nullptr,
     LaunchMode mode = LaunchMode::Legacy
 );
+[[nodiscard]] std::string triton_autograd(
+    const KernelProgram& kernel,
+    const std::string& key,
+    bool dynamic_epsilon = false,
+    LaunchMode mode = LaunchMode::Legacy,
+    std::optional<std::size_t> fixed_width = {}
+);
 [[nodiscard]] std::string cuda(const KernelProgram& kernel, const std::string& key);
 [[nodiscard]] std::string cuda_prelude(bool reductions = true);
 // Direct graph sites return the result. A specializing region uses the

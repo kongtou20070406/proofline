@@ -50,9 +50,8 @@ wrapper_check(
            + layer
            + ") is "
            + expected
+           + (ctx.settings.allows_training_autograd() ? "" : " and not " + layer + ".training")
            + " and not "
-           + layer
-           + ".training and not "
            + module_observation(layer)
            + ")";
 }
@@ -78,8 +77,8 @@ using std::to_string;
 // Only an invocation being substituted needs these observations. Functional
 // calls with the very same tensor program still just read their lexical ports.
 const std::string&
-module_entry() {
-    static const std::string code =
+module_entry(bool training_autograd) {
+    static const std::string inference_code =
         R"PY(
 def _pl_module_entry(owner: torch.nn.Module) -> bool:
     if _compiling() or owner.training or torch.is_grad_enabled() or _pl_execution_mode():
@@ -94,19 +93,41 @@ def _pl_module(layer: torch.nn.Module, expected: type) -> bool:
     return type(layer) is expected and not layer.training and not )PY"
         + deploy::module_observation("layer")
         + "\n";
-    return code;
+    static const std::string training_code =
+        R"PY(
+def _pl_module_entry(owner: torch.nn.Module) -> bool:
+    if _compiling() or _pl_execution_mode():
+        return False
+    registry = torch.nn.modules.module
+    return not )PY"
+        + deploy::hook_observation("registry._global_")
+        + R"PY(
+
+
+def _pl_module(layer: torch.nn.Module, expected: type) -> bool:
+    return type(layer) is expected and not )PY"
+        + deploy::module_observation("layer")
+        + "\n";
+    return training_autograd ? training_code : inference_code;
 }
 
 } // namespace
 
 void
-observe_module_entry(DeviceSite& site, Alternative& result, const std::string& owner) {
+observe_module_entry(
+    DeviceSite& site,
+    Alternative& result,
+    const std::string& owner,
+    bool training_autograd
+) {
     if (!site.module_guards.empty())
         return;
     if (!site.packed)
         site.module_guards.push_back(site.alias + "._device_runtime");
     site.module_guards.push_back(site.alias + "._pl_module_entry(" + owner + ")");
-    result.helpers.push_back({site.span.file, "gpu.0a.modules", module_entry(), site.sidecar});
+    result.helpers.push_back(
+        {site.span.file, "gpu.0a.modules", module_entry(training_autograd), site.sidecar}
+    );
 }
 
 namespace {
@@ -290,7 +311,12 @@ observe(
         const auto* call = computation.call(step->origin);
         if (!call || fn.parameters.empty() || step->receiver.empty() || step->target.empty())
             return false;
-        observe_module_entry(site, result, outlined ? "owner" : fn.parameters.front());
+        observe_module_entry(
+            site,
+            result,
+            outlined ? "owner" : fn.parameters.front(),
+            ctx.settings.allows_training_autograd()
+        );
         // Establish the container type and arity before indexing its slots,
         // and the live layer type before touching optional attributes.
         if (!outlined && entered.insert(call->origin).second) {
@@ -527,7 +553,12 @@ packed_expression(
     if (fn.parameters.empty())
         return {};
     if (!direct)
-        observe_module_entry(site, result, fn.parameters.front());
+        observe_module_entry(
+            site,
+            result,
+            fn.parameters.front(),
+            ctx.settings.allows_training_autograd()
+        );
     if (!observe_receivers(binding, request, bound, result, members))
         return {};
     binding.observe_omissions(request, bound, result);
@@ -724,7 +755,12 @@ Binding::observe_omissions(
     for (std::size_t n = 0; n < request.inputs.size(); ++n) {
         const auto* slot = function.computation.state(request.inputs[n]);
         if (slot && slot->absent) {
-            observe_module_entry(*request.site, result, original.parameters.front());
+            observe_module_entry(
+                *request.site,
+                result,
+                original.parameters.front(),
+                context.settings.allows_training_autograd()
+            );
             append_once(request.site->module_guards, bound.arguments[n] + " is None");
         }
     }

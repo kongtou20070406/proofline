@@ -135,6 +135,7 @@ def compile_sites(
     mode: str,
     dynamic: bool,
     profile: Mapping[str, Any] | None,
+    autograd: bool = False,
 ) -> engine.Compilation:
     profiles: _Profiles = _Profiles(profile, example)
     # Intern workload facts only. C++ owns grouping, target projection and
@@ -163,5 +164,5 @@ def compile_sites(
     ]
     compiler: engine.Engine = engine.Engine(target.resource_profile())
     return compiler.compile(
-        requests, workloads, backend, dtype, semantics, mode, dynamic
+        requests, workloads, backend, dtype, semantics, mode, dynamic, autograd
     )

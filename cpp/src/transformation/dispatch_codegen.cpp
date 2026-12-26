@@ -248,7 +248,8 @@ class Emitter {
             const auto tile = call.tile.dynamic
                                   ? "{block" + i + "}x{warps" + i + "}"
                                   : to_string(call.tile.block) + "x" + to_string(call.tile.warps);
-            py.line(path + " = " + backend + " + f':graph:" + tile + "'");
+            const std::string tag = runtime.autograd ? ":autograd:" : ":graph:";
+            py.line(path + " = " + backend + " + f'" + tag + tile + "'");
         }
         py.line(
             "_record('"
@@ -418,7 +419,7 @@ class Emitter {
         }
         fail_any(types, "tensor");
         fail_any(dtypes, "dtype");
-        if (!module_entry())
+        if (!module_entry() && !runtime.autograd)
             fail("torch.is_grad_enabled() and any(t.requires_grad for t in inputs)", "grad");
         fail_any(strides, "layout");
         fail_any(sizes, "index_width");

@@ -165,6 +165,7 @@ def lower(
         mode=specialize,
         dynamic=dynamic,
         profile=profile,
+        autograd=(mode == "training"),
     )
     decisions: list[dict[str, Any]] = []
     replacements: list[tuple[Site, str]] = []

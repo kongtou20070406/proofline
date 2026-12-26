@@ -94,7 +94,7 @@ def _pl_execution_mode() -> bool:
 // native guard is built over the deduplicated **region inputs**, never the
 // intermediate activations. Compiled runners always receive fresh pointers.
 std::string
-plans(bool triton, bool adaptive) {
+plans(bool triton, bool adaptive, bool autograd) {
     std::string source = R"PY(
 _TensorGuards = getattr(getattr(getattr(torch._C, "_dynamo", None), "guards", None),
                         "TensorGuards", None)
@@ -134,8 +134,10 @@ def _remember(cache: dict, args: tuple[torch.Tensor, ...], calls: tuple) -> None
                   "    if plan is not None:\n        "
                   + fields
                   + " = plan\n";
-    source += "        if (not (grad and torch.is_grad_enabled()) and check(*args)\n"
-              "                and device == _current_device()";
+    source += autograd ? "        if (check(*args)\n"
+                         "                and device == _current_device()"
+                       : "        if (not (grad and torch.is_grad_enabled()) and check(*args)\n"
+                         "                and device == _current_device()";
     if (triton)
         source += R"PY():
             for i in alignment:
@@ -313,7 +315,7 @@ Runtime::emit(const graph_fusion::DeviceSite& site, std::vector<Helper>& helpers
         }
         if (generated) {
             add("07", triton ? triton_graph_runtime() : cuda_graph_runtime());
-            add("09", plans(triton, adaptive));
+            add("09", plans(triton, adaptive, autograd));
         }
         add("07a", compiler_binding("_compiling"));
         add("08", modes);

@@ -12,7 +12,8 @@ emit_dispatch_site(
     std::string_view semantics,
     const Portfolio& portfolio,
     Specialize mode,
-    const std::string& name
+    const std::string& name,
+    bool autograd
 ) {
     if (!portfolio.reason.empty()) {
         kernels::KernelArtifact skipped;
@@ -21,6 +22,7 @@ emit_dispatch_site(
     }
     kernels::LaunchDomain domain;
     domain.hot_threshold = portfolio.hot_threshold;
+    domain.autograd = autograd;
     switch (mode) {
     case Specialize::Aot:
         domain.admission = kernels::Admission::Fixed;
@@ -56,10 +58,11 @@ emit_dispatch(
     std::string_view semantics,
     const Portfolio& portfolio,
     Specialize mode,
-    const std::string& name
+    const std::string& name,
+    bool autograd
 ) {
     kernels::KernelArtifact site =
-        emit_dispatch_site(program, backend, dtype, semantics, portfolio, mode, name);
+        emit_dispatch_site(program, backend, dtype, semantics, portfolio, mode, name, autograd);
     if (site.guard.supported)
         site.source = kernels::kernel_preamble(backend)
                       + "\n\n"
