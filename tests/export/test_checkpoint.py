@@ -160,3 +160,97 @@ def test_shared_weight_recurrent_loop_partial_checkpointing() -> None:
     model.steps = 8
     edited.steps = 8
     torch.testing.assert_close(_step(edited, sample)[:3], _step(model, sample)[:3], atol=1e-6, rtol=1e-6)
+
+
+class _StatefulMeter:
+    def __init__(self) -> None:
+        self.count: int = 0
+
+    def log(self, h: torch.Tensor) -> torch.Tensor:
+        self.count += 1
+        return h * float(self.count)
+
+
+class _StatefulMeterCore(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.up = nn.Linear(16, 32)
+        self.down = nn.Linear(32, 16)
+        self.meter = _StatefulMeter()
+
+    def forward(self, h: torch.Tensor, anchor: torch.Tensor) -> torch.Tensor:
+        return self.down(torch.relu(self.up(self.meter.log(h)))) + anchor
+
+
+class _StatefulRecurrentLoop(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.core = _StatefulMeterCore()
+
+    def forward(self, h: torch.Tensor, anchor: torch.Tensor) -> torch.Tensor:
+        for _ in range(4):
+            h = self.core(h, anchor)
+        return h
+
+
+class _PureAddAnchorCore(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.up = nn.Linear(32, 32)
+        self.down = nn.Linear(32, 32)
+
+    def forward(self, h: torch.Tensor, anchor: torch.Tensor) -> torch.Tensor:
+        return self.down(torch.relu(self.up(h))) + anchor
+
+
+class _DistinctAnchorLoop(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.core = _PureAddAnchorCore()
+
+    def forward(self, h: torch.Tensor, anchor: torch.Tensor) -> torch.Tensor:
+        for _ in range(4):
+            h = self.core(h, anchor)
+        return h
+
+
+def test_checkpoint_rejects_stateful_member_method_and_accounts_distinct_anchor() -> None:
+    # P0-3: self.meter.log(h) must be rejected as impure even though "log" is in _PURE!
+    stateful = _StatefulRecurrentLoop()
+    plan_bad = plan_source(
+        stateful,
+        (torch.randn(8, 16), torch.randn(8, 16)),
+        mode="training",
+        dtype="fp32",
+        objective="memory",
+    )
+    dec_bad = plan_bad.explain()["decisions"][0]
+    assert dec_bad["status"] == "skipped"
+    assert "pure" in dec_bad["reason"]
+
+    # P1-4: Distinct anchor input storage (4 KiB) MUST be charged in budget feasibility!
+    distinct = _DistinctAnchorLoop()
+    h = torch.randn(32, 32)
+    anchor = torch.randn(32, 32)
+    # 16 KiB is infeasible because 4 steps retain 4x4 KiB = 16 KiB for h plus 4 KiB for anchor = 20 KiB!
+    plan_tight = plan_source(
+        distinct,
+        (h, anchor),
+        mode="training",
+        dtype="fp32",
+        memory_budget_mb=0.016,
+    )
+    dec_tight = plan_tight.explain()["decisions"][0]
+    assert dec_tight["status"] == "skipped" and dec_tight["reason"] == "budget_infeasible"
+    assert dec_tight["minimum_candidate_bytes"] >= 20 * 1024
+
+    plan_ok = plan_source(
+        distinct,
+        (h, anchor),
+        mode="training",
+        dtype="fp32",
+        memory_budget_mb=0.021,
+    )
+    dec_ok = plan_ok.explain()["decisions"][0]
+    assert dec_ok["status"] == "applied"
+    assert dec_ok["saved_bytes_after"] <= 21 * 1024

@@ -478,6 +478,15 @@ class _Editor:
                 return
             weight = obj
         vocab: int = int(weight.shape[0])
+        if ce.vocab_literal is not None and ce.vocab_literal != vocab:
+            self.record(
+                first,
+                "chunked_linear_ce",
+                "reshape target width does not match linear output vocab size",
+                last=last,
+                vocab=vocab,
+            )
+            return
         x_shape: tuple[int, ...] = self.shapes.get(ce.x_name, ())
         tokens: int = math.prod(x_shape[:-1]) if len(x_shape) >= 2 else 0
         logits_bytes: int = tokens * vocab * 4
@@ -529,9 +538,18 @@ class _Editor:
             checks.append(
                 f"{ce.linear_func} is {self.prefix}torch.nn.functional.linear"
             )
+        require_2d: bool = not ce.flattened_2d
         checks.append(
-            f"{self.prefix}can_chunk_ce({ce.x_name}, {self.member(ce.head_member)}, {ce.target_name}, {is_module!r})"
+            f"{self.prefix}can_chunk_ce({ce.x_name}, {self.member(ce.head_member)}, "
+            f"{ce.target_name}, {is_module!r}, {require_2d!r}, {ce.target_flattened!r})"
         )
+        if ce.vocab_literal is not None:
+            w_expr = (
+                f"{self.owner}.{ce.head_member}.out_features"
+                if is_module
+                else f"{self.owner}.{ce.head_member}.shape[0]"
+            )
+            checks.append(f"{w_expr} == {ce.vocab_literal!r}")
         guard: str = " and ".join(checks)
         call: str = (
             f"{self.prefix}chunked_ce({ce.x_name}, {self.owner}.{ce.head_member}, "

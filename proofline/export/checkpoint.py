@@ -270,6 +270,30 @@ _PURE: frozenset[str] = frozenset(
 )
 
 
+def _trusted_pure_receiver(
+    receiver: ast.expr, owner: str, local_names: set[str], fn_globals: dict[str, Any]
+) -> bool:
+    """Verify the receiver of a pure call cannot be a stateful attribute (e.g. self.meter.log)."""
+    # Reject any attribute chain rooted at `self` (e.g. `self.meter.log(...)`).
+    base: ast.expr = receiver
+    chain: list[str] = []
+    while isinstance(base, ast.Attribute):
+        chain.append(base.attr)
+        base = base.value
+    if isinstance(base, ast.Name):
+        if base.id == owner:
+            return False
+        if base.id in local_names:
+            return not chain
+        # Module/global receiver must resolve strictly to torch or torch.nn.functional.
+        obj: Any = fn_globals.get(base.id)
+        for attr in reversed(chain):
+            obj = getattr(obj, attr, None)
+        return obj is torch or obj is torch.nn.functional
+    # Allow pure tensor expressions like `(a + b).sin()` or `self.norm(h).reshape(...)`.
+    return not chain and isinstance(base, (ast.Call, ast.BinOp, ast.UnaryOp, ast.Subscript))
+
+
 def _replayable(module: nn.Module) -> bool:
     """Reject mutable forwards before invoking anything, even on proxy tensors."""
     for child in module.modules():
@@ -282,21 +306,26 @@ def _replayable(module: nn.Module) -> bool:
             return False
         if type(child) in _LEAVES:
             continue
+        fwd_fn: Any = type(child).forward
         try:
-            source: str = textwrap.dedent(inspect.getsource(type(child).forward))
+            source: str = textwrap.dedent(inspect.getsource(fwd_fn))
         except (OSError, TypeError):
             return False
         node: ast.stmt = ast.parse(source).body[0]
         if not isinstance(node, ast.FunctionDef) or node.decorator_list:
             return False
-        owner: str = (node.args.posonlyargs + node.args.args)[0].arg
+        fn_globals: dict[str, Any] = getattr(fwd_fn, "__globals__", {})
+        all_params: list[ast.arg] = (
+            node.args.posonlyargs + node.args.args + node.args.kwonlyargs
+        )
+        owner: str = all_params[0].arg
+        local_names: set[str] = {p.arg for p in all_params[1:]}
         for statement in node.body:
             if not isinstance(statement, (ast.Assign, ast.AnnAssign, ast.Return)):
                 return False
-            if isinstance(statement, ast.Assign) and any(
-                not isinstance(t, ast.Name) for t in statement.targets
-            ):
-                return False
+            if isinstance(statement, ast.Assign):
+                if any(not isinstance(t, ast.Name) for t in statement.targets):
+                    return False
             if isinstance(statement, ast.AnnAssign) and not isinstance(
                 statement.target, ast.Name
             ):
@@ -309,23 +338,35 @@ def _replayable(module: nn.Module) -> bool:
                         isinstance(op.func.value, ast.Name)
                         and op.func.value.id == owner
                     )
-                    if rooted and op.func.attr not in child._modules:
-                        return False
-                    if not rooted and op.func.attr not in _PURE:
-                        return False
+                    if rooted:
+                        if op.func.attr not in child._modules:
+                            return False
+                    else:
+                        if op.func.attr not in _PURE or not _trusted_pure_receiver(
+                            op.func.value, owner, local_names, fn_globals
+                        ):
+                            return False
                     if any(k.arg in ("inplace", "out") for k in op.keywords):
                         return False
                 elif isinstance(
                     op, (ast.NamedExpr, ast.Yield, ast.YieldFrom, ast.Lambda)
                 ):
                     return False
+            if isinstance(statement, ast.Assign):
+                for t in statement.targets:
+                    if isinstance(t, ast.Name):
+                        local_names.add(t.id)
+            elif isinstance(statement, ast.AnnAssign) and isinstance(
+                statement.target, ast.Name
+            ):
+                local_names.add(statement.target.id)
     return True
 
 
 @dataclass(frozen=True, slots=True)
 class _Block:
     saved: frozenset[torch.UntypedStorage]
-    retained: torch.UntypedStorage
+    retained: frozenset[torch.UntypedStorage]
     seconds: float
     shape: tuple[int, ...]
     extra_shapes: tuple[tuple[int, ...], ...] = ()
@@ -414,7 +455,9 @@ def _measure(
             records.append(
                 _Block(
                     frozenset(saved).difference(params),
-                    x.untyped_storage(),
+                    frozenset(
+                        (x.untyped_storage(), *(t.untyped_storage() for t in extra_metas))
+                    ).difference(params),
                     overhead[key],
                     shape,
                     extra_shapes,
@@ -426,13 +469,13 @@ def _measure(
     seen: set[torch.UntypedStorage] = set()
     shared: set[torch.UntypedStorage] = set()
     for block in records:
-        required: set[torch.UntypedStorage] = {*block.saved, block.retained}
+        required: set[torch.UntypedStorage] = {*block.saved, *block.retained}
         shared.update(seen & required)
         seen.update(required)
     facts: list[checkpoints.Block] = [
         checkpoints.Block(
             sum(s.nbytes() for s in block.saved - shared),
-            0 if block.retained in shared else block.retained.nbytes(),
+            sum(s.nbytes() for s in block.retained - shared),
             block.seconds,
             True,
         )

@@ -1195,20 +1195,28 @@ triton_autograd(
         source += "        saved = ctx.saved_tensors\n";
         std::size_t sidx = 0;
         for (const std::size_t i : bwd_data_inputs)
-            source += "        x" + std::to_string(i) + " = saved[" + std::to_string(sidx++) + "]\n";
+            source += "        x" + std::to_string(i) + " = saved[" + std::to_string(sidx++)
+                      + "].contiguous()\n";
         if (has_weight)
-            source += "        w_t = saved[" + std::to_string(sidx++) + "]\n";
+            source += "        w_t = saved[" + std::to_string(sidx++) + "].contiguous()\n";
         if (is_softmax)
-            source += "        out_t = saved[" + std::to_string(sidx++) + "]\n";
+            source += "        out_t = saved[" + std::to_string(sidx++) + "].contiguous()\n";
         if (is_layernorm)
-            source += "        mean_t = saved[" + std::to_string(sidx++) + "]\n";
+            source += "        mean_t = saved[" + std::to_string(sidx++) + "].contiguous()\n";
         if (is_norm)
-            source += "        rstd_t = saved[" + std::to_string(sidx++) + "]\n";
+            source += "        rstd_t = saved[" + std::to_string(sidx++) + "].contiguous()\n";
     }
 
-    source += "        dy = grad_out.contiguous()\n"
-              "        if dy.dtype != ctx.out_dtype:\n"
-              "            dy = dy.to(ctx.out_dtype)\n";
+    const bool has_identity_bcast = std::ranges::any_of(
+        plan.identity_broadcast, [](bool v) { return v; }
+    );
+    if (plan.kernel_bwd_needed || has_identity_bcast) {
+        source += "        dy = grad_out.contiguous()\n"
+                  "        if dy.dtype != ctx.out_dtype:\n"
+                  "            dy = dy.to(ctx.out_dtype)\n";
+    } else {
+        source += "        dy = grad_out if grad_out.dtype == ctx.out_dtype else grad_out.to(ctx.out_dtype)\n";
+    }
     if (plan.kernel_bwd_needed) {
         source += "        block: int = ctx.block\n"
                   "        warps: int = ctx.warps\n";

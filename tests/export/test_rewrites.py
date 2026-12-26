@@ -435,3 +435,134 @@ def test_chunked_linear_cross_entropy_training_rewrite(
     assert all(d["status"] == "skipped" for d in inf_res.decisions if d["kind"] == "chunked_linear_ce")
     _, _, exact_res = _edit(body, x, targets, semantics="exact", mode="training")
     assert all(d["status"] == "skipped" for d in exact_res.decisions if d["kind"] == "chunked_linear_ce")
+
+
+def test_chunked_ce_regression_counterexamples() -> None:
+    vocab: int = 4096
+    torch.manual_seed(88)
+
+    # 1. P0-1: Preceding LayerNorm (same-var reassignment & local var) must NEVER be swallowed!
+    for stmt in ("x = self.norm(x)\n                    return F.cross_entropy(self.proj(x), t)",
+                 "h = self.norm(x)\n                    return F.cross_entropy(self.proj(h), t)"):
+        x2d = torch.randn(8, 16)
+        t1d = torch.randint(0, vocab, (8,), dtype=torch.long)
+        body_ln = f"""
+            import torch.nn.functional as F
+
+            class Network(nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.norm = nn.LayerNorm(16)
+                    self.proj = nn.Linear(16, {vocab})
+
+                def forward(self, x, t):
+                    {stmt}
+        """
+        base_m, cand_m, res_m = _edit(body_ln, x2d, t1d, semantics="numerical", mode="training")
+        assert any(d["kind"] == "chunked_linear_ce" and d["status"] == "applied" for d in res_m.decisions)
+        x_r = x2d.clone().requires_grad_(True)
+        x_c = x2d.clone().requires_grad_(True)
+        lr = base_m(x_r, t1d)
+        lc = cand_m(x_c, t1d)
+        lr.backward()
+        lc.backward()
+        torch.testing.assert_close(lc, lr, atol=1e-5, rtol=1e-5)
+        assert cand_m.norm.weight.grad is not None
+        torch.testing.assert_close(cand_m.norm.weight.grad, base_m.norm.weight.grad, atol=2e-5, rtol=2e-5)
+        torch.testing.assert_close(x_c.grad, x_r.grad, atol=2e-5, rtol=2e-5)
+
+    # 2. P0-2a: Unflattened 3D logits (B, C, S) where dim=1 is class axis must fall back to eager!
+    x3d = torch.zeros(1, vocab, 2)
+    t2d = torch.zeros(1, vocab, dtype=torch.long)
+    body_3d = f"""
+        import torch.nn.functional as F
+
+        class Network(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.proj = nn.Linear(2, {vocab})
+                with torch.no_grad():
+                    self.proj.bias.zero_()
+                    self.proj.bias[0] = 12.0
+
+            def forward(self, x, t):
+                return F.cross_entropy(self.proj(x), t)
+    """
+    base_3d, cand_3d, _ = _edit(body_3d, x3d, t2d, semantics="numerical", mode="training")
+    l_r3 = base_3d(x3d, t2d)
+    l_c3 = cand_3d(x3d, t2d)
+    l_r3.backward()
+    l_c3.backward()
+    torch.testing.assert_close(l_c3, l_r3, atol=0, rtol=0)
+    torch.testing.assert_close(cand_3d.proj.bias.grad, base_3d.proj.bias.grad, atol=0, rtol=0)
+
+    # 3. P0-2b: Side-effectful `.reshape(-1, self.width())` must NOT be stripped!
+    x_se = torch.randn(2, 4, 16)
+    t_se = torch.randint(0, vocab, (2, 4), dtype=torch.long)
+    body_se = f"""
+        import torch.nn.functional as F
+
+        class Network(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.proj = nn.Linear(16, {vocab}, bias=False)
+                self.width_calls = 0
+
+            def width(self):
+                self.width_calls += 1
+                return {vocab}
+
+            def forward(self, x, t):
+                return F.cross_entropy(self.proj(x).reshape(-1, self.width()), t.reshape(-1))
+    """
+    _, cand_se, res_se = _edit(body_se, x_se, t_se, semantics="numerical", mode="training")
+    assert not any(d["kind"] == "chunked_linear_ce" and d["status"] == "applied" for d in res_se.decisions)
+    cand_se(x_se, t_se)
+    assert cand_se.width_calls == 1
+
+    # 4. Multi-chunk (>2048 tokens) + tail-only valid targets + FP64 fallback + 2nd-order grad!
+    x_big = torch.randn(2051, 8)
+    t_big = torch.full((2051,), -100, dtype=torch.long)
+    t_big[-3:] = torch.tensor([1, 42, 4095], dtype=torch.long)
+    body_mc = f"""
+        import torch.nn.functional as F
+
+        class Network(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lm_head = nn.Linear(8, {vocab})
+
+            def forward(self, x, targets):
+                return F.cross_entropy(self.lm_head(x), targets, ignore_index=-100)
+    """
+    base_mc, cand_mc, _ = _edit(body_mc, x_big, t_big, semantics="numerical", mode="training")
+    xr = x_big.clone().requires_grad_(True)
+    xc = x_big.clone().requires_grad_(True)
+    lr = base_mc(xr, t_big)
+    lc = cand_mc(xc, t_big)
+    lr.backward()
+    lc.backward()
+    torch.testing.assert_close(lc, lr, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(xc.grad, xr.grad, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(cand_mc.lm_head.weight.grad, base_mc.lm_head.weight.grad, atol=2e-5, rtol=2e-5)
+
+    # 2nd-order gradient (create_graph=True) must succeed without inplace version error
+    xs2 = torch.randn(16, 8, requires_grad=True)
+    ts2 = torch.randint(0, vocab, (16,), dtype=torch.long)
+    g1_c = torch.autograd.grad(cand_mc(xs2, ts2), xs2, create_graph=True)[0]
+    g2_c = torch.autograd.grad(g1_c.sum(), xs2)[0]
+    xs2_r = xs2.detach().clone().requires_grad_(True)
+    g1_r = torch.autograd.grad(base_mc(xs2_r, ts2), xs2_r, create_graph=True)[0]
+    g2_r = torch.autograd.grad(g1_r.sum(), xs2_r)[0]
+    torch.testing.assert_close(g2_c, g2_r, atol=1e-4, rtol=1e-4)
+
+    # FP64 high-offset input must fall back cleanly to eager FP64
+    base_64 = base_mc.double()
+    cand_64 = cand_mc.double()
+    with torch.no_grad():
+        base_64.lm_head.bias.fill_(1e9)
+        base_64.lm_head.bias[0] += 12.0
+        cand_64.load_state_dict(base_64.state_dict())
+    x64 = torch.zeros(4, 8, dtype=torch.float64)
+    t64 = torch.zeros(4, dtype=torch.long)
+    torch.testing.assert_close(cand_64(x64, t64), base_64(x64, t64), atol=0, rtol=0)

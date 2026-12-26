@@ -478,9 +478,11 @@ triton_rotary_autograd(
               "        ctx.in_shapes = (x0.shape, x1.shape, x2.shape, x3.shape)\n"
               "        ctx.in_dtypes = (x0.dtype, x1.dtype, x2.dtype, x3.dtype)\n";
     if (ranked)
-        source += "        ctx.dims = dims\n        ctx.steps = steps\n";
-    else
-        source += "        ctx.layout = layout\n";
+        source += "        ctx.dims = dims\n";
+    else {
+        source += "        ctx.layout = layout\n"
+                  "        ctx.in_strides = (x0.stride(), x1.stride(), x2.stride(), x3.stride())\n";
+    }
     source += "        return out_r, out_i\n\n"
               "    @staticmethod\n"
               "    def backward(ctx, grad_r, grad_i):\n"
@@ -506,19 +508,46 @@ triton_rotary_autograd(
                 "        load_0: bool = " + load_cond(0, "need_") + "\n"
                 "        load_1: bool = " + load_cond(1, "need_") + "\n"
                 "        load_2: bool = " + load_cond(2, "need_") + "\n"
-                "        load_3: bool = " + load_cond(3, "need_") + "\n"
-                "        bcast_0: bool = in_shapes[0] != out_shape\n"
-                "        bcast_1: bool = in_shapes[1] != out_shape\n"
-                "        bcast_2: bool = in_shapes[2] != out_shape\n"
-                "        bcast_3: bool = in_shapes[3] != out_shape\n"
-                "        dx0_raw = torch.empty(out_shape, device=ref_g.device, dtype=torch.float32 if bcast_0 else out_dtype) if need_0 else None\n"
-                "        dx1_raw = torch.empty(out_shape, device=ref_g.device, dtype=torch.float32 if bcast_1 else out_dtype) if need_1 else None\n"
-                "        dx2_raw = torch.empty(out_shape, device=ref_g.device, dtype=torch.float32 if bcast_2 else out_dtype) if need_2 else None\n"
-                "        dx3_raw = torch.empty(out_shape, device=ref_g.device, dtype=torch.float32 if bcast_3 else out_dtype) if need_3 else None\n"
-                "        size: int = ref_g.numel()\n"
-                "        block: int = ctx.block\n"
-                "        warps: int = ctx.warps\n"
-                "        grid: tuple[int] = (triton.cdiv(size, block),)\n";
+                "        load_3: bool = " + load_cond(3, "need_") + "\n";
+    if (ranked) {
+        // Recompute live strides from unpacked saved tensors so saved_tensors_hooks
+        // re-striding / CPU offload never causes stale-stride OOB loads.
+        source += "        bwd_steps = (\n"
+                  "            s0.stride() if s0 is not None else (0,) * len(in_shapes[0]),\n"
+                  "            s1.stride() if s1 is not None else (0,) * len(in_shapes[1]),\n"
+                  "            s2.stride() if s2 is not None else (0,) * len(in_shapes[2]),\n"
+                  "            s3.stride() if s3 is not None else (0,) * len(in_shapes[3]),\n"
+                  "        )\n";
+    } else {
+        source += "        bwd_layout = ctx.layout\n"
+                  "        in_strides = ctx.in_strides\n"
+                  "        if ((s0 is not None and s0.stride() != in_strides[0])\n"
+                  "                or (s1 is not None and s1.stride() != in_strides[1])\n"
+                  "                or (s2 is not None and s2.stride() != in_strides[2])\n"
+                  "                or (s3 is not None and s3.stride() != in_strides[3])):\n"
+                  "            s0 = s0.contiguous() if s0 is not None else None\n"
+                  "            s1 = s1.contiguous() if s1 is not None else None\n"
+                  "            s2 = s2.contiguous() if s2 is not None else None\n"
+                  "            s3 = s3.contiguous() if s3 is not None else None\n"
+                  "            bwd_layout = (\n"
+                  "                _mapping(out_shape, s0.shape, s0.stride()) if s0 is not None else bwd_layout[0],\n"
+                  "                _mapping(out_shape, s1.shape, s1.stride()) if s1 is not None else bwd_layout[1],\n"
+                  "                _mapping(out_shape, s2.shape, s2.stride()) if s2 is not None else bwd_layout[2],\n"
+                  "                _mapping(out_shape, s3.shape, s3.stride()) if s3 is not None else bwd_layout[3],\n"
+                  "            )\n";
+    }
+    source += "        bcast_0: bool = in_shapes[0] != out_shape\n"
+              "        bcast_1: bool = in_shapes[1] != out_shape\n"
+              "        bcast_2: bool = in_shapes[2] != out_shape\n"
+              "        bcast_3: bool = in_shapes[3] != out_shape\n"
+              "        dx0_raw = torch.empty(out_shape, device=ref_g.device, dtype=torch.float32 if bcast_0 else out_dtype) if need_0 else None\n"
+              "        dx1_raw = torch.empty(out_shape, device=ref_g.device, dtype=torch.float32 if bcast_1 else out_dtype) if need_1 else None\n"
+              "        dx2_raw = torch.empty(out_shape, device=ref_g.device, dtype=torch.float32 if bcast_2 else out_dtype) if need_2 else None\n"
+              "        dx3_raw = torch.empty(out_shape, device=ref_g.device, dtype=torch.float32 if bcast_3 else out_dtype) if need_3 else None\n"
+              "        size: int = ref_g.numel()\n"
+              "        block: int = ctx.block\n"
+              "        warps: int = ctx.warps\n"
+              "        grid: tuple[int] = (triton.cdiv(size, block),)\n";
     const std::string bwd_call =
         "_bwd_rotary_KEY[grid]("
         "s0 if s0 is not None else ref_g, s1 if s1 is not None else ref_g, "
@@ -526,7 +555,7 @@ triton_rotary_autograd(
         "dr if has_dr else ref_g, di if has_di else ref_g, "
         "dx0_raw if need_0 else ref_g, dx1_raw if need_1 else ref_g, "
         "dx2_raw if need_2 else ref_g, dx3_raw if need_3 else ref_g, size"
-        + std::string(ranked ? ", ctx.dims, ctx.steps" : ", ctx.layout")
+        + std::string(ranked ? ", ctx.dims, bwd_steps" : ", bwd_layout")
         + ", HAS_DR=has_dr, HAS_DI=has_di, "
           "LOAD_0=load_0, LOAD_1=load_1, LOAD_2=load_2, LOAD_3=load_3, "
           "NEED_0=need_0, NEED_1=need_1, NEED_2=need_2, NEED_3=need_3, "

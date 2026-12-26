@@ -173,16 +173,31 @@ def _pl_can_chunk_ce(
     head_or_weight: _pl_Any,
     targets: _pl_Any,
     is_module: bool,
+    require_2d: bool = False,
+    target_flattened: bool = True,
 ) -> bool:
     if _pl_execution_mode() or not _pl_tensor(x) or not _pl_tensor(targets):
         return False
-    if not x.is_floating_point() or x.ndim < 2 or targets.dtype != _pl_torch.long:
+    if (
+        x.dtype not in (_pl_torch.float16, _pl_torch.bfloat16, _pl_torch.float32)
+        or x.ndim < 2
+        or x.shape[-1] <= 0
+        or targets.dtype != _pl_torch.long
+    ):
         return False
     if targets.device != x.device:
         return False
-    tokens: int = x.numel() // x.shape[-1]
-    if tokens <= 0 or targets.numel() != tokens:
-        return False
+    if require_2d:
+        # Unflattened F.cross_entropy treats dim=1 as class axis for >=3D tensors;
+        # chunked last-dim CE is only semantically identical when logits are 2D (N, V).
+        if x.ndim != 2 or targets.ndim != 1 or targets.shape[0] != x.shape[0]:
+            return False
+    else:
+        tokens: int = x.numel() // x.shape[-1]
+        if tokens <= 0 or targets.numel() != tokens:
+            return False
+        if not target_flattened and targets.ndim != 1:
+            return False
     if is_module:
         if not _pl_plain(head_or_weight, _pl_torch.nn.Linear):
             return False
@@ -272,6 +287,47 @@ def _pl_chunked_ce(
                     if ctx.reduction == "mean"
                     else grad_out.float()
                 )
+                csize: int = ctx.chunk_size
+                ign: int = ctx.ignore_index
+                higher_order: bool = _pl_torch.is_grad_enabled()
+                if higher_order:
+                    dh_chunks: list[_pl_torch.Tensor] = []
+                    dw_acc: _pl_torch.Tensor | None = None
+                    db_acc: _pl_torch.Tensor | None = None
+                    vocab: int = weight.shape[0]
+                    for start in range(0, n_tok, csize):
+                        end = min(start + csize, n_tok)
+                        hc = h_2d[start:end]
+                        tc = t_1d[start:end]
+                        valid_c = tc != ign
+                        safe_tc = _pl_torch.where(valid_c, tc, 0)
+                        logits_c = _pl_torch.nn.functional.linear(
+                            hc, weight, bias
+                        ).float()
+                        oh = _pl_torch.nn.functional.one_hot(safe_tc, vocab).to(
+                            _pl_torch.float32
+                        )
+                        dlogits = (_pl_torch.softmax(logits_c, dim=-1) - oh) * (
+                            valid_c.to(_pl_torch.float32).unsqueeze(1) * scale
+                        )
+                        if need_b and bias is not None:
+                            part_b = dlogits.sum(dim=0)
+                            db_acc = part_b if db_acc is None else db_acc + part_b
+                        dlogits_cast = dlogits.to(h.dtype)
+                        if need_h:
+                            dh_chunks.append(dlogits_cast @ weight)
+                        if need_w:
+                            part_w = (dlogits_cast.t() @ hc).float()
+                            dw_acc = part_w if dw_acc is None else dw_acc + part_w
+                    dh = (
+                        _pl_torch.cat(dh_chunks, dim=0).reshape(h.shape)
+                        if need_h
+                        else None
+                    )
+                    dw_out = dw_acc.to(weight.dtype) if dw_acc is not None else None
+                    db_out = db_acc.to(bias.dtype) if db_acc is not None else None
+                    return (dh, dw_out, db_out, None, None, None, None)
+
                 dh_2d = _pl_torch.empty_like(h_2d) if need_h else None
                 dw = (
                     _pl_torch.zeros_like(weight, dtype=_pl_torch.float32)
@@ -283,8 +339,6 @@ def _pl_chunked_ce(
                     if (need_b and bias is not None)
                     else None
                 )
-                csize: int = ctx.chunk_size
-                ign: int = ctx.ignore_index
                 for start in range(0, n_tok, csize):
                     end = min(start + csize, n_tok)
                     hc = h_2d[start:end]

@@ -634,12 +634,41 @@ def test_broadcast_identity_and_shared_grad():
         check_undefined_grad=False,
     )
 
-    # 2. Pure identity pointwise (x + y): zero _bwd_kernel, zero saved tensors
+    # 2. Pure identity pointwise (x + y): zero _bwd_kernel, zero saved tensors, true zero-copy even for expanded grad_out
     add_prog = emission.KernelProgram("pointwise", 2, [("add", [0, 1], None)])
-    _, add_src = _exec_launcher(add_prog, "id_add")
+    add_launch, add_src = _exec_launcher(add_prog, "id_add")
     assert "def _bwd_kernel_id_add(" not in add_src
     assert "ctx.save_for_backward(" not in add_src
+    assert "grad_out.contiguous()" not in add_src
     _check_parity("id_add", add_prog, lambda a, b: a + b, [h, torch.randn_like(h)])
+    _check_parity(
+        "id_add_expanded_grad",
+        add_prog,
+        lambda a, b: a + b,
+        [h, torch.randn_like(h)],
+        grad_out=torch.tensor(1.0).expand_as(h),
+    )
+
+    # P1-5: saved_tensors_hooks re-striding MUST NOT corrupt Broadcast VJP backward!
+    bc_mul_prog = emission.KernelProgram("pointwise", 2, [("mul", [0, 1], None)], broadcast_inputs=[1])
+    bc_mul_launch, _ = _exec_launcher(bc_mul_prog, "bc_restride")
+    xa = torch.randn(2, 3, 4, requires_grad=True)
+    xb = torch.randn(3, 4, requires_grad=True)
+    xa_ref = xa.detach().clone().requires_grad_(True)
+    xb_ref = xb.detach().clone().requires_grad_(True)
+    g_rs = torch.randn(2, 3, 4)
+
+    def _restride_pack(t: torch.Tensor) -> torch.Tensor:
+        if t.ndim >= 2:
+            return t.detach().transpose(-2, -1).contiguous().transpose(-2, -1)
+        return t.detach()
+
+    with torch.autograd.graph.saved_tensors_hooks(_restride_pack, lambda t: t):
+        y_rs = bc_mul_launch((xa, xb), 64, 4)
+    y_rs.backward(g_rs)
+    (xa_ref * xb_ref).backward(g_rs)
+    torch.testing.assert_close(xa.grad, xa_ref.grad, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(xb.grad, xb_ref.grad, atol=1e-5, rtol=1e-5)
 
     # 3. Fern-R erasure-combine: x0 + sigmoid(lam)*ht + sigmoid(g)*(a_t + y_ffn)
     er_prog = emission.KernelProgram(
@@ -766,6 +795,28 @@ def test_source_optimize_training_rotary(tmp_dir: Path):
                 torch.testing.assert_close(s_o.grad, s_r.grad, atol=5e-5, rtol=5e-5)
             else:
                 assert c_o.grad is None and s_o.grad is None
+
+        # P1-5: saved_tensors_hooks making unpacked strided qr/qi contiguous must NEVER read OOB!
+        q_h = q0.clone().requires_grad_(True)
+        k_h = k0.clone().requires_grad_(True)
+        c_h = c0.clone().requires_grad_(True)
+        s_h = s0.clone().requires_grad_(True)
+        q_hr = q0.clone().requires_grad_(True)
+        k_hr = k0.clone().requires_grad_(True)
+        c_hr = c0.clone().requires_grad_(True)
+        s_hr = s0.clone().requires_grad_(True)
+        with torch.autograd.graph.saved_tensors_hooks(
+            lambda t: t.detach().contiguous(), lambda t: t
+        ):
+            qo_h, ko_h = opt_m(q_h, k_h, c_h, s_h)
+        qo_hr, ko_hr = ref_m(q_hr, k_hr, c_hr, s_hr)
+        gq_h, gk_h = torch.randn_like(qo_hr), torch.randn_like(ko_hr)
+        (qo_h * gq_h).sum().add((ko_h * gk_h).sum()).backward()
+        (qo_hr * gq_h).sum().add((ko_hr * gk_h).sum()).backward()
+        torch.testing.assert_close(q_h.grad, q_hr.grad, atol=2e-5, rtol=2e-5)
+        torch.testing.assert_close(k_h.grad, k_hr.grad, atol=2e-5, rtol=2e-5)
+        torch.testing.assert_close(c_h.grad, c_hr.grad, atol=5e-5, rtol=5e-5)
+        torch.testing.assert_close(s_h.grad, s_hr.grad, atol=5e-5, rtol=5e-5)
 
         stats = gpu_helper.proofline_dispatch_stats()
         assert len(stats) == 2
