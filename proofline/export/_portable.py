@@ -355,15 +355,8 @@ def _pl_chunked_ce(
                     else None
                 )
                 is_fp16: bool = h.dtype == _pl_torch.float16
-                w_scale: _pl_torch.Tensor | None = None
-                w_safe: _pl_torch.Tensor = weight
-                if is_fp16 and dh_2d is not None:
-                    # Row L1 norm of (softmax - one_hot) is <= 2; scale weight on-device if |w| > 16384
-                    # so dlogits @ w_safe is mathematically bounded <= 32768 (zero FP16 overflow, zero host sync).
-                    w_scale = (
-                        weight.abs().amax().float().mul(2.0 / 32768.0).clamp_min(1.0)
-                    )
-                    w_safe = (weight.float() / w_scale).to(_pl_torch.float16)
+                scale_d: _pl_torch.Tensor = scale.to(h.dtype)
+                use_mm_fp32_out: bool = is_fp16 and h.is_cuda
                 for start in range(0, n_tok, csize):
                     end = min(start + csize, n_tok)
                     hc = h_2d[start:end]
@@ -375,34 +368,63 @@ def _pl_chunked_ce(
                     del logits_c
                     valid_f = valid_c.to(dlogits.dtype).unsqueeze(1)
                     dlogits.scatter_add_(1, safe_tc.unsqueeze(1), -valid_f)
-                    dlogits.mul_(valid_f)
-                    if db is not None:
-                        db.add_(dlogits.sum(dim=0, dtype=_pl_torch.float32))
-                    if dh_2d is not None:
-                        dh_c = (dlogits @ w_safe).float()
-                        if w_scale is not None:
-                            dh_c.mul_(w_scale)
-                        dh_2d[start:end] = dh_c.mul_(scale).to(h.dtype)
-                    if dw is not None:
-                        if is_fp16:
-                            # |dlogits| <= 1, so scaling tiny (chunk, D) hc by max(|hc|)*chunk/16384
-                            # bounds every FP16 GEMM output entry <= 16384 while accumulating exact
-                            # unscaled cross-chunk cancellation in FP32 (zero FP16 overflow & zero NaN!).
-                            c_scale = (
-                                hc.abs()
-                                .amax()
-                                .float()
-                                .mul(float(end - start) / 16384.0)
-                                .clamp_min(1.0)
-                            )
-                            hc_safe = (hc.float() / c_scale).to(_pl_torch.float16)
-                            dw.add_((dlogits.t() @ hc_safe).float().mul_(c_scale))
-                        else:
+                    if is_fp16:
+                        # Keep FP16 dlogits unscaled in [-1, 1] and accumulate GEMMs directly
+                        # into FP32 (via native CUDA mm(..., out_dtype=float32) or vocab-tiled
+                        # FP32 fallback) so FP16 never overflows, underflows, or pollutes across chunks.
+                        dlogits.mul_(valid_f)
+                        if db is not None:
+                            db.add_(dlogits.sum(dim=0, dtype=_pl_torch.float32))
+                        if dh_2d is not None:
+                            dh_c: _pl_torch.Tensor | None = None
+                            if use_mm_fp32_out:
+                                try:
+                                    dh_c = _pl_torch.mm(
+                                        dlogits, weight, out_dtype=_pl_torch.float32
+                                    )
+                                except (TypeError, NotImplementedError, RuntimeError):
+                                    use_mm_fp32_out = False
+                            if dh_c is None:
+                                dh_c = hc.new_zeros(
+                                    (end - start, hc.shape[1]), dtype=_pl_torch.float32
+                                )
+                                vocab_n: int = weight.shape[0]
+                                for v0 in range(0, vocab_n, 4096):
+                                    v1 = min(v0 + 4096, vocab_n)
+                                    dh_c.addmm_(
+                                        dlogits[:, v0:v1].float(), weight[v0:v1].float()
+                                    )
+                            dh_2d[start:end] = dh_c.mul_(scale).to(_pl_torch.float16)
+                        if dw is not None:
+                            dw_c: _pl_torch.Tensor | None = None
+                            if use_mm_fp32_out:
+                                try:
+                                    dw_c = _pl_torch.mm(
+                                        dlogits.t(), hc, out_dtype=_pl_torch.float32
+                                    )
+                                except (TypeError, NotImplementedError, RuntimeError):
+                                    use_mm_fp32_out = False
+                            if dw_c is None:
+                                dw_c = _pl_torch.mm(dlogits.t().float(), hc.float())
+                            dw.add_(dw_c)
+                    else:
+                        # FP32 & BF16 have full 8-bit exponent (up to 3.4e38): pre-GEMM scaling
+                        # matches eager log_softmax_backward without overflow on large mean batches.
+                        dlogits.mul_(valid_f * scale_d)
+                        if db is not None:
+                            db.add_(dlogits.sum(dim=0, dtype=_pl_torch.float32))
+                        if dh_2d is not None:
+                            dh_2d[start:end] = dlogits @ weight
+                        if dw is not None:
                             dw.add_((dlogits.t() @ hc).float())
                     del dlogits
                 dh = dh_2d.reshape(h.shape) if dh_2d is not None else None
-                dw_out = dw.mul_(scale).to(weight.dtype) if dw is not None else None
-                db_out = db.mul_(scale).to(bias.dtype) if db is not None else None
+                if is_fp16:
+                    dw_out = dw.mul_(scale).to(weight.dtype) if dw is not None else None
+                    db_out = db.mul_(scale).to(bias.dtype) if db is not None else None
+                else:
+                    dw_out = dw.to(weight.dtype) if dw is not None else None
+                    db_out = db.to(bias.dtype) if db is not None else None
                 return (dh, dw_out, db_out, None, None, None, None)
 
         fn = _ChunkedLinearCE

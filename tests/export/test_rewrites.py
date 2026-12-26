@@ -664,3 +664,91 @@ def test_chunked_ce_regression_counterexamples() -> None:
         c_c(xc_in, tc_in).backward(g_t)
         assert torch.isfinite(c_c.lm_head.weight.grad).all()
         torch.testing.assert_close(c_c.lm_head.weight.grad[0], b_c.lm_head.weight.grad[0], atol=1e-2, rtol=1e-2)
+
+    # FP16 asymmetric cross-feature cancellation (2nd dim +-1000 must NEVER pollute 1st dim +-0.25!)
+    body_asym = f"""
+        import torch.nn.functional as F
+
+        class Network(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lm_head = nn.Linear(2, {vocab}, bias=False)
+                with torch.no_grad():
+                    self.lm_head.weight.zero_()
+
+            def forward(self, x, targets):
+                return F.cross_entropy(self.lm_head(x), targets, reduction="sum")
+    """
+    xa = torch.zeros((4096, 2), dtype=torch.float16)
+    xa[:2048, 0] = 0.25
+    xa[2048:, 0] = -0.25
+    xa[0, 1] = 1000.0
+    xa[1, 1] = -1000.0
+    ta = torch.zeros(4096, dtype=torch.long)
+    ba, ca, _ = _edit(body_asym, xa, ta, semantics="numerical", mode="training")
+    ba, ca = ba.half(), ca.half()
+    ca.load_state_dict(ba.state_dict())
+    ba(xa, ta).backward(torch.tensor(64.0, dtype=torch.float16))
+    ca(xa, ta).backward(torch.tensor(64.0, dtype=torch.float16))
+    torch.testing.assert_close(ca.lm_head.weight.grad[0, 0], ba.lm_head.weight.grad[0, 0], atol=1e-3, rtol=1e-3)
+
+    # FP16 ignored-token isolation (huge ignored token 65504 must NOT zero valid 0.0001 gradients!)
+    body_ign = f"""
+        import torch.nn.functional as F
+
+        class Network(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lm_head = nn.Linear(1, {vocab}, bias=False)
+                with torch.no_grad():
+                    self.lm_head.weight.zero_()
+
+            def forward(self, x, targets):
+                return F.cross_entropy(self.lm_head(x), targets, ignore_index=-100, reduction="sum")
+    """
+    xi = torch.full((2048, 1), 1e-4, dtype=torch.float16)
+    xi[-1, 0] = 65504.0
+    ti = torch.zeros(2048, dtype=torch.long)
+    ti[-1] = -100
+    bi, ci, _ = _edit(body_ign, xi, ti, semantics="numerical", mode="training")
+    bi, ci = bi.half(), ci.half()
+    ci.load_state_dict(bi.state_dict())
+    bi(xi, ti).backward()
+    ci(xi, ti).backward()
+    torch.testing.assert_close(ci.lm_head.weight.grad[0], bi.lm_head.weight.grad[0], atol=1e-3, rtol=1e-2)
+
+    # FP16 single-token dH with large upstream GradScaler gradient (65504) must NOT underflow to 0!
+    body_dh = f"""
+        import torch.nn.functional as F
+
+        class Network(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lm_head = nn.Linear(1, {vocab}, bias=False)
+                with torch.no_grad():
+                    self.lm_head.weight.zero_()
+                    self.lm_head.weight[1, 0] = 1e-4
+
+            def forward(self, x, targets):
+                return F.cross_entropy(self.lm_head(x), targets, reduction="mean")
+    """
+    xd0 = torch.zeros((1, 1), dtype=torch.float16)
+    td0 = torch.zeros(1, dtype=torch.long)
+    bd, cd, _ = _edit(body_dh, xd0, td0, semantics="numerical", mode="training")
+    bd, cd = bd.half(), cd.half()
+    cd.load_state_dict(bd.state_dict())
+    xd_r = xd0.clone().requires_grad_(True)
+    xd_c = xd0.clone().requires_grad_(True)
+    bd(xd_r, td0).backward(torch.tensor(65504.0, dtype=torch.float16))
+    cd(xd_c, td0).backward(torch.tensor(65504.0, dtype=torch.float16))
+    assert xd_c.grad.abs().item() > 1e-3
+    torch.testing.assert_close(xd_c.grad, xd_r.grad, atol=1e-4, rtol=2e-2)
+
+    # FP32 huge-magnitude mean reduction (1e36) must stay finite (matching pre-GEMM scaling)!
+    x36 = torch.full((2048, 1), 1e36, dtype=torch.float32)
+    t36 = torch.zeros(2048, dtype=torch.long)
+    b36, c36, _ = _edit(body_fp16, x36, t36, semantics="numerical", mode="training")
+    b36(x36, t36).backward()
+    c36(x36, t36).backward()
+    assert torch.isfinite(c36.lm_head.weight.grad).all()
+    torch.testing.assert_close(c36.lm_head.weight.grad[0], b36.lm_head.weight.grad[0], atol=0.0, rtol=1e-4)
