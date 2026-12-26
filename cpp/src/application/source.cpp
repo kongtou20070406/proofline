@@ -287,7 +287,10 @@ evaluate(Study& result, const Request& request) {
     if (!request.programs.empty())
         result.program_choice = choose_program(request);
     const machine::Target* target = local_target(result, request);
-    result.settings = request.settings.for_program(*result.linked, request.link.members);
+    deploy::Settings requested = request.settings;
+    if (!requested.dtype.empty())
+        requested.explicit_dtype = true;
+    result.settings = requested.for_program(*result.linked, request.link.members);
     result.optimized =
         transformation::tensor_ir::optimize(result.linked->program, request.policy, target);
     deploy::Analysis analysis(

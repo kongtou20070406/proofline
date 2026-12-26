@@ -430,3 +430,48 @@ class Plain(nn.Module):
             assert actual["us"] == pytest.approx(expected["us"])
             assert actual["us"] > 0
     assert mixed["fp16"][1]["bytes"] < mixed["fp32"][1]["bytes"]
+
+
+def test_legacy_zero_format_rates_fall_back_for_gemm_cost(tmp_path: Path) -> None:
+    model: Path = tmp_path / "gemm_fallback.py"
+    model.write_text(
+        """from torch import nn
+class LinearRelu(nn.Module):
+    def forward(self, x, w):
+        return (x @ w).relu()
+""",
+        encoding="utf-8",
+    )
+    cases: tuple[tuple[str, Record, float], ...] = (
+        ("fp16", {"F": 12e12, "F_fp16": 0.0, "BW": 50e9}, 12e12),
+        ("bf16", {"F_fp16": 7e12, "F_bf16": 0.0, "BW": 50e9}, 7e12),
+    )
+    for dtype, profile, expected_rate in cases:
+        report: Record = compile_files(
+            model,
+            stage="optimize",
+            entry="LinearRelu",
+            inputs={
+                "x": {"shape": [128, 256], "dtype": dtype, "device": "cuda"},
+                "w": {"shape": [256, 256], "dtype": dtype, "device": "cuda"},
+            },
+            semantics="numerical",
+            profile=profile,
+        )
+        plan: Record = report["optimization"]
+        assert plan["target"]["peak_flops"] == expected_rate
+        choice: Record = plan["functions"][0]["gpu_choices"][0]
+        assert choice["original"]["us"] > 0
+
+    disabled: Record = compile_files(
+        model,
+        stage="optimize",
+        entry="LinearRelu",
+        inputs={
+            "x": {"shape": [128, 256], "dtype": "fp16", "device": "cuda"},
+            "w": {"shape": [256, 256], "dtype": "fp16", "device": "cuda"},
+        },
+        semantics="numerical",
+        profile={"F": 12e12, "BW": 50e9, "peak_flops": 0.0},
+    )
+    assert disabled["optimization"]["target"]["peak_flops"] == 0.0
