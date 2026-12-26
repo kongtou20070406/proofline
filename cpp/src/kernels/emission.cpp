@@ -360,6 +360,15 @@ emit_tiled_gemm(
 }
 
 std::string
+emit_autograd_launcher(const KernelProgram& program, const std::string& key, bool dynamic_epsilon) {
+    check_program(program);
+    validate_key(key);
+    if (!supports_autograd(program))
+        throw std::invalid_argument("Kernel program does not support fused Triton autograd");
+    return emission::triton_autograd(program, key, dynamic_epsilon, emission::LaunchMode::Legacy);
+}
+
+std::string
 emit_dynamic_norm(const KernelProgram& kernel, const std::string& key) {
     check_program(kernel);
     validate_key(key);
@@ -469,8 +478,10 @@ emit_binding(
         << "), hot_threshold="
         << domain.hot_threshold
         << ", capacity="
-        << domain.capacity
-        << ",\n)\n";
+        << domain.capacity;
+    if (domain.autograd)
+        stream << ", autograd=True";
+    stream << ",\n)\n";
     return {std::move(guard), stream.str()};
 }
 
@@ -483,17 +494,30 @@ emit_site(
     const LaunchDomain& domain,
     const std::string& key
 ) {
+    if (domain.autograd && (backend != Backend::Triton || !supports_autograd(program))) {
+        Guard declined{};
+        declined.reason = "training mode requires a differentiable Triton kernel";
+        return {std::move(declined), {}};
+    }
     KernelArtifact site = emit_binding(program, backend, dtype, semantics, domain, key, key);
     if (site.guard.supported) {
-        const std::string launcher = backend == Backend::Triton
-                                         ? emission::triton(
-                                               program,
-                                               key,
-                                               emission::TritonForm::Standard,
-                                               nullptr,
-                                               emission::LaunchMode::Dispatched
-                                           )
-                                         : emission::cuda(program, key);
+        const std::string launcher =
+            domain.autograd
+                ? emission::triton_autograd(
+                      program,
+                      key,
+                      false,
+                      emission::LaunchMode::Dispatched
+                  )
+            : backend == Backend::Triton
+                ? emission::triton(
+                      program,
+                      key,
+                      emission::TritonForm::Standard,
+                      nullptr,
+                      emission::LaunchMode::Dispatched
+                  )
+                : emission::cuda(program, key);
         site.source = launcher + "\n\n" + site.source;
     }
     return site;

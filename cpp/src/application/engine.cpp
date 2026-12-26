@@ -111,6 +111,15 @@ Engine::compile(const CompilationRequest& request, const Progress& progress) con
             decision = std::move(rows[i]);
             if (decision.variants.empty())
                 continue;
+            if (request.autograd
+                && (request.backend != kernels::Backend::Triton
+                    || !kernels::supports_autograd(site.program))) {
+                decision.variants.clear();
+                decision.expected_us = decision.baseline_us;
+                decision.reason =
+                    "training mode omits forward-only kernel without analytic backward";
+                continue;
+            }
             const kernels::KernelArtifact fragment = transformation::emit_dispatch_site(
                 site.program,
                 request.backend,
@@ -118,7 +127,8 @@ Engine::compile(const CompilationRequest& request, const Progress& progress) con
                 request.semantics,
                 decision,
                 request.mode,
-                site.name
+                site.name,
+                request.autograd
             );
             if (!fragment.guard.supported)
                 throw std::logic_error(
@@ -143,6 +153,7 @@ Engine::compile(const kernels::KernelProgram& program, KernelOptions options) co
     request.workloads.front() = std::move(options.workload);
     request.mode = options.mode;
     request.dynamic = options.dynamic;
+    request.autograd = options.autograd;
     request.backend = options.backend;
     request.dtype = std::move(options.dtype);
     request.semantics = std::move(options.semantics);

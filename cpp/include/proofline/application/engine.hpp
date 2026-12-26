@@ -38,6 +38,7 @@ struct CompilationRequest {
     std::string semantics{"exact"};
     transformation::Specialize mode{transformation::Specialize::Aot};
     bool dynamic{true};
+    bool autograd{false};
 };
 
 struct KernelOptions {
@@ -47,6 +48,7 @@ struct KernelOptions {
     Workload workload;
     transformation::Specialize mode{transformation::Specialize::Aot};
     bool dynamic{true};
+    bool autograd{false};
 };
 
 struct Compilation {

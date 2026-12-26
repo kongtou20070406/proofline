@@ -26,7 +26,7 @@ struct Region {
 };
 
 struct Runtime {
-    bool triton{}, direct{}, adaptive{}, instrument{}, phased{};
+    bool triton{}, direct{}, adaptive{}, instrument{}, phased{}, autograd{};
     bool generated{}, library{};
     bool layout{}, broadcast{}, reductions{}, live_order{}, interpreter_context{};
     std::string mode;
@@ -37,6 +37,7 @@ struct Runtime {
           adaptive(settings.dispatch == Dispatch::Adaptive),
           instrument(settings.instrument_dispatch),
           phased(multiple_rows),
+          autograd(settings.allows_training_autograd()),
           mode(name(settings.dispatch)) {}
 
     void emit(const graph_fusion::DeviceSite&, std::vector<Helper>&) const;

@@ -71,6 +71,7 @@ struct Settings {
     [[nodiscard]] std::string_view kernel_name() const;
     [[nodiscard]] DevicePolicy device_policy() const;
     [[nodiscard]] bool allows_device_kernels() const;
+    [[nodiscard]] bool allows_training_autograd() const;
     [[nodiscard]] bool allows_library_regions() const;
     [[nodiscard]] bool allows_cuda_graphs() const;
 };

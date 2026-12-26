@@ -55,7 +55,8 @@ bind_engine(py::module_& module) {
                std::string dtype,
                std::string semantics,
                const std::string& mode,
-               bool dynamic) {
+               bool dynamic,
+               bool autograd) {
                 CompilationRequest request{
                     {},
                     std::move(workloads),
@@ -63,7 +64,8 @@ bind_engine(py::module_& module) {
                     std::move(dtype),
                     std::move(semantics),
                     specialization_mode(mode),
-                    dynamic
+                    dynamic,
+                    autograd
                 };
                 request.sites.reserve(sites.size());
                 for (auto& [name, program, workload] : sites)
@@ -77,6 +79,7 @@ bind_engine(py::module_& module) {
             py::arg("semantics"),
             py::arg("mode"),
             py::arg("dynamic"),
+            py::arg("autograd") = false,
             py::call_guard<py::gil_scoped_release>()
         );
 }

@@ -42,7 +42,12 @@ internal_range(const semantics::Computation&, std::span<const Id> members);
 
 // Source-only obligations of a module invocation. Both ordinary physical
 // launches and normalized multi-operation patterns use the same contract.
-void observe_module_entry(DeviceSite&, deploy::Alternative&, const std::string& owner);
+void observe_module_entry(
+    DeviceSite&,
+    deploy::Alternative&,
+    const std::string& owner,
+    bool training_autograd = false
+);
 
 [[nodiscard]] bool bind_module_guards(
     DeviceSite& site,

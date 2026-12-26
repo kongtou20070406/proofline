@@ -13,7 +13,8 @@ namespace proofline::transformation {
     std::string_view semantics,
     const Portfolio& portfolio,
     Specialize mode,
-    const std::string& name = "region"
+    const std::string& name = "region",
+    bool autograd = false
 );
 
 // Prefix once with kernels::kernel_preamble(backend) when composing sites.
@@ -24,6 +25,7 @@ namespace proofline::transformation {
     std::string_view semantics,
     const Portfolio& portfolio,
     Specialize mode,
-    const std::string& name
+    const std::string& name,
+    bool autograd = false
 );
 } // namespace proofline::transformation
