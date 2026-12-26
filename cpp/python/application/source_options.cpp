@@ -395,7 +395,7 @@ configure_target(
     // Only a rate lookup needs a concrete format before linkage. Portable
     // queries infer it directly from the resolved arguments, including on
     // a session reprice that reuses the linked image.
-    std::string& dtype = request.settings.dtype;
+    std::string dtype = request.settings.dtype;
     if (dtype.empty()) {
         if (image && image->program)
             dtype = transformation::deploy::target_dtype(
@@ -460,21 +460,35 @@ configure_target(
             it->second.element_bytes = machine::nominal(format).element_bytes;
         return it->second;
     };
+    const auto positive_rate = [&](double fallback, std::initializer_list<const char*> keys) {
+        for (const char* key : keys) {
+            if (!supplied(key))
+                continue;
+            const double value = measurement(profile[key], key);
+            if (value > 0.)
+                return value;
+        }
+        return fallback;
+    };
     machine::Rate& primary = quote(dtype);
     const auto overlay = [&](const std::string& format) {
         const std::string key = "F_" + format;
         if (supplied(key.c_str()) || supplied("F") || (format == "bf16" && supplied("F_fp16"))) {
             machine::Rate& record = quote(format);
-            record.peak_flops = format == "bf16"
-                                    ? number(key.c_str(), record.peak_flops, {{"F_fp16"}, {"F"}})
-                                    : number(key.c_str(), record.peak_flops, {{"F"}});
+            record.peak_flops =
+                format == "bf16"
+                    ? positive_rate(record.peak_flops, {key.c_str(), "F_fp16", "F"})
+                    : positive_rate(record.peak_flops, {key.c_str(), "F"});
         }
     };
     overlay(dtype);
     for (const std::string_view format : machine::accelerator_formats)
         if (format != dtype)
             overlay(std::string(format));
-    target.scalar_flops = number("scalar_flops", target.scalar_flops, {{"F_fp32"}, {"F"}});
+    target.scalar_flops =
+        supplied("scalar_flops")
+            ? measurement(profile["scalar_flops"], "scalar_flops")
+            : positive_rate(target.scalar_flops, {"F_fp32", "F"});
     if (supplied("format_rates")) {
         // Both the editable mapping and serialized [format, rate] pairs
         // carry the same override table.

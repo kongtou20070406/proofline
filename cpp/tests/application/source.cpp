@@ -31,7 +31,7 @@ offline_placement() {
     request.link.inputs = {{"x", value}, {"y", value}};
     const source::Study portable = source::study(image, request);
     assert(!portable.deployment && portable.image.files.empty());
-    assert(portable.settings.dtype == "fp16");
+    assert(portable.settings.dtype == "fp16" && !portable.settings.explicit_dtype);
     assert(portable.settings.device_policy() == deploy::DevicePolicy::Portable);
     const auto& plans = portable.graph_plans.at(fn.symbol);
     assert(plans.size() == 1);
@@ -42,6 +42,21 @@ offline_placement() {
     const auto& selected = cut.decision->variants.at(cut.decision->selected);
     assert(!selected.score_us);
     assert(selected.cost.bytes == 11 * 37 * 3 * sizeof(std::uint16_t));
+
+    // Legacy native callers specifying settings.dtype directly keep explicit
+    // dtype semantics identical to the Python bindings.
+    source::Request explicit_fp32 = request;
+    explicit_fp32.settings.dtype = "fp32";
+    const source::Study forced = source::study(image, explicit_fp32);
+    assert(forced.settings.dtype == "fp32" && forced.settings.explicit_dtype);
+    const auto& forced_cut = forced.graph_plans.at(fn.symbol).front();
+    assert(forced_cut.id == cut.id && forced_cut.dtype == "fp32");
+    assert(
+        forced_cut.alternatives.front().port_issue
+        && forced_cut.alternatives.front().port_issue->kind
+               == transformation::graph_fusion::PortIssue::Kind::Dtype
+    );
+    assert(forced_cut.decision && forced_cut.decision->selected == 0);
 
     for (auto& [name, type] : request.link.inputs)
         type.device = "cpu";
