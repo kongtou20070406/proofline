@@ -2,8 +2,62 @@
 
 #include <cassert>
 
+namespace {
+
+// An embedding using the native SDK may have neither CPython nor a target
+// profile. Deployment constraints still apply to the same physical problem.
+void
+offline_placement() {
+    using namespace proofline;
+    using namespace proofline::semantics;
+    namespace source = application::source;
+    namespace deploy = transformation::deploy;
+    source::Image image;
+    Function& fn = image.program.emplace().functions.emplace_back();
+    fn.symbol = "feature";
+    fn.parameters = {"x", "y"};
+    fn.blocks.push_back({0, 0, "entry"});
+    fn.terms = {
+        {17, "argument", {}, Effect::Pure, {}, 0, {}, {}, {}, {{"name", "x"}}},
+        {21, "argument", {}, Effect::Pure, {}, 0, {}, {}, {}, {{"name", "y"}}},
+        {55, "add", {17, 21}},
+        {73, "relu", {55}}
+    };
+    fn.outputs = {73};
+    source::Request request;
+    request.view = source::View::Optimize;
+    request.link.entry = fn.symbol;
+    const ValueType value{Shape{"11", "37"}, "float16"};
+    request.link.inputs = {{"x", value}, {"y", value}};
+    const source::Study portable = source::study(image, request);
+    assert(!portable.deployment && portable.image.files.empty());
+    assert(portable.settings.dtype == "fp16");
+    assert(portable.settings.device_policy() == deploy::DevicePolicy::Portable);
+    const auto& plans = portable.graph_plans.at(fn.symbol);
+    assert(plans.size() == 1);
+    const auto& cut = plans.front();
+    assert(!cut.id.empty() && cut.root == 73);
+    assert(cut.outputs == std::vector<Id>{73});
+    assert(cut.decision && cut.decision->selected);
+    const auto& selected = cut.decision->variants.at(cut.decision->selected);
+    assert(!selected.score_us);
+    assert(selected.cost.bytes == 11 * 37 * 3 * sizeof(std::uint16_t));
+
+    for (auto& [name, type] : request.link.inputs)
+        type.device = "cpu";
+    const source::Study cpu = source::study(image, request);
+    const auto& cpu_cut = cpu.graph_plans.at(fn.symbol).front();
+    assert(cpu.settings.device_policy() == deploy::DevicePolicy::NonCudaPlacement);
+    assert(cpu_cut.id == cut.id && cpu_cut.members == cut.members);
+    assert(cpu_cut.decision && cpu_cut.decision->selected == 0);
+    assert(cpu.optimized->functions.front().blocks.size() == 1);
+}
+
+} // namespace
+
 int
 main() {
+    offline_placement();
     using namespace proofline;
     using namespace proofline::application::source;
     using namespace proofline::semantics;

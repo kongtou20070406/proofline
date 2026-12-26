@@ -18,6 +18,30 @@ deployment report, look for `row_demand` and the selected implementation:
 | `slice_pushdown` | Move a row selection to the start of the row-local producer chain. |
 | `attention_tail` | Propagate a suffix across the final block, narrowing attention and its downstream work together. |
 
+## Trace a demand without a Python checkout
+
+The [native plan](../cpp/include/proofline/transformation/demand.hpp) is a
+value in `deploy::WorkloadPlans`. Inspect `optimization.row_choices` before
+looking at the deployment. A demand names the requesting SSA value, the
+requested domain and the earliest eligible producer. A stream names the
+complete computation it covers and the alternative panel widths. A cost
+comparison can use allocation counts and work even on an offline compile
+host. A hardware profile adds timing; a source checkout adds placement.
+
+The [use-edge walk](../cpp/src/transformation/demand_plan.cpp) follows the
+data operand specified by the operator schema. It records branch predicates,
+residual uses, head merges, callee transfers and final-iteration constraints
+as semantic IDs. The [source projection](../cpp/src/transformation/demand.cpp)
+binds those uses to the original Python expressions. For example, a stride
+bound assigned after a projection can be consumed as an integer value at
+the earlier call. An explicit numeric dimension on a feature reduction adds a rank
+condition at the transport boundary; an end-relative dimension is independent
+of leading batch axes. A shared reshape tuple is adjusted only at the merge
+that requested fewer rows. This separates deciding which iteration space
+is needed from rewriting the producing code, as in the
+[MLIR Transform tutorial](https://arxiv.org/abs/2404.19350) and
+[TilingInterface](https://github.com/llvm/llvm-project/blob/main/mlir/include/mlir/Interfaces/TilingInterface.td).
+
 ## What makes a row local?
 
 For a selection $S$ of rows and a producer $P$, the required identity is
@@ -27,7 +51,7 @@ have this property. A softmax over the row axis does not. The
 [row transfer functions](../cpp/src/transformation/demand_rows.cpp) also
 recognize single-input helper graphs with a fork and join, such as a
 two-branch gated feed-forward layer. The same join rule covers gates
-written inline after attention. The [path analysis](../cpp/src/transformation/demand.cpp)
+written inline after attention. The [path analysis](../cpp/src/transformation/demand_plan.cpp)
 tracks **uses** rather than just producers. A simultaneous full result stops
 the rewrite at that edge; a mutually exclusive full-output branch can keep
 the original computation.
@@ -35,7 +59,11 @@ the original computation.
 Examples include `h[:, -1, :]`, `h[:, [-1], :]`, `h[..., -3:, :]`,
 `h[:, 2:10:3, :]` and `h[:, -keep:, :]` for a formal count. Tensor methods
 and functional calls such as `h.select(-2, -1)` and
-`torch.narrow(h, -2, -3, 3)` share the transfer. When a broadcast adds
+`torch.narrow(h, -2, -3, 3)` share the transfer. A named Model Spec
+`slice` and an observed `aten.slice.Tensor` carry the same bounds, including
+the open-ended 64-bit stop. An explicitly exported full result remains a
+second demand even in a graph without an explicit return instruction.
+When a broadcast adds
 a batch axis, the producer still selects its own penultimate dimension.
 An interior slice records the producer's decision once, even if a source
 name is rebound below it; a suffix can be reapplied to its own result.
@@ -86,7 +114,9 @@ the region. The output head already consuming a slice is outside as well.
 
 * [Linked call edges](../cpp/src/transformation/demand_types.hpp) supply
   widths, batch counts and sequence lengths without cloning a callee.
-  `Sequential` prices each bound slot, including its internal expansion.
+  `Sequential` prices each bound slot, including nested containers and
+  their custom child invocations. Indexed and direct module calls share
+  these same parameter bindings and intermediate widths.
   Multiple users of one definition contribute mean work and latency per
   call; the largest workspace controls the memory budget.
 * `cost.bytes` is traffic. `peak_bytes` is the maximum sum of live local
@@ -159,6 +189,13 @@ An observed hook, a new rank, gradients or training use the original
 whole-tensor call. The [live-storage test](../tests/source/test_row_stream.py)
 tracks shared CPU storage through actual operations, including rebinding,
 stacked blocks, dropout, noncontiguous input and a row-axis softmax.
+
+Each linked invocation yields one [storage schedule](../cpp/src/transformation/demand_cost.hpp):
+the SSA edges determine allocation order and last uses, while each map
+records per-row work and traffic separately from shared operands. A GEMM
+keeps its matrix dimensions. Searching panel widths reuses these lifetimes
+and reprices the kernels for each width, including a partial last panel.
+Repetition scales work, traffic, and launches; serial panels share workspace.
 
 For a homogeneous decoder, an earlier full attention can already set
 the minimum workspace. The [prefix analysis](../cpp/src/transformation/demand_attention_cost.cpp)

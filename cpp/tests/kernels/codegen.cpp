@@ -1,4 +1,4 @@
-#include "proofline/kernels/codegen.hpp"
+#include "proofline/kernels/emission.hpp"
 
 #include <array>
 #include <cassert>
@@ -107,9 +107,41 @@ main() {
         assert(small.block == 16 && small.warps == (backend == "cuda" ? 4 : 2));
         assert(std::get<2>(plan_kernel(product, {}).buckets.front()) == small.warps);
         assert(plan_kernel(product, std::array<std::int64_t, 2>{32, 4}).block == 32);
-        assert(plan_kernel(product, std::array<std::int64_t, 2>{1024, 1024}).block == (backend == "triton" ? 64 : 32));
+        assert(
+            plan_kernel(product, std::array<std::int64_t, 2>{1024, 1024}).block
+            == (backend == "triton" ? 64 : 32)
+        );
         assert(plan_kernel(product, std::array<std::int64_t, 3>{1, 16, 16}).block == 16);
         assert(plan_kernel(product, std::array<std::int64_t, 3>{2, 16, 16}).block == 32);
-        assert(!plan_kernel(product, std::array<std::int64_t, 1>{16}).supported);
+        const Guard vector = plan_kernel(product, std::array<std::int64_t, 1>{16});
+        assert(vector.supported && vector.block == 16);
+
+        const KernelProgram layer{
+            KernelFamily::LayerNorm,
+            4,
+            {{Op::Add, {0, 1}}},
+            1e-5,
+            false,
+            true,
+            {},
+            {3, 257},
+            true
+        };
+        const auto device = parse_backend(backend);
+        const auto named = kernel_spec(layer, device, "fp16", "numerical");
+        const auto typed = [&](std::span<const std::int64_t> shape) {
+            const Guard result = plan_kernel(layer, device, "fp16", "numerical", shape);
+            const Guard wire = plan_kernel(named, shape);
+            assert(result.supported == wire.supported && result.reason == wire.reason);
+            assert(result.block == wire.block && result.warps == wire.warps);
+            return result;
+        };
+        // A 3 x 257 feature suffix needs a 1024 lane tile. Last-axis-only
+        // geometry would silently run three independent reductions.
+        assert(typed({}).block == 1024);
+        assert(typed(std::array<std::int64_t, 4>{2, 5, 3, 257}).block == 1024);
+        assert(!typed(std::array<std::int64_t, 3>{2, 257, 3}).supported);
+        assert(!typed(std::array<std::int64_t, 1>{771}).supported);
+        assert(!plan_kernel(layer, device, "fp16", "exact", {}).supported);
     }
 }

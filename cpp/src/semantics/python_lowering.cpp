@@ -1,10 +1,18 @@
 #include "proofline/semantics/python_lowering.hpp"
+#include "proofline/semantics/computation.hpp"
+#include "proofline/semantics/construction.hpp"
 #include "proofline/semantics/python/arguments.hpp"
+#include "proofline/semantics/python/catalog.hpp"
 #include "proofline/semantics/python/operators.hpp"
+#include "proofline/semantics/selection.hpp"
+#include "proofline/semantics/value_kind.hpp"
 #include "python/members.hpp"
 
 #include <algorithm>
+#include <charconv>
+#include <ranges>
 #include <set>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 
@@ -53,8 +61,74 @@ operation(const Node& op) {
 struct Symbols {
     const Index& index;
     Definitions definitions;
-    std::unordered_map<std::string, const Model*> models;
+    std::span<const SourceFile> files;
+    ModelTypes model_types;
+    std::optional<Modules> modules;
     std::unordered_map<std::string, const ClassDecl*> classes;
+
+    using Fields = std::unordered_map<std::string_view, const Node*>;
+    std::unordered_map<std::string_view, Fields> annotations;
+
+    // The declaration owns its annotation, even when a method in a
+    // different source unit is the first reader of the field.
+    void
+    declare(const ClassDecl& cls) {
+        classes[cls.symbol] = &cls;
+        Fields fields;
+        for (const Node* entry : cls.node->children("body")) {
+            if (entry->kind == "AnnAssign" && entry->child("target")->kind == "Name")
+                fields[entry->child("target")->text("id")] = entry->child("annotation");
+        }
+        if (const auto ctor = definitions.find(cls.symbol + ".__init__");
+            ctor != definitions.end()) {
+            const Node& definition = *ctor->second->node;
+            const std::string receiver = receiver_name(definition);
+            for (const Node* entry : definition.children("body")) {
+                if (entry->kind != "AnnAssign")
+                    continue;
+                const Node& target = *entry->child("target");
+                if (target.kind == "Attribute"
+                    && target.child("value")->kind == "Name"
+                    && target.child("value")->text("id") == receiver)
+                    fields[target.text("attr")] = entry->child("annotation");
+            }
+        }
+        if (!fields.empty())
+            annotations[cls.symbol] = std::move(fields);
+    }
+
+    [[nodiscard]] const Node*
+    field_type(const std::string& owner, std::string_view name) const {
+        const auto cls = classes.find(owner);
+        if (cls == classes.end())
+            return nullptr;
+        for (const auto& base : cls->second->mro) {
+            const auto parent = annotations.find(base);
+            if (parent == annotations.end())
+                continue;
+            if (const auto entry = parent->second.find(name); entry != parent->second.end())
+                return entry->second;
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] const Node*
+    member_type(const std::string& owner, const Member& field) const {
+        if (const Node* declared = field_type(owner, field.name))
+            return declared;
+        const auto actual = field.attributes.find("value");
+        if (actual == field.attributes.end())
+            return nullptr;
+        const auto ctor = definitions.find(method(owner, "__init__"));
+        if (ctor == definitions.end())
+            return nullptr;
+        const Node& args = *ctor->second->node->child("args");
+        for (const auto key : {"args", "posonlyargs", "kwonlyargs"})
+            for (const Node* param : args.children(key))
+                if (param->text("arg") == actual->second)
+                    return param->child("annotation");
+        return nullptr;
+    }
 
     bool
     kernel(const std::string& symbol) const {
@@ -84,21 +158,51 @@ struct Symbols {
         return {};
     }
 
+    // A user subclass may be a pure registration of an existing builtin.
+    // Preserve its identity independently from the inherited implementation.
+    std::string
+    implementation(const ClassDecl& cls) const {
+        for (const std::string& base : cls.mro) {
+            const auto found = classes.find(base);
+            if (found == classes.end()) {
+                if (base != "torch.nn.Module" && is_module_type(base))
+                    return base;
+                break;
+            }
+            const Node& type = *found->second->node;
+            if (!type.children("decorator_list").empty()
+                || type.children("bases").size() != 1
+                || !type.children("keywords").empty())
+                break;
+            for (const Node* statement : type.children("body")) {
+                if (statement->kind == "Pass"
+                    || (statement->kind == "Expr" && statement->child("value")->kind == "Constant"))
+                    continue;
+                // Inherited forward may dispatch through an arbitrary
+                // overridable method, including private implementation
+                // helpers. Only declaration-only subclasses are transparent.
+                if (statement->kind == "AnnAssign" && !statement->child("value"))
+                    continue;
+                const Node* name =
+                    statement->kind == "Assign" && statement->children("targets").size() == 1
+                        ? statement->first("targets")
+                    : statement->kind == "AnnAssign" ? statement->child("target")
+                                                     : nullptr;
+                if (name && name->kind == "Name" && statement->child("value")->kind == "Constant") {
+                    const auto id = name->text("id");
+                    if (!id.starts_with('_')
+                        && id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == id.npos)
+                        continue;
+                }
+                return cls.symbol;
+            }
+        }
+        return cls.symbol;
+    }
+
     const Member*
     member(const std::string& owner, std::string_view name) const {
-        const auto cls = classes.find(owner);
-        if (cls == classes.end())
-            return nullptr;
-        for (const std::string& base : cls->second->mro) {
-            const auto model = models.find(base);
-            if (model == models.end())
-                continue;
-            const auto& fields = model->second->members;
-            const auto found = std::ranges::find(fields, name, &Member::name);
-            if (found != fields.end())
-                return &*found;
-        }
-        return nullptr;
+        return modules->member(owner, name);
     }
 };
 
@@ -121,18 +225,24 @@ public:
         function_.location = decl.location;
         if (decl.owner.empty())
             function_.attributes["python.source"] = file.slice(decl.location);
-        if (!decl.node->children("decorator_list").empty())
+        std::size_t n = 0;
+        for (const Node* decorator : definition_.children("decorator_list")) {
+            const Node& reference =
+                decorator->kind == "Call" ? *decorator->child("func") : *decorator;
+            const std::string symbol = resolve(reference);
+            const std::string name = symbol.empty() ? reference.dotted() : symbol;
             function_.attributes["decorated"] = "true";
+            function_.attributes["decorator." + std::to_string(n++)] = name;
+            if (name == "staticmethod" || name == "builtins.staticmethod")
+                function_.attributes["staticmethod"] = "true";
+            if (name == "classmethod" || name == "builtins.classmethod")
+                function_.attributes["classmethod"] = "true";
+        }
         if (decl.node->kind == "AsyncFunctionDef")
             function_.attributes["async"] = "true";
         function_.blocks.push_back({0, 0, "entry", {}, decl.location});
-        if (!decl.owner.empty()) {
+        if (!decl.owner.empty() && !function_.attributes.contains("staticmethod"))
             self_ = receiver_name(definition_);
-            for (const Node* decorator : definition_.children("decorator_list")) {
-                if (decorator->dotted() == "staticmethod")
-                    self_.clear();
-            }
-        }
     }
 
     Function
@@ -151,6 +261,12 @@ public:
             function_.outputs.push_back(none);
             emit(definition_, "return", {none}, Effect::Host, {{"implicit", "true"}});
         }
+        for (const Term& value : function_.terms)
+            if (value.op == "global" || value.op == "attribute")
+                reference(value.target);
+        std::ranges::sort(function_.references);
+        const auto duplicates = std::ranges::unique(function_.references);
+        function_.references.erase(duplicates.begin(), duplicates.end());
         return std::move(function_);
     }
 
@@ -164,6 +280,12 @@ private:
     std::string self_;
     std::map<std::pair<Id, std::string>, Id> storage_;
 
+    void
+    reference(const std::string& target) {
+        if (symbols_.model_types.contains(target) || symbols_.definitions.contains(target))
+            function_.references.push_back(target);
+    }
+
     std::string
     source(const Node& node) const {
         return std::string(file_.slice(node.location));
@@ -172,20 +294,6 @@ private:
     Term&
     term(Id id) {
         return function_.terms[static_cast<std::size_t>(id)];
-    }
-
-    // Python scalar predicates such as x.sum().item() > 0 should never
-    // become tensor launch candidates just because comparison is overloaded.
-    bool
-    host_scalar(Id id) {
-        const Term& value = term(id);
-        const auto kind = value.attributes.find("value_kind");
-        return value.op == "constant"
-               || value.op == "item"
-               || value.op == "dim"
-               || value.op == "numel"
-               || value.op == "ndim"
-               || (kind != value.attributes.end() && kind->second == "scalar");
     }
 
     Id
@@ -206,7 +314,7 @@ private:
                        || input.op == "shape_sequence";
             });
         if (metadata || name == "is" || name == "is_not" || std::ranges::all_of(inputs, [&](Id id) {
-                return host_scalar(id);
+                return value_kind(term(id)) == ValueKind::Scalar;
             }))
             attrs["value_kind"] = "scalar";
         return emit(node, name, std::move(inputs), effect, std::move(attrs));
@@ -239,6 +347,123 @@ private:
         return id;
     }
 
+    enum class Annotation { Unknown, None, Tensor, Integer, Scalar, Dimensions, Scalars };
+
+    // Optional[T] preserves T's value domain. A union containing a tensor or
+    // a user type does not establish that its values are host-only.
+    static Annotation
+    common(Annotation left, Annotation right) {
+        if (left == Annotation::None || left == right)
+            return right;
+        if (right == Annotation::None)
+            return left;
+        if ((left == Annotation::Integer || left == Annotation::Scalar)
+            && (right == Annotation::Integer || right == Annotation::Scalar))
+            return Annotation::Scalar;
+        if ((left == Annotation::Dimensions || left == Annotation::Scalars)
+            && (right == Annotation::Dimensions || right == Annotation::Scalars))
+            return Annotation::Scalars;
+        return Annotation::Unknown;
+    }
+
+    Annotation
+    annotation_kind(const Node& type) const {
+        if (type.kind == "Constant" && type.text("value_type") == "NoneType")
+            return Annotation::None;
+        if (type.kind == "BinOp" && type.child("op")->kind == "BitOr")
+            return common(
+                annotation_kind(*type.child("left")),
+                annotation_kind(*type.child("right"))
+            );
+        if (type.kind == "Subscript") {
+            const Node& namespace_node = *type.child("value");
+            const Node& arg = *type.child("slice");
+            std::string symbol = resolve(namespace_node);
+            if (symbol.empty() && namespace_node.kind == "Name")
+                symbol = namespace_node.text("id");
+            if (symbol == "typing.Optional"
+                || symbol == "typing.ClassVar"
+                || symbol == "typing.Final")
+                return annotation_kind(arg);
+            if (symbol == "typing.Annotated" && arg.first("elts"))
+                return annotation_kind(*arg.first("elts"));
+            const bool multi = symbol == "typing.Union";
+            const bool series = symbol == "list"
+                                || symbol == "tuple"
+                                || symbol == "builtins.list"
+                                || symbol == "builtins.tuple"
+                                || symbol == "typing.List"
+                                || symbol == "typing.Tuple"
+                                || symbol == "typing.Sequence"
+                                || symbol == "collections.abc.Sequence"
+                                || symbol.starts_with("torch._jit_internal.BroadcastingList");
+            if (!multi && !series)
+                return Annotation::Unknown;
+            Annotation item = Annotation::None;
+            if (arg.kind == "Tuple") {
+                for (const Node* entry : arg.children("elts"))
+                    if (entry->text("value_type") != "ellipsis")
+                        item = common(item, annotation_kind(*entry));
+            } else
+                item = annotation_kind(arg);
+            if (multi)
+                return item;
+            if (item == Annotation::Integer)
+                return Annotation::Dimensions;
+            if (item == Annotation::Scalar)
+                return Annotation::Scalars;
+            return Annotation::Unknown;
+        }
+        std::string symbol = resolve(type);
+        if (symbol.empty() && type.kind == "Name")
+            symbol = type.text("id");
+        else if (type.text("value_type") == "str")
+            symbol = type.text("value");
+        if (symbol.starts_with("builtins."))
+            symbol.erase(0, 9);
+        if (symbol == "torch.Tensor"
+            || symbol == "torch.nn.Parameter"
+            || symbol == "torch.nn.parameter.Parameter")
+            return Annotation::Tensor;
+        if (symbol == "int" || symbol == "torch.SymInt")
+            return Annotation::Integer;
+        if (symbol == "float"
+            || symbol == "str"
+            || symbol == "bool"
+            || symbol == "complex"
+            || symbol == "torch.SymFloat"
+            || symbol == "torch.SymBool"
+            || symbol == "torch.device"
+            || symbol == "torch.dtype"
+            || symbol == "torch.layout")
+            return Annotation::Scalar;
+        if (symbol == "torch.Size")
+            return Annotation::Dimensions;
+        return Annotation::Unknown;
+    }
+
+    void
+    annotate(Attributes& attrs, const Node& node) const {
+        switch (annotation_kind(node)) {
+        case Annotation::Tensor:
+            attrs["value_kind"] = "tensor";
+            break;
+        case Annotation::Integer:
+        case Annotation::Scalar:
+            attrs["value_kind"] = "scalar";
+            break;
+        case Annotation::Dimensions:
+            attrs["value_kind"] = "dimensions";
+            break;
+        case Annotation::Scalars:
+            attrs["value_kind"] = "scalars";
+            break;
+        case Annotation::Unknown:
+        case Annotation::None:
+            break;
+        }
+    }
+
     void
     parameters(const Node& signature) {
         for (const auto& [arg, kind, value] : formals(signature)) {
@@ -252,9 +477,7 @@ private:
                 attrs["annotation"] = source(*annotation);
                 if (const auto target = resolve(*annotation); !target.empty())
                     attrs["annotation_target"] = target;
-                const auto type = annotation->dotted();
-                if (type == "int" || type == "float" || type == "str" || type == "bool")
-                    attrs["value_kind"] = "scalar";
+                annotate(attrs, *annotation);
             }
             if (value)
                 attrs["default"] = source(*value);
@@ -266,6 +489,104 @@ private:
     std::string
     resolve(const Node& node) const {
         return symbols_.index.resolve(node.location.file, node);
+    }
+
+    // A module has a stable owner-relative address and a live receiver.
+    // They differ for local aliases, iterated templates and negative indexes.
+    struct Slot {
+        const Member* field{};
+        std::string path, receiver, binding;
+    };
+
+    std::optional<Slot>
+    module(const Node& node, bool include_state = false) const {
+        if (self_.empty())
+            return {};
+        if (node.kind == "Name") {
+            const std::string name(node.text("id"));
+            const auto found = locals_.find(name);
+            if (found == locals_.end())
+                return {};
+            const Term& local = function_.terms[found->second];
+            const auto slot = local.attributes.find("module_slot");
+            if (slot == local.attributes.end())
+                return {};
+            const auto* field = symbols_.member(function_.owner, slot->second);
+            if (!field)
+                return {};
+            const bool iterated = local.op == "iterate" || local.attributes.contains("iteration");
+            return Slot{field, slot->second, iterated ? self_ + "." + slot->second : name, name};
+        }
+        if (node.kind != "Attribute" && node.kind != "Subscript")
+            return {};
+        const Node& base = *node.child("value");
+        const bool direct = base.kind == "Name" && base.text("id") == self_;
+        auto item = direct ? std::optional<Slot>(Slot{nullptr, {}, self_, {}}) : module(base);
+        if (!item)
+            return {};
+        const Member* parent = item->field;
+        if (node.kind == "Attribute") {
+            const std::string name(node.text("attr"));
+            item->receiver += "." + name;
+            if (!item->binding.empty())
+                item->binding += "." + name;
+            std::string path = direct ? name : item->path + "." + name;
+            item->field = symbols_.member(function_.owner, path);
+            if (!item->field && parent && parent->target == "torch.nn.Sequential") {
+                const auto registered = parent->attributes.find("slot." + quoted_key(name));
+                if (registered != parent->attributes.end()) {
+                    path = item->path + "[" + registered->second + "]";
+                    item->field = symbols_.member(function_.owner, path);
+                }
+            }
+            if (!item->field && parent && parent->target == "torch.nn.ModuleDict") {
+                path = item->path + "[" + quoted_key(name) + "]";
+                item->field = symbols_.member(function_.owner, path);
+            }
+            item->path = std::move(path);
+        } else {
+            if (!parent)
+                return {};
+            std::string key = slot_key(*node.child("slice"));
+            if (key.empty())
+                return {};
+            item->receiver += "[" + key + "]";
+            if (!item->binding.empty())
+                item->binding += "[" + key + "]";
+            if (key.front() != '"') {
+                const auto size = sequence_size(*parent);
+                if (const auto index = slot_index(key, size))
+                    key = std::to_string(*index);
+                else if (key.front() == '-' && !size)
+                    key = "*";
+                else
+                    return {};
+            }
+            item->path += "[" + key + "]";
+            item->field = symbols_.member(function_.owner, item->path);
+        }
+        if (!item->field
+            || (item->field->kind != "module"
+                && !(
+                    include_state
+                    && (item->field->kind == "parameter" || item->field->kind == "buffer")
+                )))
+            return {};
+        return item;
+    }
+
+    // Distinct lexical reads of one state slot retain their occurrence
+    // IDs but share a storage version until another binding is installed.
+    void
+    state(Id value, std::string path, const Member* field) {
+        if (field) {
+            const auto alias = field->attributes.find("alias");
+            if (alias != field->attributes.end() && path.ends_with(field->name))
+                path.replace(path.size() - field->name.size(), field->name.size(), alias->second);
+        }
+        const auto [it, fresh] = storage_.try_emplace(std::pair{block_, std::move(path)}, value);
+        if (!fresh)
+            term(value).alias = it->second;
     }
 
     Id
@@ -287,19 +608,73 @@ private:
                 // Symbolic dimensions belong to the declaration. A linker
                 // can bind them to constructor arguments at the read.
                 term(value).attributes["kind"] = field->kind;
-                term(value).target = field->target;
-                if (parameter || field->kind == "buffer") {
-                    // A second read has a new source site but shares the
-                    // storage version of a previous read of the same slot.
-                    const auto alias = field->attributes.find("alias");
-                    const auto& slot = alias == field->attributes.end() ? attr : alias->second;
-                    const auto [it, fresh] = storage_.try_emplace(std::pair{block_, slot}, value);
-                    if (!fresh)
-                        term(value).alias = it->second;
+                if (field->kind == "module")
+                    term(value).attributes["module_slot"] = attr;
+                if (field->kind == "field") {
+                    if (const auto* annotation = symbols_.member_type(function_.owner, *field)) {
+                        annotate(term(value).attributes, *annotation);
+                        const std::string target = resolve(*annotation);
+                        if (!target.empty())
+                            term(value).attributes["annotation_target"] = target;
+                    }
+                    if (const auto kind = field->attributes.find("value_kind");
+                        kind != field->attributes.end())
+                        term(value).attributes["value_kind"] = kind->second;
                 }
+                term(value).target = field->target;
+                if (parameter || field->kind == "buffer")
+                    state(value, attr, field);
             }
             term(value).receiver = self_;
             return value;
+        }
+        if (auto slot = module(node)) {
+            const Id value = emit(
+                node,
+                "attribute",
+                {object},
+                Effect::Opaque,
+                {{"kind", "module"}, {"name", attr}, {"module_slot", slot->path}}
+            );
+            term(value).target = slot->field->target;
+            term(value).receiver = slot->receiver;
+            return value;
+        }
+        if (const auto owner = module(base)) {
+            const auto roles = state_roles(*owner->field);
+            const std::string path = owner->path + "." + attr;
+            const Member* declared = symbols_.member(function_.owner, path);
+            const bool known =
+                declared && (declared->kind == "parameter" || declared->kind == "buffer");
+            if (known || std::ranges::find(roles, attr) != roles.end()) {
+                const bool buffer = known ? declared->kind == "buffer"
+                                          : state_kind(*owner->field, attr) == StateKind::Buffer;
+                const Id value = emit(
+                    node,
+                    "attribute",
+                    {object},
+                    Effect::Opaque,
+                    {{"kind", buffer ? "buffer" : "parameter"},
+                     {"name", attr},
+                     {"member", owner->path}}
+                );
+                term(value).receiver = owner->binding.empty() ? owner->receiver : owner->binding;
+                term(value).target = owner->field->target + "." + attr;
+                if (!owner->binding.empty())
+                    term(value).attributes["binding"] = owner->binding;
+                state(value, path, declared);
+                return value;
+            }
+        }
+        if (const auto owner = term(object).attributes.find("annotation_target");
+            owner != term(object).attributes.end()) {
+            if (const auto* annotation = symbols_.field_type(owner->second, attr)) {
+                Attributes attrs{{"name", attr}};
+                annotate(attrs, *annotation);
+                if (const std::string identity = resolve(*annotation); !identity.empty())
+                    attrs["annotation_target"] = identity;
+                return emit(node, "attribute", {object}, Effect::Opaque, std::move(attrs));
+            }
         }
         if (attr == "is_cuda"
             || attr == "layout"
@@ -312,7 +687,13 @@ private:
                 {{"value_kind", "scalar"}}
             );
         if (attr == "shape" || attr == "dtype" || attr == "device" || attr == "ndim")
-            return emit(node, attr, {object});
+            return emit(
+                node,
+                attr,
+                {object},
+                Effect::Pure,
+                {{"value_kind", attr == "shape" ? "dimensions" : "scalar"}}
+            );
         if (attr == "T" || attr == "mT" || attr == "real" || attr == "imag" || attr == "data") {
             const Id value = emit(node, "view", {object}, Effect::Pure, {{"name", attr}});
             term(value).alias = object;
@@ -334,43 +715,27 @@ private:
     // resolved definition both matter to the linker. Tensor methods instead
     // normalize with free functions and use the tensor as operand zero.
     void
-    module_call(Call& c, const Member& member, const std::string& method) const {
+    module_call(Call& c, const Slot& slot, const std::string& method) const {
         c.op = method == "forward" ? "call_module" : "call_method";
-        c.attributes["member"] = member.name;
-        c.receiver = self_ + "." + member.name;
-        c.target = symbols_.method(member.target, method);
-        if (c.target.empty() && !member.target.empty())
-            c.target = member.target + "." + method;
-    }
-
-    const Member*
-    indexed_slot(const Node& subscript) const {
-        const auto name = member_name(*subscript.child("value"), self_);
-        const std::string key = slot_key(*subscript.child("slice"));
-        if (name.empty() || key.empty())
-            return nullptr;
-        if (const auto* slot = symbols_.member(function_.owner, name + "[" + key + "]"))
-            return slot;
-        const auto* container = symbols_.member(function_.owner, name);
-        if (container
-            && key.front() != '"'
-            && (container->target == "torch.nn.ModuleList"
-                || container->target == "torch.nn.Sequential"))
-            return symbols_.member(function_.owner, name + "[*]");
-        return nullptr;
+        c.attributes["member"] = slot.path;
+        if (!slot.binding.empty())
+            c.attributes["binding"] = slot.binding;
+        c.receiver = slot.receiver;
+        c.target = symbols_.method(slot.field->target, method);
+        if (c.target.empty() && !slot.field->target.empty())
+            c.target = slot.field->target + "." + method;
     }
 
     Call
     callee(const Node& node) {
         Call c;
+        if (const auto slot = module(node)) {
+            module_call(c, *slot, "forward");
+            return c;
+        }
         // Only a resolved JIT kernel gives executable meaning to the grid.
         // tables[i](x) remains an ordinary higher-order Python operation.
         if (node.kind == "Subscript") {
-            if (const auto* slot = indexed_slot(node)) {
-                module_call(c, *slot, "forward");
-                c.receiver = source(node);
-                return c;
-            }
             const auto target = resolve(*node.child("value"));
             if (symbols_.kernel(target)) {
                 c.target = target;
@@ -385,15 +750,14 @@ private:
             const auto found = locals_.find(node.text("id"));
             if (found != locals_.end()) {
                 const Term& local = term(found->second);
-                if (local.op == "member" || local.attributes.contains("module_slot")) {
-                    const auto& slot =
-                        local.attributes.at(local.op == "member" ? "name" : "module_slot");
-                    const Member* member = symbols_.member(function_.owner, slot);
-                    if (member && member->kind == "module") {
-                        module_call(c, *member, "forward");
-                        c.attributes["binding"] = node.text("id");
-                        return c;
-                    }
+                if (node.text("id") == self_
+                    && local.op == "argument"
+                    && symbols_.model_types.contains(function_.owner)) {
+                    c.op = "call_module";
+                    c.target = symbols_.method(function_.owner, "forward");
+                    c.receiver = self_;
+                    c.attributes["member"] = "forward";
+                    return c;
                 }
                 if ((local.op == "global" || local.op == "attribute") && !local.target.empty())
                     c.target = local.target;
@@ -407,24 +771,16 @@ private:
             const std::string method(node.text("attr"));
             const Node& object = *node.child("value");
             if (!self_.empty() && object.kind == "Name" && object.text("id") == self_) {
-                const Member* member = symbols_.member(function_.owner, method);
-                if (member && member->kind == "module")
-                    module_call(c, *member, "forward");
-                else {
-                    c.op = "call_method";
-                    c.attributes["member"] = method;
-                    c.receiver = self_;
-                    c.target = symbols_.method(function_.owner, method);
-                }
+                c.op = "call_method";
+                c.attributes["member"] = method;
+                c.receiver = self_;
+                c.target = symbols_.method(function_.owner, method);
                 return c;
             }
-            if (const auto name = member_name(object, self_); !name.empty()) {
-                const Member* member = symbols_.member(function_.owner, name);
-                if (member && member->kind == "module") {
-                    module_call(c, *member, method);
-                    c.attributes["explicit"] = "true";
-                    return c;
-                }
+            if (const auto slot = module(object)) {
+                module_call(c, *slot, method);
+                c.attributes["explicit"] = "true";
+                return c;
             }
             if (object.kind == "Call"
                 && object.child("func")->dotted() == "super"
@@ -462,10 +818,8 @@ private:
         if (call.kind != "Call")
             return false;
         const Node& fn = *call.child("func");
-        return fn.kind == "Name"
-               && fn.text("id") == name
-               && !locals_.contains(name)
-               && resolve(fn).empty();
+        return (fn.kind != "Name" || !locals_.contains(fn.text("id")))
+               && symbols_.index.builtin(fn, name);
     }
 
     // Shape comprehensions are vector expressions over axis ordinals,
@@ -709,9 +1063,38 @@ private:
     Id
     call(const Node& node) {
         const Node& function = *node.child("func");
+        Call c = callee(function);
+        if (c.target.empty() && function.kind == "Name" && c.op == "call") {
+            const auto name = function.text("id");
+            static constexpr std::string_view names[]{
+                "range",
+                "sum",
+                "len",
+                "enumerate",
+                "zip",
+                "hasattr",
+                "isinstance",
+                "vars",
+                "locals",
+                "eval",
+                "exec",
+                "int",
+                "float",
+                "bool",
+                "str",
+                "complex",
+                "list",
+                "tuple"
+            };
+            if (std::ranges::find(names, name) != std::end(names) && builtin(node, name)) {
+                c.attributes["callee"] = name;
+                c.target = "builtins." + std::string(name);
+            }
+        }
+        const bool sequence = c.target == "builtins.tuple" || c.target == "builtins.list";
         if (node.children("args").size() == 1 && node.children("keywords").empty()) {
             const Node& arg = *node.first("args");
-            if (builtin(node, "len"))
+            if (c.target == "builtins.len")
                 if (auto shape = shape_source(arg))
                     return emit(
                         node,
@@ -720,14 +1103,13 @@ private:
                         Effect::Pure,
                         {{"value_kind", "scalar"}}
                     );
-            if ((builtin(node, "tuple") || builtin(node, "list")) && arg.kind == "GeneratorExp") {
+            if (sequence && arg.kind == "GeneratorExp") {
                 if (auto result = shape_comprehension(arg)) {
                     term(*result).location = node.location;
                     return *result;
                 }
             }
         }
-        Call c = callee(function);
         for (const Node* arg : node.children("args")) {
             if (arg->kind == "Starred"
                 && c.tensor
@@ -750,20 +1132,11 @@ private:
             c.inputs.push_back(expression(*arg));
         }
         std::vector<std::string> keywords;
-        const Node* inplace = nullptr;
-        const Node* dropout = nullptr;
-        std::optional<Id> out;
         for (const Node* keyword : node.children("keywords")) {
             const std::string key(keyword->text("arg"));
             const Node& value = *keyword->child("value");
             keywords.push_back(key.empty() ? "**" : key);
             c.inputs.push_back(expression(value));
-            if (key == "out" && value.text("value_type") != "NoneType")
-                out = c.inputs.back();
-            if (key == "inplace")
-                inplace = &value;
-            if (key == "dropout_p")
-                dropout = &value;
         }
         const bool dynamic =
             c.attributes.contains("starred") || std::ranges::find(keywords, "**") != keywords.end();
@@ -783,27 +1156,26 @@ private:
         }
 
         Effect effect = Effect::Opaque;
-        std::optional<Id> alias;
+        bool operator_call = false;
         std::vector<Id> writes;
         if (!dynamic
             && keywords.empty()
             && c.inputs.size() == 1
-            && (builtin(node, "tuple") || builtin(node, "list") || c.target == "torch.Size")
+            && (sequence || c.target == "torch.Size")
             && (term(c.inputs.front()).op == "shape"
                 || (term(c.inputs.front()).op == "size"
                     && term(c.inputs.front()).inputs.size() == 1)
                 || (c.target == "torch.Size"
                     && (term(c.inputs.front()).op == "tuple"
                         || term(c.inputs.front()).op == "list")))) {
-            if (builtin(node, "tuple") || builtin(node, "list"))
-                c.target = builtin(node, "tuple") ? "builtins.tuple" : "builtins.list";
             c.op = "shape_sequence";
+            c.attributes["value_kind"] = "dimensions";
             effect = Effect::Pure;
         } else if (
             !dynamic
             && keywords.empty()
             && c.inputs.size() == 2
-            && (builtin(node, "isinstance") || c.target == "builtins.isinstance")
+            && c.target == "builtins.isinstance"
             && (term(c.inputs[1]).op == "global" || term(c.inputs[1]).op == "attribute")
             && term(c.inputs[1]).target == "torch.Tensor"
         ) {
@@ -815,38 +1187,15 @@ private:
             effect = Effect::Pure;
         } else if (c.tensor) {
             c.op = c.tensor->name;
-            effect = c.tensor->effect;
+            operator_call = true;
             if (c.op == "is_tensor"
                 || c.op == "is_contiguous"
-                || (c.op == "size" && c.inputs.size() == 2 && !dynamic))
+                || c.op == "item"
+                || c.op == "dim"
+                || c.op == "numel")
                 c.attributes["value_kind"] = "scalar";
-            const Suite args = node.children("args");
-            if (c.tensor->inplace_slot && args.size() > *c.tensor->inplace_slot)
-                inplace = args[*c.tensor->inplace_slot];
-            if (c.op == "scaled_dot_product_attention") {
-                if (args.size() > 4)
-                    dropout = args[4];
-                if (!dropout
-                    || (dropout->kind == "Constant"
-                        && (dropout->text("value") == "0.0" || dropout->text("value") == "0")))
-                    effect = Effect::Pure;
-            }
-            if (inplace && !(inplace->kind == "Constant" && inplace->text("value") == "False"))
-                effect = Effect::Write;
-            if (out) {
-                effect = Effect::Write;
-                if (term(*out).op == "tuple" || term(*out).op == "list") {
-                    writes = term(*out).inputs;
-                    c.inputs.insert(c.inputs.end(), writes.begin(), writes.end());
-                } else
-                    alias = out;
-            } else if ((c.tensor->view || effect == Effect::Write) && !c.inputs.empty()) {
-                alias = c.inputs.front();
-            }
-            if (c.attributes.contains("starred")) {
-                effect = Effect::Opaque;
-                writes.clear();
-            }
+            if ((c.op == "size" || c.op == "stride") && !dynamic)
+                c.attributes["value_kind"] = c.inputs.size() == 1 ? "dimensions" : "scalar";
         } else if (c.target.starts_with("triton.language.")) {
             const std::string op = c.target.substr(std::string_view("triton.language.").size());
             c.op = "gpu." + op;
@@ -881,6 +1230,44 @@ private:
         } else if (c.target.empty()) {
             c.attributes["callee"] = source(function);
         }
+        if (c.target == "builtins.range")
+            c.attributes["value_kind"] = "dimensions";
+        else if (
+            c.target == "builtins.sum"
+            && c.inputs.size() == 1
+            && (option(term(c.inputs.front()), "value_kind") == "dimensions"
+                || option(term(c.inputs.front()), "value_kind") == "scalars")
+        )
+            c.attributes["value_kind"] = "scalar";
+        else if (
+            c.target == "builtins.len"
+            || c.target == "builtins.int"
+            || c.target == "builtins.float"
+            || c.target == "builtins.bool"
+            || c.target == "builtins.str"
+            || c.target == "builtins.complex"
+            || c.target == "builtins.hasattr"
+            || c.target == "builtins.isinstance"
+        )
+            c.attributes["value_kind"] = "scalar";
+        else if (c.target == "torch.jit.annotate" || c.target == "typing.cast") {
+            if (const Node* annotation = node.first("args"))
+                annotate(c.attributes, *annotation);
+        }
+        if (c.target == "builtins.locals"
+            || c.target == "builtins.eval"
+            || c.target == "builtins.exec"
+            || (c.target == "builtins.vars" && c.inputs.empty()))
+            function_.attributes["reflective"] = "true";
+        if (c.op == "call" && (is_module_type(c.target) || symbols_.model_types.contains(c.target)))
+            c.attributes.merge(constructor_attributes(
+                symbols_.files,
+                symbols_.definitions,
+                symbols_.index,
+                symbols_.model_types,
+                node,
+                c.target
+            ));
         if (const auto it = symbols_.definitions.find(c.target); it != symbols_.definitions.end()) {
             const FunctionDecl& decl = *it->second;
             if (!decl.node->children("decorator_list").empty())
@@ -892,10 +1279,25 @@ private:
         const Id value =
             emit(node, std::move(c.op), std::move(c.inputs), effect, std::move(c.attributes));
         Term& result = term(value);
-        result.alias = alias;
         result.writes = std::move(writes);
         result.target = std::move(c.target);
         result.receiver = std::move(c.receiver);
+        if (operator_call) {
+            apply_operator(*c.tensor, result, &function_);
+            if (dynamic) {
+                result.effect = Effect::Opaque;
+            } else if (result.effect == Effect::Write && result.alias) {
+                // A tuple-valued out= writes its elements, not the Python
+                // container. Bind formal slots before appending write edges.
+                const Term& output = term(*result.alias);
+                if (output.op == "tuple" || output.op == "list") {
+                    result.writes = output.inputs;
+                    result.inputs
+                        .insert(result.inputs.end(), result.writes.begin(), result.writes.end());
+                    result.alias.reset();
+                }
+            }
+        }
         return value;
     }
 
@@ -907,16 +1309,27 @@ private:
             && term(index).op != "slice")
             attrs["value_kind"] = "scalar";
         const Id id = emit(node, "getitem", {aggregate, index}, Effect::Pure, std::move(attrs));
-        term(id).alias = aggregate;
+        // A singleton list is already a gather. A scalar or a basic slice
+        // can still alias the input's storage.
+        if (selection::literal_indices(function_, term(id)).empty())
+            term(id).alias = aggregate;
         return id;
     }
 
     Id
-    item(const Node& node, Id aggregate, std::size_t offset) {
+    item(const Node& node, Id aggregate, std::size_t offset, std::size_t arity) {
         const std::string index = std::to_string(offset);
         const Id literal =
             emit(node, "constant", {}, Effect::Pure, {{"kind", "int"}, {"value", index}});
-        return getitem(node, aggregate, literal, {{"index", index}});
+        Attributes attrs{{"index", index}, {"arity", std::to_string(arity)}};
+        if (const auto& source = term(aggregate); source.op == "iterate"
+                                                  && source.attributes.contains("enumerated")
+                                                  && offset == 1
+                                                  && source.attributes.contains("module_slot")) {
+            attrs["module_slot"] = source.attributes.at("module_slot");
+            attrs["iteration"] = "true";
+        }
+        return getitem(node, aggregate, literal, std::move(attrs));
     }
 
     void
@@ -931,7 +1344,7 @@ private:
             for (std::size_t i = 0; i < targets.size(); ++i) {
                 const Node& slot = *targets[i];
                 if (star == targets.end()) {
-                    assign(slot, item(slot, value, i));
+                    assign(slot, item(slot, value, i, targets.size()));
                 } else {
                     const Id part = emit(
                         slot,
@@ -964,15 +1377,59 @@ private:
         }
     }
 
+    bool
+    structural(const Node& node) const {
+        if (node.kind == "Call"
+            && !builtin(node, "range")
+            && !builtin(node, "len")
+            && !builtin(node, "enumerate"))
+            return false;
+        if (node.kind == "NamedExpr"
+            || node.kind == "Yield"
+            || node.kind == "YieldFrom"
+            || node.kind == "Await")
+            return false;
+        for (const auto& field : node.fields)
+            for (const Node* child : field.children())
+                if (child && !structural(*child))
+                    return false;
+        return true;
+    }
+
+    // A closure can read a name assigned after the function was created.
+    // These are properties of the lexical binding, not SSA data edges.
+    void
+    deferred(const Node& node) {
+        if (node.kind == "Name" && node.child("ctx")->kind == "Load")
+            function_.attributes["captured." + std::string(node.text("id"))] = "true";
+        if (node.kind == "Global" || node.kind == "Nonlocal")
+            for (const auto& name : node.strings("names"))
+                function_.attributes["captured." + name] = "true";
+        for (const auto& field : node.fields)
+            for (const Node* child : field.children())
+                if (child)
+                    deferred(*child);
+    }
+
     // Unknown host code is still represented by its syntax, lexical captures
     // and a barrier. Later reads of names it may bind refer to a new version.
     void
-    captures(const Node& node, std::vector<Id>& reads, std::set<std::string>& stores) {
+    captures(
+        const Node& node,
+        std::vector<Id>& reads,
+        std::set<std::string>& stores,
+        std::unordered_set<Id>* data = nullptr,
+        bool metadata = false
+    ) {
         if (node.kind == "Name") {
             const auto name = node.text("id");
             if (node.child("ctx")->kind == "Load") {
-                if (const auto it = locals_.find(name); it != locals_.end())
+                if (const auto it = locals_.find(name); it != locals_.end()) {
                     reads.push_back(it->second);
+                    if (data && !metadata)
+                        data->insert(it->second);
+                } else if (data)
+                    reference(resolve(node));
             } else {
                 stores.emplace(name);
             }
@@ -982,21 +1439,56 @@ private:
             || node.kind == "AsyncFunctionDef"
             || node.kind == "ClassDef") {
             stores.emplace(node.text("name"));
+            if (data)
+                deferred(node);
             return;
+        }
+        if (data
+            && (node.kind == "Lambda"
+                || node.kind == "GeneratorExp"
+                || node.kind == "Global"
+                || node.kind == "Nonlocal"))
+            deferred(node);
+        bool read_metadata = false;
+        if (data && node.kind == "Attribute") {
+            reference(resolve(node));
+            const auto attr = node.text("attr");
+            read_metadata =
+                attr == "shape" || attr == "ndim" || attr == "device" || attr == "dtype";
         }
         for (const Field& field : node.fields)
             for (const Node* child : field.children())
                 if (child)
-                    captures(*child, reads, stores);
+                    captures(*child, reads, stores, data, read_metadata);
     }
 
     Id
     opaque(const Node& node) {
         std::vector<Id> inputs;
         std::set<std::string> names;
-        captures(node, inputs, names);
-        const Id id =
-            emit(node, "opaque", std::move(inputs), Effect::Opaque, {{"syntax", node.kind}});
+        std::unordered_set<Id> data;
+        captures(node, inputs, names, &data);
+        Attributes attrs{{"syntax", node.kind}};
+        if (node.kind == "GeneratorExp" || node.kind == "ListComp") {
+            const Node& body = *node.child("elt");
+            if (body.kind == "Call") {
+                const auto method = body.child("func")->text("attr");
+                if (method == "numel"
+                    || method == "dim"
+                    || (method == "size" && body.first("args"))
+                    || builtin(body, "len")
+                    || builtin(body, "int"))
+                    attrs["value_kind"] = "dimensions";
+                else if (method == "item" || builtin(body, "float") || builtin(body, "bool"))
+                    attrs["value_kind"] = "scalars";
+            }
+        }
+        if (structural(node))
+            attrs["structural"] = "true";
+        for (const Id input : inputs)
+            if (!data.contains(input))
+                attrs["metadata." + std::to_string(input)] = "true";
+        const Id id = emit(node, "opaque", std::move(inputs), Effect::Opaque, std::move(attrs));
         if (node.kind != "Lambda"
             && node.kind != "GeneratorExp"
             && node.kind != "ListComp"
@@ -1102,12 +1594,26 @@ private:
         if (kind == "Subscript") {
             const Id base = expression(*node.child("value"));
             const Node& index = *node.child("slice");
+            const Id item = expression(index);
             Attributes attrs;
-            if (const auto* slot = indexed_slot(node))
-                attrs["module_slot"] = slot->name;
+            if (const auto slot = module(node, true)) {
+                if (slot->field->kind != "module") {
+                    attrs["kind"] = slot->field->kind;
+                    attrs["name"] = slot->path;
+                    if (!slot->binding.empty() || slot->receiver != self_ + "." + slot->path)
+                        attrs["binding"] = slot->binding.empty() ? slot->receiver : slot->binding;
+                    const Id value =
+                        emit(node, slot->field->kind, {base, item}, Effect::Pure, std::move(attrs));
+                    term(value).receiver = self_;
+                    term(value).target = slot->field->target;
+                    state(value, slot->path, slot->field);
+                    return value;
+                }
+                attrs["module_slot"] = slot->path;
+            }
             if (index.text("value_type") == "int")
                 attrs["index"] = index.text("value");
-            return getitem(node, base, expression(index), std::move(attrs));
+            return getitem(node, base, item, std::move(attrs));
         }
         if (kind == "Slice") {
             std::vector<Id> args;
@@ -1240,20 +1746,26 @@ private:
         if (iteration) {
             const Node& target = *node.child("target");
             const Node& iter = *node.child("iter");
-            const bool values = iter.kind == "Call" && iter.child("func")->text("attr") == "values";
-            const auto name =
-                member_name(values ? *iter.child("func")->child("value") : iter, self_);
+            const bool enumerated = builtin(iter, "enumerate") && iter.first("args");
+            const Node& iterable = enumerated ? *iter.first("args") : iter;
+            const bool values =
+                iterable.kind == "Call" && iterable.child("func")->text("attr") == "values";
+            const auto container =
+                module(values ? *iterable.child("func")->child("value") : iterable);
             Attributes attributes{{"name", source(target)}};
-            const auto* container = symbols_.member(function_.owner, name);
             if (container
-                && (values ? container->target == "torch.nn.ModuleDict"
-                           : container->target == "torch.nn.ModuleList"
-                                 || container->target == "torch.nn.Sequential")) {
-                const auto length = container->attributes.find("length");
-                if (length != container->attributes.end())
+                && (values ? container->field->target == "torch.nn.ModuleDict"
+                           : container->field->target == "torch.nn.ModuleList"
+                                 || container->field->target == "torch.nn.Sequential")) {
+                term(loop).attributes["member"] = container->path;
+                const auto length = container->field->attributes.find("length");
+                if (length != container->field->attributes.end())
                     term(loop).attributes["trip_count"] = length->second;
-                if (const auto* slot = symbols_.member(function_.owner, name + "[*]"))
-                    attributes["module_slot"] = slot->name;
+                const std::string wildcard = container->path + "[*]";
+                if (symbols_.member(function_.owner, wildcard))
+                    attributes["module_slot"] = wildcard;
+                if (enumerated)
+                    attributes["enumerated"] = "true";
             }
             assign(target, emit(target, "iterate", {loop}, Effect::Host, std::move(attributes)));
         }
@@ -1287,6 +1799,21 @@ private:
             if (kind == "Assign" || kind == "AnnAssign") {
                 if (const Node* value = stmt->child("value")) {
                     const Id id = expression(*value);
+                    if (kind == "AnnAssign" && term(id).location == value->location)
+                        if (const Node* annotation = stmt->child("annotation"))
+                            annotate(term(id).attributes, *annotation);
+                    const Node* target = kind == "Assign" ? stmt->children("targets").size() == 1
+                                                                ? stmt->child("targets")
+                                                                : nullptr
+                                                          : stmt->child("target");
+                    if (target && target->kind == "Name") {
+                        if (term(id).location == value->location)
+                            function_.attributes["local." + std::to_string(id)] =
+                                target->text("id");
+                        else if (value->kind == "Name" && target->text("id") != value->text("id"))
+                            function_.attributes["aliased." + std::string(value->text("id"))] =
+                                "true";
+                    }
                     if (kind == "Assign") {
                         for (const Node* target : stmt->children("targets"))
                             assign(*target, id);
@@ -1308,6 +1835,8 @@ private:
                 const Id condition = expression(*stmt->child("test"));
                 // The message is lazy; it never runs on the continuation.
                 Attributes attrs;
+                if (structural(*stmt))
+                    attrs["structural"] = "true";
                 if (const Node* message = stmt->child("msg"))
                     attrs["message"] = source(*message);
                 emit(*stmt, "assert", {condition}, Effect::Host, std::move(attrs));
@@ -1357,31 +1886,78 @@ private:
     }
 };
 
+// A model constructor passed a class (rather than a module instance) can
+// instantiate it indirectly. Such edges may live in otherwise unreachable
+// factories; harvest them once, independently of forward entry selection.
+void
+components(Program& program, std::span<const SourceFile> files, const Index& index) {
+    if (program.models.size() < 2)
+        return;
+    std::unordered_map<std::string, Model*> models;
+    for (Model& model : program.models)
+        models.emplace(model.symbol, &model);
+    std::vector<const Node*> pending;
+    for (const SourceFile& file : files) {
+        if (!file.tree.size())
+            continue;
+        pending.push_back(&file.tree.root());
+        while (!pending.empty()) {
+            const Node& n = *pending.back();
+            pending.pop_back();
+            for (const auto& field : n.fields)
+                for (const Node* child : field.children())
+                    if (child && !child->fields.empty())
+                        pending.push_back(child);
+            if (n.kind != "Call" || (!n.first("args") && !n.first("keywords")))
+                continue;
+            const auto target = models.find(index.resolve(n.location.file, *n.child("func")));
+            if (target == models.end())
+                continue;
+            const auto add = [&](const Node& argument) {
+                const std::string symbol = index.resolve(n.location.file, argument);
+                if (symbol != target->first && models.contains(symbol))
+                    target->second->components.push_back(symbol);
+            };
+            for (const Node* arg : n.children("args"))
+                add(*arg);
+            for (const Node* keyword : n.children("keywords"))
+                add(*keyword->child("value"));
+        }
+    }
+    for (Model& model : program.models) {
+        std::ranges::sort(model.components);
+        const auto duplicates = std::ranges::unique(model.components);
+        model.components.erase(duplicates.begin(), duplicates.end());
+    }
+}
+
 } // namespace
 
 Program
 lower(std::span<const SourceFile> files, const Index& index, Exports exports) {
     Program program;
     program.attributes["frontend"] = "python";
+    program.attributes["source_schema"] = source_schema;
     Symbols symbols{index};
     for (const auto& fn : index.functions)
         symbols.definitions[fn.symbol] = &fn;
-    std::unordered_set<std::string> model_names;
-    for (const auto& cls : index.classes) {
-        symbols.classes[cls.symbol] = &cls;
+    symbols.files = files;
+    auto& model_types = symbols.model_types;
+    for (const auto& cls : index.classes)
+        symbols.declare(cls);
+    for (const auto& cls : index.classes)
         if (cls.model)
-            model_names.insert(cls.symbol);
-    }
+            model_types.emplace(cls.symbol, symbols.implementation(cls));
     for (const auto& cls : index.classes) {
         if (!cls.model)
             continue;
-        auto members = discover_members(files, symbols.definitions, index, cls, model_names);
+        auto members = discover_members(files, symbols.definitions, index, cls, model_types);
         program.models.push_back(
             {cls.symbol, cls.location, cls.bases, std::move(members), cls.mro}
         );
     }
-    for (const Model& model : program.models)
-        symbols.models[model.symbol] = &model;
+    components(program, files, index);
+    symbols.modules.emplace(program);
 
     // Traverse the reachable helper closure, including inherited mixins.
     // Avoid visiting irrelevant training, dataset and host utility functions.
@@ -1393,7 +1969,7 @@ lower(std::span<const SourceFile> files, const Index& index, Exports exports) {
             work.push_back(it->second);
     };
     for (const auto& fn : index.functions)
-        if (model_names.contains(fn.owner)
+        if (model_types.contains(fn.owner)
             || (exports == Exports::Library && fn.owner.empty() && fn.qualname == fn.name))
             request(fn.symbol);
     for (const Model& model : program.models)
@@ -1405,8 +1981,100 @@ lower(std::span<const SourceFile> files, const Index& index, Exports exports) {
         for (const Term& term : function.terms)
             if (!term.target.empty())
                 request(term.target);
+        for (const std::string& reference : function.references)
+            request(reference);
     }
     return program;
+}
+
+void
+enrich(Program& program, std::span<const SourceFile> files, const Index& index) {
+    // Old images may have been edited after compilation. Join metadata at
+    // the same occurrence, not by vector position, and retain every saved
+    // operand, effect, target and explicit option.
+    const Program imported = lower(files, index, Exports::Library);
+    const Modules definitions(imported);
+    for (Model& model : program.models) {
+        const Model* original = definitions.model(model.symbol);
+        if (!original)
+            continue;
+        if (model.components.empty())
+            model.components = original->components;
+        std::unordered_map<std::string, std::size_t> names;
+        for (std::size_t i = 0; i < model.members.size(); ++i)
+            names.emplace(model.members[i].name, i);
+        for (const Member& member : original->members) {
+            if (const auto at = names.find(member.name); at != names.end()) {
+                Member& saved = model.members[at->second];
+                if (saved.location != member.location)
+                    continue;
+                // Older snapshots stored the helper itself as a field. The
+                // occurrence and the full helper identity have to agree.
+                const auto ref =
+                    member.attributes.find(saved.kind == "field" ? "factory" : "implementation");
+                if ((saved.kind == "field" || saved.kind == "module")
+                    && member.kind == "module"
+                    && ref != member.attributes.end()
+                    && ref->second == saved.target) {
+                    saved.kind = member.kind;
+                    saved.target = member.target;
+                }
+                if (saved.target == member.target)
+                    saved.attributes.insert(member.attributes.begin(), member.attributes.end());
+            } else if (
+                const auto group = member.attributes.find("container");
+                group != member.attributes.end()
+            ) {
+                const auto parent = names.find(group->second);
+                const Member* declaration = definitions.field(model.symbol, group->second);
+                if (parent == names.end()
+                    || !declaration
+                    || model.members[parent->second].target != declaration->target)
+                    continue;
+                names.emplace(member.name, model.members.size());
+                model.members.push_back(member);
+            }
+        }
+    }
+    for (Function& fn : program.functions) {
+        const Function* original = definitions.function(fn.symbol);
+        if (!original)
+            continue;
+        if (fn.references.empty())
+            fn.references = original->references;
+        for (const auto& [key, value] : original->attributes)
+            if (!key.starts_with("local."))
+                fn.attributes.try_emplace(key, value);
+        using Occurrence =
+            std::tuple<std::size_t, std::size_t, std::size_t, std::string_view, std::string_view>;
+        const auto key = [](const Term& term) -> Occurrence {
+            return {
+                term.location.file,
+                term.location.begin,
+                term.location.end,
+                term.op,
+                term.target
+            };
+        };
+        std::map<Occurrence, const Term*> occurrences;
+        for (const Term& term : original->terms)
+            if (term.location.known())
+                occurrences.emplace(key(term), &term);
+        for (Term& term : fn.terms) {
+            const auto it = occurrences.find(key(term));
+            if (it == occurrences.end())
+                continue;
+            const Term& source = *it->second;
+            if (term.receiver.empty())
+                term.receiver = source.receiver;
+            for (const auto& [name, value] : source.attributes)
+                if (!name.starts_with("metadata.") || term.inputs == source.inputs)
+                    term.attributes.try_emplace(name, value);
+            if (const auto local = local_binding(*original, source.id); !local.empty())
+                fn.attributes.try_emplace("local." + std::to_string(term.id), local);
+        }
+    }
+    program.attributes.try_emplace("source_schema", source_schema);
 }
 
 } // namespace proofline::semantics::python

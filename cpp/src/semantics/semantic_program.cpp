@@ -2,6 +2,36 @@
 
 namespace proofline::semantics {
 
+const std::string&
+receiver_type(const Function& function) {
+    const auto it = function.attributes.find("receiver_type");
+    return it == function.attributes.end() || it->second.empty() ? function.owner : it->second;
+}
+
+std::string_view
+local_binding(const Function& function, Id id) {
+    const auto it = function.attributes.find("local." + std::to_string(id));
+    return it == function.attributes.end() ? std::string_view{} : std::string_view(it->second);
+}
+
+bool
+local_captured(const Function& function, std::string_view binding) {
+    return !binding.empty()
+           && (function.attributes.contains("reflective")
+               || function.attributes.contains("captured." + std::string(binding)));
+}
+
+bool
+local_escapes(const Function& function, std::string_view binding) {
+    return local_captured(function, binding)
+           || (!binding.empty() && function.attributes.contains("aliased." + std::string(binding)));
+}
+
+bool
+local_escapes(const Function& function, Id id) {
+    return local_escapes(function, local_binding(function, id));
+}
+
 std::string_view
 element_name(std::string_view spelling) {
     if (spelling.starts_with("torch."))

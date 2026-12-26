@@ -1,7 +1,7 @@
 #include "emission_internal.hpp"
+#include "scalar_expression.hpp"
 
 #include <algorithm>
-#include <stdexcept>
 
 namespace proofline::kernels::emission {
 
@@ -49,7 +49,7 @@ __device__ float rounded(float x) { return decode(encode(x)); }
 std::string
 cuda_graph_reduction() {
     return R"CUDA(_cuda_reduction: str = r"""
-template<bool Max>
+template<bool Max, int Pass=0>
 __device__ float reduce(float x) {
     __shared__ float partial[32];
     int tid = threadIdx.x;
@@ -79,78 +79,9 @@ __device__ float reduce(float x) {
 namespace {
 
 std::string
-expression(const Instruction& instruction) {
-    if (instruction.op == Op::Constant)
-        return scalar(instruction.literal.value()) + "f";
-    const std::string x = "v" + std::to_string(instruction.inputs.at(0));
-    const std::string y =
-        instruction.inputs.size() < 2 ? "" : "v" + std::to_string(instruction.inputs[1]);
-    switch (instruction.op) {
-    case Op::Neg:
-        return "(-" + x + ")";
-    case Op::Abs:
-        return "fabsf(" + x + ")";
-    case Op::Square:
-        return "(" + x + " * " + x + ")";
-    case Op::Sqrt:
-        return "sqrtf(" + x + ")";
-    case Op::Rsqrt:
-        return "rsqrtf(" + x + ")";
-    case Op::Exp:
-        return "expf(" + x + ")";
-    case Op::Log:
-        return "logf(" + x + ")";
-    case Op::Sin:
-        return "sinf(" + x + ")";
-    case Op::Cos:
-        return "cosf(" + x + ")";
-    case Op::Tanh:
-        return "tanhf(" + x + ")";
-    case Op::Relu:
-        return "(" + x + " < 0.0f ? 0.0f : " + x + ")";
-    case Op::Sigmoid:
-        return "(1.0f / (1.0f + expf(-" + x + ")))";
-    case Op::Silu:
-        return "(" + x + " / (1.0f + expf(-" + x + ")))";
-    case Op::Gelu:
-        return "(0.5f * " + x + " * (1.0f + erff(" + x + " * 0.7071067811865476f)))";
-    case Op::Add:
-        return "(" + x + " + " + y + ")";
-    case Op::Sub:
-        return "(" + x + " - " + y + ")";
-    case Op::Mul:
-        return "(" + x + " * " + y + ")";
-    case Op::Div:
-        return "(" + x + " / " + y + ")";
-    case Op::Gt:
-        return "(" + x + " > " + y + ")";
-    case Op::Ge:
-        return "(" + x + " >= " + y + ")";
-    case Op::Lt:
-        return "(" + x + " < " + y + ")";
-    case Op::Le:
-        return "(" + x + " <= " + y + ")";
-    case Op::Eq:
-        return "(" + x + " == " + y + ")";
-    case Op::Ne:
-        return "(" + x + " != " + y + ")";
-    case Op::Maximum:
-    case Op::Minimum: {
-        const std::string cmp = instruction.op == Op::Maximum ? " >= " : " <= ";
-        return "((isnan(" + x + ") || " + x + cmp + y + ") ? " + x + " : " + y + ")";
-    }
-    case Op::Where:
-        return "(" + x + " ? " + y + " : v" + std::to_string(instruction.inputs.at(2)) + ")";
-    case Op::Constant:
-        break;
-    }
-    throw std::invalid_argument("Unknown CUDA operation");
-}
-
-std::string
 values(const KernelProgram& kernel, const std::string& indent, const Addressing& addressing) {
     // Round at each eager-visible scalar operation. A GEMM epilogue receives
-    // the product in slot zero, while a learned RMS weight is consumed last.
+    // the product in slot zero. Normalization consumes affine parameters last.
     const std::string sep = ";\n" + indent;
     std::string code;
     if (kernel.family == KernelFamily::Gemm) {
@@ -160,8 +91,8 @@ values(const KernelProgram& kernel, const std::string& indent, const Addressing&
                            : "float v0 = rounded(acc[s])";
         code += sep;
     } else {
-        const bool scale = kernel.family == KernelFamily::RmsNorm && kernel.bias;
-        for (std::size_t i = 0; i < kernel.input_count - scale; ++i) {
+        const std::size_t inputs = kernel.input_count - kernel.affine_inputs();
+        for (std::size_t i = 0; i < inputs; ++i) {
             const std::string id = std::to_string(i);
             const auto& broadcasts = kernel.broadcast_inputs;
             const std::string index = addressing.mapped(i)
@@ -175,7 +106,7 @@ values(const KernelProgram& kernel, const std::string& indent, const Addressing&
     std::size_t slot = kernel.input_count;
     for (const Instruction& ins : kernel.program) {
         const std::string id = std::to_string(slot++);
-        const std::string expr = expression(ins);
+        const std::string expr = scalar_expression<Backend::Cuda>(ins);
         if (comparison(ins.op))
             code += "bool v" + id + " = " + expr + sep;
         else
@@ -247,32 +178,77 @@ Region
 reduction(
     const KernelProgram& kernel,
     std::optional<std::size_t> fixed_width,
-    const Addressing& addressing
+    const Addressing& addressing,
+    bool dynamic_epsilon
 ) {
     const Broadcast broadcast(kernel, addressing);
     const bool mapped = !addressing.shape.empty();
-    if (mapped)
-        fixed_width = addressing.width;
+    fixed_width = addressing.row_width(kernel, fixed_width);
     const bool softmax = kernel.family == KernelFamily::Softmax;
+    const bool centered = kernel.family == KernelFamily::LayerNorm;
     const std::string initial = softmax ? "-__int_as_float(0x7f800000)" : "0.f";
-    const std::string update = softmax ? "fmaxf(acc, value)" : "acc + value * value";
-    const std::string epsilon = kernel.epsilon ? scalar(*kernel.epsilon) + "f" : "EPS";
-    const std::string post =
-        softmax ? R"CUDA(float maximum = reduce<true>(acc);
+    std::string setup;
+    std::string update;
+    std::string post;
+    if (softmax) {
+        update = "acc = fmaxf(acc, value);";
+        post = R"CUDA(float maximum = reduce<true>(acc);
     float total = 0.f;
     for (int j = threadIdx.x; j < width; j += blockDim.x) {
         row[j] = expf(row[j] - maximum);
         total += row[j];
     }
-    float inv = 1.f / reduce<false>(total);)CUDA"
-                : "float inv = rsqrtf(reduce<false>(acc) / width + " + epsilon + ");";
-    std::string weight;
-    if (kernel.bias) {
-        const std::size_t port = kernel.input_count - 1;
+    float inv = 1.f / reduce<false>(total);)CUDA";
+    } else {
+        const std::string epsilon = dynamic_epsilon  ? "epsilon"
+                                    : kernel.epsilon ? scalar(*kernel.epsilon) + "f"
+                                    : centered       ? "1e-5f"
+                                                     : "EPS";
+        if (centered) {
+            // Shift before summation for rows with a large common offset.
+            // Load the first element directly, or reuse the prefix result
+            // from shared memory rather than recomputing a fused expression.
+            if (kernel.program.empty()) {
+                const std::string start =
+                    addressing.mapped(0) ? addressing.offset(0, Backend::Cuda, "start") : "start";
+                setup = "    float anchor = decode(x0[" + start + "]);\n";
+                update = "row[j] -= anchor;\n        acc += row[j];";
+            } else {
+                post = R"CUDA(__syncthreads();
+    float anchor = row[0];
+    for (int j = threadIdx.x; j < width; j += blockDim.x)
+        acc += row[j] - anchor;
+    )CUDA";
+            }
+            // Reuse the row in shared memory. Distinct reduce specializations
+            // keep a fast warp from overwriting the first pass's partial[0]
+            // while another warp is still loading the mean.
+            post += R"CUDA(float mean = reduce<false>(acc) / width;
+    acc = 0.f;
+    for (int j = threadIdx.x; j < width; j += blockDim.x) {
+        )CUDA";
+            post +=
+                kernel.program.empty() ? "row[j] -= mean;" : "row[j] = (row[j] - anchor) - mean;";
+            post += R"CUDA(
+        acc += row[j] * row[j];
+    }
+    )CUDA";
+        } else {
+            update = "acc += value * value;";
+        }
+        const std::string sum = centered ? "reduce<false, 1>(acc)" : "reduce<false>(acc)";
+        post += "float inv = rsqrtf(" + sum + " / width + " + epsilon + ");";
+    }
+    const auto affine = [&](std::size_t port) -> std::string {
         const std::string index =
             addressing.mapped(port) ? addressing.offset(port, Backend::Cuda, "(start + j)") : "j";
-        weight = " * decode(x" + std::to_string(port) + "[" + index + "])";
-    }
+        return "decode(x" + std::to_string(port) + "[" + index + "])";
+    };
+    std::string output = "row[j] * inv";
+    if (kernel.weighted())
+        output += " * " + affine(kernel.input_count - kernel.affine_inputs());
+    if (kernel.shifted())
+        output += " + " + affine(kernel.input_count - 1);
     // At most 8192 floats in the single-block plan. NVRTC can allocate
     // this row statically and drop both the width slot and dynamic scratch.
     const std::string width = fixed_width ? std::to_string(*fixed_width) : "width";
@@ -280,22 +256,25 @@ reduction(
         fixed_width ? "\n    constexpr int width = " + width + ";\n    __shared__ float row[width];"
                     : "\n    extern __shared__ float row[];";
     return {
-        signature(kernel, (fixed_width ? "" : ", int width") + broadcast.parameters)
+        signature(
+            kernel,
+            (fixed_width ? "" : ", int width")
+                + broadcast.parameters
+                + (dynamic_epsilon ? ", float epsilon" : "")
+        )
             + storage
-            + R"CUDA(
-    unsigned start = blockIdx.x * width;
-    float acc = )CUDA"
+            + "\n    unsigned start = blockIdx.x * width;\n"
+            + setup
+            + "    float acc = "
             + initial
             + R"CUDA(;
     for (int j = threadIdx.x; j < width; j += blockDim.x) {
         unsigned idx = start + j;
         )CUDA"
             + values(kernel, "        ", addressing)
+            + "\n        row[j] = value;"
+            + (update.empty() ? "" : "\n        " + update)
             + R"CUDA(
-        row[j] = value;
-        acc = )CUDA"
-            + update
-            + R"CUDA(;
     }
     )CUDA"
             + post
@@ -303,8 +282,8 @@ reduction(
     for (int j = threadIdx.x; j < width; j += blockDim.x)
         out[)CUDA"
             + addressing.store_offset(Backend::Cuda, "(start + j)")
-            + R"CUDA(] = encode(row[j] * inv)CUDA"
-            + weight
+            + "] = encode("
+            + output
             + R"CUDA();
 }
 )CUDA",
@@ -314,27 +293,64 @@ reduction(
             + (fixed_width ? "" : "width,")
             + broadcast.arguments
             + "), "
-            + (mapped ? std::to_string(addressing.elements / addressing.width)
+            + (mapped ? std::to_string(addressing.elements / *fixed_width)
                       : "x.numel() // " + width)
             + ",\n                     32 * warps"
-            + (fixed_width ? ")" : ", shared_bytes=width * 4)")
+            + (fixed_width ? "" : ", shared_bytes=width * 4")
+            + (dynamic_epsilon ? ", scalar=float(args[-1])" : "")
+            + ")"
     };
 }
 
+// The contiguous physical axis can differ from both the logical tile
+// columns and the last axis of a transposed view. Load along the cheaper
+// stride; the shared tile, not the global memory transaction, transposes.
+bool
+column_major(const Addressing& addressing, std::size_t port, bool transpose) {
+    if (!addressing.mapped(port))
+        return transpose;
+    const InputMap& map = addressing.ports[port];
+    for (std::size_t i = map.shape.size() - 1; i > 0; --i) {
+        if (map.shape[i - 1] > 1)
+            return transpose ? map.strides.back() < map.strides[i - 1]
+                             : map.strides[i - 1] < map.strides.back();
+    }
+    return transpose;
+}
+
 Region
-gemm(const KernelProgram& kernel, bool graph, const Addressing& addressing, FixedProduct product) {
+gemm(const KernelProgram& kernel, const Addressing& addressing, FixedProduct product) {
     // Flatten tile coordinates to avoid grid-y overflow for tall matrices.
+    const bool transpose_a_tile = column_major(addressing, 0, false);
+    const bool transpose_b_tile = column_major(addressing, 1, kernel.transpose_b);
+    const std::string a_col = transpose_a_tile ? "(base + y)" : "(base + tx)";
+    const std::string b_col = transpose_b_tile ? "b_col" : "col";
     const std::string a_index = addressing.mapped(0)
-                                    ? addressing.matrix(0, Backend::Cuda, "row", "(base + tx)")
+                                    ? addressing.matrix(0, Backend::Cuda, "row", a_col)
                                     : "row*k + base + tx";
-    std::string b_index = kernel.transpose_b ? "col * k + b_row" : "b_row * n + col";
+    std::string b_index = kernel.transpose_b ? "b_col * k + b_row" : "b_row * n + col";
     if (addressing.mapped(1))
         b_index = addressing.matrix(
             1,
             Backend::Cuda,
-            kernel.transpose_b ? "col" : "b_row",
-            kernel.transpose_b ? "b_row" : "col"
+            kernel.transpose_b ? b_col : "b_row",
+            kernel.transpose_b ? "b_row" : b_col
         );
+    // At TILE=32 a transposed write steps by 33 banks. At TILE=16,
+    // stride 18 visits all even banks for the first half-warp and all
+    // odd ones for the second. Leave ordinary row stores contiguous.
+    const auto pitch = [](bool transpose_tile) -> std::string {
+        return transpose_tile ? "TILE + " + std::to_string(cuda_gemm_bank_words) + "/TILE" : "TILE";
+    };
+    const std::string a_load =
+        transpose_a_tile
+            ? "unsigned row = first + tx;\n            a[tx][y] = row < m && base + y < k"
+            : "unsigned row = first + y;\n            a[y][tx] = row < m && base + tx < k";
+    const std::string b_load =
+        transpose_b_tile
+            ? "unsigned b_row = base + tx, b_col = first_col + y;\n"
+              "            b[tx][y] = b_row < k && b_col < n"
+            : "unsigned b_row = base + y;\n            b[y][tx] = b_row < k && col < n";
     const std::string dim = kernel.transpose_b ? "0" : "1";
     const std::string n = product.n ? std::to_string(*product.n) : "n";
     const std::string k = product.k ? std::to_string(*product.k) : "k";
@@ -355,35 +371,40 @@ gemm(const KernelProgram& kernel, bool graph, const Addressing& addressing, Fixe
     }
     arguments += product.n && product.k ? ",)" : ")";
     std::string setup;
-    if (graph) {
-        if (!product.k)
-            setup += "    k: int = x.shape[-1]\n";
-        setup += "    m: int = x.numel() // " + k + "\n";
-    } else {
-        setup = "    m, k = x.shape\n";
-    }
+    if (!product.k)
+        setup += "    k: int = x.shape[-1]\n";
+    setup += "    m: int = x.numel() // " + k + "\n";
     if (!product.n)
         setup += "    n: int = args[1].shape[" + dim + "]\n";
     return {
         signature(kernel, parameters)
             + constants
+            + "\n    __shared__ float a[TILE]["
+            + pitch(transpose_a_tile)
+            + "];"
+            + "\n    __shared__ float b[TILE]["
+            + pitch(transpose_b_tile)
+            + "];"
             + R"CUDA(
-    __shared__ float a[TILE][TILE];
-    __shared__ float b[TILE][TILE];
     unsigned tiles_n = (n + TILE - 1u) / TILE;
     unsigned first = blockIdx.x / tiles_n * TILE;
     unsigned tx = threadIdx.x % TILE;
     unsigned ty = threadIdx.x / TILE;
-    unsigned col = blockIdx.x % tiles_n * TILE + tx;
+    unsigned first_col = blockIdx.x % tiles_n * TILE;
+    unsigned col = first_col + tx;
     float acc[TILE/8] = {};
     for (unsigned base = 0; base < k; base += TILE) {
         #pragma unroll
         for (int s = 0; s < TILE/8; ++s) {
-            unsigned y = ty + 8*s, row = first + y, b_row = base + y;
-            a[y][tx] = row < m && base + tx < k ? decode(x0[)CUDA"
+            unsigned y = ty + 8*s;
+            )CUDA"
+            + a_load
+            + " ? decode(x0["
             + a_index
             + R"CUDA(]) : 0.f;
-            b[y][tx] = b_row < k && col < n ? decode(x1[)CUDA"
+            )CUDA"
+            + b_load
+            + " ? decode(x1["
             + b_index
             + R"CUDA(]) : 0.f;
         }
@@ -408,10 +429,7 @@ gemm(const KernelProgram& kernel, bool graph, const Addressing& addressing, Fixe
 }
 )CUDA",
         setup + "    grid: int = ((m + block - 1) // block) * ((" + n + " + block - 1) // block)\n",
-        (graph ? "(*x.shape[:-1], " + n + ")" : "(m, n)")
-            + ", "
-            + arguments
-            + ", grid, 8 * block, tile=block)"
+        "(*x.shape[:-1], " + n + "), " + arguments + ", grid, 8 * block, tile=block)"
     };
 }
 
@@ -422,15 +440,16 @@ launcher(
     LaunchMode mode,
     std::optional<std::size_t> fixed_width,
     const Addressing& addressing,
-    FixedProduct product
+    FixedProduct product,
+    bool dynamic_epsilon
 ) {
     const bool prepared = mode == LaunchMode::Prepared;
-    const bool row =
-        kernel.family == KernelFamily::Softmax || kernel.family == KernelFamily::RmsNorm;
-    const Region region = row ? reduction(kernel, fixed_width, addressing)
-                          : kernel.family == KernelFamily::Gemm
-                              ? gemm(kernel, mode != LaunchMode::Legacy, addressing, product)
-                              : pointwise(kernel, addressing);
+    const bool row = kernel.family == KernelFamily::Softmax
+                     || kernel.family == KernelFamily::RmsNorm
+                     || kernel.family == KernelFamily::LayerNorm;
+    const Region region = row ? reduction(kernel, fixed_width, addressing, dynamic_epsilon)
+                          : kernel.family == KernelFamily::Gemm ? gemm(kernel, addressing, product)
+                                                                : pointwise(kernel, addressing);
     const std::string name = "_cuda_" + key;
     const std::string prelude = row ? "_cuda_storage + _cuda_reduction" : "_cuda_storage";
     // The CUDA driver sees a flat allocation. The kernel writes the final
@@ -438,8 +457,8 @@ launcher(
     const bool permuted = !addressing.strides.empty() && kernel.family != KernelFamily::Gemm;
     const std::string view =
         permuted ? ".as_strided(" + addressing.shape + ", " + addressing.strides + ")" : "";
-    std::string call = prepared ? "_cuda_prepare(source, args, " : "_cuda_run(source, args, ";
-    call += region.arguments;
+    std::string call = prepared ? "_cuda_prepare(source, " : "_cuda_run(source, ";
+    call += (dynamic_epsilon ? "args[:-1], " : "args, ") + region.arguments;
     if (prepared && permuted)
         call = "    out, run = "
                + call
@@ -459,7 +478,9 @@ launcher(
            + "\"\"\"\n\n\n"
            + "def _launch_"
            + key
-           + "(args: tuple[torch.Tensor, ...], block: int, warps: int) -> "
+           + "(args: "
+           + launch_arguments(kernel.input_count, dynamic_epsilon)
+           + ", block: int, warps: int) -> "
            + (prepared ? "_CudaPrepared" : "torch.Tensor")
            + ":\n    source: str = "
            + name
@@ -474,7 +495,7 @@ launcher(
 
 std::string
 cuda(const KernelProgram& kernel, const std::string& key) {
-    return launcher(kernel, key, LaunchMode::Legacy, {}, Addressing({}), {});
+    return launcher(kernel, key, LaunchMode::Legacy, {}, Addressing({}), {}, false);
 }
 
 std::string
@@ -485,7 +506,8 @@ cuda_graph_launcher(
     std::optional<std::size_t> fixed_width,
     std::span<const InputMap> addressing,
     const InputMap& output,
-    FixedProduct product
+    FixedProduct product,
+    bool dynamic_epsilon
 ) {
     return launcher(
         kernel,
@@ -493,7 +515,8 @@ cuda_graph_launcher(
         direct ? LaunchMode::Direct : LaunchMode::Prepared,
         fixed_width,
         Addressing(addressing, output),
-        product
+        product,
+        dynamic_epsilon
     );
 }
 
@@ -501,7 +524,7 @@ std::string
 cuda_graph_runtime() {
     return R"PY(
 _CudaOutput = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
-_CudaPrepared = tuple[_CudaOutput, Callable[[tuple[torch.Tensor, ...]], _CudaOutput]]
+_CudaPrepared = tuple[_CudaOutput, Callable[[tuple[torch.Tensor | float, ...]], _CudaOutput]]
 
 
 def _cuda_context() -> int:
@@ -518,22 +541,25 @@ _cuda_stream = getattr(torch._C, "_cuda_getCurrentRawStream", _cuda_stream_handl
 class _CudaParams(_cuda_threading.local):
     # cuLaunchKernel copies its parameters before returning, but the binding
     # can release the GIL during the call. Each thread owns its pointer slots.
-    def __init__(self, count: int, dims: tuple[int, ...]) -> None:
+    def __init__(self, count: int, dims: tuple[int, ...], live: bool) -> None:
         self.pointers = (_cuda_ct.c_void_p * count)()
         self.scalars = (_cuda_ct.c_int * len(dims))(*dims)
-        self.params = (_cuda_ct.c_void_p * (count + len(dims)))(
+        self.params = (_cuda_ct.c_void_p * (count + len(dims) + live))(
             *(_cuda_ct.addressof(self.pointers) + i * _cuda_ct.sizeof(_cuda_ct.c_void_p)
               for i in range(count)),
             *(_cuda_ct.addressof(self.scalars) + j * _cuda_ct.sizeof(_cuda_ct.c_int)
               for j in range(len(dims))),
         )
-        self.packet = self.pointers, _cuda_ct.addressof(self.params)
+        value = _cuda_ct.c_float() if live else None
+        if live:
+            self.params[-1] = _cuda_ct.addressof(value)
+        self.packet = self.pointers, _cuda_ct.addressof(self.params), value
 
 
 def _cuda_prepare(
     source: str, args: tuple[torch.Tensor, ...], shape: tuple[int, ...],
     dims: tuple[int, ...], grid: int, threads: int, tile: int = 0, shared_bytes: int = 0,
-    *, outputs: int = 1,
+    *, outputs: int = 1, scalar: float | None = None,
 ) -> _CudaPrepared:
     # The first call compiles, loads and executes exactly once. The enclosing
     # site owns the device scope and specializes by context, dtype and shapes.
@@ -542,22 +568,26 @@ def _cuda_prepare(
     # _cuda_run supplies the last pointer. For a paired region, insert the
     # first destination immediately before it, preserving the device ABI.
     cold: tuple[torch.Tensor, ...] = (*args, x.new_empty(shape)) if paired else args
-    out: torch.Tensor = _cuda_run(source, cold, shape, dims, grid, threads, tile, shared_bytes)
+    out: torch.Tensor = _cuda_run(source, cold, shape, dims, grid, threads, tile, shared_bytes,
+                                  scalar=scalar)
     device: int = x.get_device()
     function: Any = _cuda_functions[_cuda_context(), source, x.dtype, tile][1]
     driver: _CudaModule = _cuda_driver()
     launch: Any = driver.cuLaunchKernel
     stream: Any = driver.CUstream
-    params: _CudaParams = _CudaParams(len(cold) + 1, dims)
+    ports: range = range(len(args))
+    params: _CudaParams = _CudaParams(len(cold) + 1, dims, scalar is not None)
 
-    def warmed(inputs: tuple[torch.Tensor, ...]) -> _CudaOutput:
+    def warmed(inputs: tuple[torch.Tensor | float, ...]) -> _CudaOutput:
         if paired:
             first: torch.Tensor = inputs[0].new_empty(shape)
         result: torch.Tensor = inputs[0].new_empty(shape)
         current: Any = stream(_cuda_stream(device))
-        pointers, address = params.packet
-        for i, value in enumerate(inputs):
-            pointers[i] = value.data_ptr()
+        pointers, address, value = params.packet
+        for i in ports:
+            pointers[i] = inputs[i].data_ptr()
+        if value is not None:
+            value.value = inputs[-1]
         if paired:
             pointers[-2] = first.data_ptr()
         pointers[-1] = result.data_ptr()

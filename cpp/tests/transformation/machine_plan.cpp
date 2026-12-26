@@ -19,6 +19,73 @@ using compiler::Edge;
 using Steps = std::vector<Edge>;
 
 void
+unpriced_execution() {
+    assert(nominal("torch.float16").element_bytes == 2);
+    assert(nominal("bf16").element_bytes == 2);
+    assert(nominal("float").element_bytes == 4);
+    assert(nominal("double").element_bytes == 8);
+    const Cost reference =
+        estimate(nominal("fp16"), {.work = 32., .bytes = 160., .launches = 2, .peak_bytes = 32.});
+    const Cost fused =
+        estimate(nominal("fp16"), {.work = 32., .bytes = 96., .launches = 1, .peak_bytes = 0.});
+    std::vector<Variant> variants{{"original", reference}, {"fused", fused}};
+    variants[1].structural_gain = 1.;
+    Target target;
+    const Decision structural = choose(target, "pair", variants);
+    assert(structural.selected == 1 && structural.variants[1].pareto);
+    assert(!structural.variants[0].score_us && !structural.variants[1].score_us);
+    // A one-sided observation cannot stand in for the missing reference.
+    target.measurements["pair"]["fused"] = 9.;
+    assert(choose(target, "pair", variants).selected == 1);
+    target.measurements["pair"]["original"] = 4.;
+    const Decision observed = choose(target, "pair", variants);
+    assert(!observed.selected && observed.variants[1].score_us == 9.);
+    target.memory_budget = 0.;
+    assert(choose(target, "pair", variants).selected == 1);
+    target.choices["pair"] = "original";
+    assert(!choose(target, "pair", variants).selected);
+}
+
+void
+region_formats() {
+    Target target = from_profile(resources::builtin_target("h100"), "fp32");
+    target.minimum_gain = .19;
+    target.triton_wrapper_us = 2.;
+    const FormatTargets regions(&target, "torch.float");
+    assert(regions.resolve("float32") == &target);
+    const Target* half = regions.resolve("half");
+    const Target direct = from_profile(resources::builtin_target("h100"), "fp16");
+    assert(half && half == regions.resolve("torch.float16"));
+    assert(half->peak_flops == direct.peak_flops && half->element_bytes == 2);
+    assert(half->atom.family == direct.atom.family);
+    assert(half->minimum_gain == .19 && half->triton_wrapper_us == 2.);
+    assert(target.element_bytes == 4);
+    assert(!regions.resolve("unsupported"));
+    const Target opaque{.peak_flops = 5e12, .bandwidth = 2e11};
+    assert(!FormatTargets(&opaque, "fp32").resolve("fp16"));
+
+    // Both implementations have the same externally visible boundary.
+    // Library preference cannot mask a genuine peak saving or paired price.
+    std::vector<Variant> offers{
+        {"original", {.peak_bytes = 16.}},
+        {"generated", {.peak_bytes = 0.}},
+        {"library", {.peak_bytes = 4.}}
+    };
+    offers[1].structural_gain = 1.1;
+    offers[2].structural_gain = 1.;
+    offers[2].set_library(true, true);
+    assert(choose({}, "region", offers).selected == 2);
+    Target unpriced;
+    unpriced.objective = Objective::Memory;
+    assert(choose(unpriced, "region", offers).selected == 1);
+    unpriced.objective = Objective::Latency;
+    unpriced.measurements["region"] = {{"original", 4.}, {"generated", 2.}, {"library", 2.}};
+    assert(choose(unpriced, "region", offers).selected == 2);
+    unpriced.measurements["region"]["generated"] = 1.;
+    assert(choose(unpriced, "region", offers).selected == 1);
+}
+
+void
 recompute() {
     Target target = from_profile(resources::builtin_target("h100"), "float32");
     // A, B consume P. Rematerialization computes P twice and removes
@@ -375,6 +442,8 @@ int
 main() {
     test_machine_gemm();
     test_machine_memory();
+    unpriced_execution();
+    region_formats();
     recompute();
     legacy_calibration();
     select_order();

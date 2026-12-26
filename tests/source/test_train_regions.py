@@ -22,6 +22,7 @@ class Network(nn.Module):
         self.fc = nn.Linear(8, 8)
         self.bn = nn.BatchNorm1d(8)
         self.drop = nn.Dropout(.25)
+        self.borrow = nn.Sequential(nn.Identity(), nn.Dropout(0.0))
 
     def forward(self, x):
 """
@@ -124,15 +125,18 @@ def test_activation_replay_preserves_autograd_and_reduces_saved_storage(
         torch.testing.assert_close(emitted.eval()(batch), original.eval()(batch))
 
 
+@pytest.mark.parametrize(
+    "view", ["x[:, :]", "self.borrow(x)"], ids=["slice", "module-alias"]
+)
 def test_later_write_through_view_keeps_checkpoint_off_mutated_input(
-    tmp_path: Path,
+    tmp_path: Path, view: str
 ) -> None:
     # ReLU's ordinary backward reads its output, not the input modified below.
     # A checkpoint starting at ReLU would introduce a new version dependency.
     original, emitted = _export(
         tmp_path,
-        """        x = x.clone()
-        view = x[:, :]
+        f"""        x = x.clone()
+        view = {view}
         h = torch.relu(x)
         h = torch.tanh(h)
         h = torch.sigmoid(h)
@@ -153,3 +157,26 @@ def test_later_write_through_view_keeps_checkpoint_off_mutated_input(
     torch.testing.assert_close(
         torch.autograd.grad(after.sum(), x), torch.autograd.grad(before.sum(), x)
     )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return x + {path}",
+        "return torch.add(x, {path})",
+        "residual = {path}\n        return x + residual",
+        "if self.training:\n            return x + {path}\n        return x",
+    ],
+)
+def test_replay_preserves_an_external_residual_operand(
+    tmp_path: Path, body: str
+) -> None:
+    path: str = "x"
+    for _ in range(3):
+        path = f"torch.sigmoid(torch.tanh({path}))"
+    original, emitted = _export(tmp_path, "        " + body.format(path=path) + "\n")
+    x: Any = torch.randn(32, 8)
+    before, expected = _step(original, x, True)
+    after, actual = _step(emitted, x, True)
+    assert after < before
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

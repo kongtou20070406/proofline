@@ -83,20 +83,24 @@ Region::Region(
 
         roots[position] = root;
         AliasSet& state = sets[root];
-        if (op.effect == Effect::Write) {
+        if (op.effect == Effect::Write)
             ++state.version;
-            if (!instruction.writes.empty()) {
-                std::unordered_set<std::size_t> written{root};
-                for (const Id target : instruction.writes) {
-                    const std::size_t alias = roots[preceding(target)];
-                    if (written.insert(alias).second) {
-                        ++sets[alias].version;
-                        sets[alias].observable = true;
-                    }
+        if (!instruction.writes.empty()) {
+            if (op.effect != Effect::Write && op.effect != Effect::State)
+                throw std::invalid_argument("write destinations require a write or state effect");
+            // A stateful operation such as embedding renormalization writes
+            // its table and produces a fresh result. Only the table changes
+            // version. An in-place operation also writes its result storage.
+            std::unordered_set<std::size_t> written;
+            if (op.effect == Effect::Write)
+                written.insert(root);
+            for (const Id target : instruction.writes) {
+                const std::size_t alias = roots[preceding(target)];
+                if (written.insert(alias).second) {
+                    ++sets[alias].version;
+                    sets[alias].observable = true;
                 }
             }
-        } else if (!instruction.writes.empty()) {
-            throw std::invalid_argument("write destinations require a write effect");
         }
         state.observable |= op.barrier;
         op.version = state.version;

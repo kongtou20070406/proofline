@@ -10,7 +10,7 @@
 #include <vector>
 
 namespace proofline::kernels {
-enum class KernelFamily { Pointwise, Softmax, RmsNorm, Gemm };
+enum class KernelFamily { Pointwise, Softmax, RmsNorm, Gemm, LayerNorm };
 enum class Backend { Triton, Cuda };
 enum class Op {
     Constant,
@@ -40,7 +40,13 @@ enum class Op {
     Le,
     Eq,
     Ne,
-    Where
+    Where,
+    // Keep existing opcode identities stable in saved implementations. A
+    // compound activation has one eager-visible result and rounding point.
+    GeluTanh,
+    Hardswish,
+    Hardsigmoid,
+    Relu6
 };
 
 struct Instruction {
@@ -58,9 +64,32 @@ struct KernelProgram {
     std::vector<Instruction> program;
     std::optional<double> epsilon{};
     bool transpose_b{};
-    bool bias{}; // GEMM bias or learned RMSNorm scale in the final input
+    bool bias{}; // GEMM / LayerNorm bias, or the pre-existing RMSNorm scale flag
     // Optional contiguous blocks repeated over outer and inner tensor axes.
     std::vector<std::size_t> broadcast_inputs{};
+    std::vector<std::size_t> normalized_shape{};
+    bool weight{}; // LayerNorm scale; affine ports follow data in scale, shift order.
+    MatrixSchedule matrix{};
+
+    [[nodiscard]] bool
+    weighted() const {
+        return family == KernelFamily::RmsNorm ? bias : family == KernelFamily::LayerNorm && weight;
+    }
+
+    [[nodiscard]] bool
+    shifted() const {
+        return family == KernelFamily::LayerNorm && bias;
+    }
+
+    [[nodiscard]] std::size_t
+    affine_inputs() const {
+        return static_cast<std::size_t>(weighted()) + static_cast<std::size_t>(shifted());
+    }
+
+    [[nodiscard]] std::optional<std::size_t>
+    width() const {
+        return normalized_width(normalized_shape);
+    }
 };
 
 struct KernelArtifact {
@@ -70,9 +99,25 @@ struct KernelArtifact {
     std::string source;
 };
 
+[[nodiscard]] bool supports_library_epilogue(const KernelProgram& program, std::string_view dtype);
+[[nodiscard]] std::string_view library_epilogue_symbol(const KernelProgram& program);
+
 [[nodiscard]] Backend parse_backend(std::string_view name);
 [[nodiscard]] Op parse_opcode(std::string_view name);
+[[nodiscard]] std::optional<Op> scalar_opcode(std::string_view name, std::size_t arity);
 [[nodiscard]] KernelFamily parse_family(std::string_view name);
+// Check tensor, predicate, scalar and reserved ports when forming an SSA
+// program. These slot types do not depend on a particular GPU or dtype.
+void check_program(const KernelProgram& program);
+// Target policy on a typed program. Planning does not need to serialize the
+// instructions as KernelSpec strings and reparse them for each shape.
+[[nodiscard]] Guard plan_kernel(
+    const KernelProgram& program,
+    Backend backend,
+    std::string_view dtype,
+    std::string_view semantics,
+    std::span<const std::int64_t> shape
+);
 [[nodiscard]] KernelSpec kernel_spec(
     const KernelProgram& program,
     Backend backend,
@@ -86,9 +131,9 @@ emit_launcher(const KernelProgram& program, Backend backend, const std::string& 
 
 // Triton specializes on K and rematerializes an optional pointwise left
 // operand inside each GEMM tile, before the product's own epilogue. Its
-// launcher consumes equal, contiguous [M,K] inputs, [K,N] (or [N,K] when
+// launcher consumes equal, contiguous [...,K] inputs, [K,N] (or [N,K] when
 // transposed) weights and an optional [N] linear bias. Packed inputs share a
-// contiguous [M,P*K] tensor for P branches in prefix argument order. The
+// contiguous [...,P*K] tensor for P branches in prefix argument order. The
 // calling planner checks both pointwise and GEMM numerical contracts.
 [[nodiscard]] std::string emit_tiled_gemm(
     const KernelProgram& product,

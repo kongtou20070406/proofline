@@ -267,3 +267,27 @@ class Model(nn.Module):
     assert calls[1]["inputs"]["x"]["shape"] == ["2", "64", "7"]
     assert shapes[calls[1]["site"]] == ["2", "64", "2"]
     assert shapes[-2] == ["2", "1", "2"]
+
+
+def test_helper_keywords_are_distinct_from_operator_option_aliases(
+    tmp_path: Path,
+) -> None:
+    source: Path = tmp_path / "example.py"
+    source.write_text(
+        """from torch import nn
+def choose(*, dim, axis):
+    return dim
+class Net(nn.Module):
+    def forward(self, x, y):
+        return choose(axis=x, dim=y)
+"""
+    )
+    image: Document = compile_files(source)
+    source.unlink()
+    linked: Document = from_ir(
+        image, stage="link", entry="Net", inputs={"x": [2, 4], "y": [5, 8]}
+    )
+    (call,) = linked["linkage"]["calls"]
+    assert call["inputs"]["axis"]["shape"] == ["2", "4"]
+    assert call["inputs"]["dim"]["shape"] == ["5", "8"]
+    assert _shapes(linked, "Net.forward")[call["site"]] == ["5", "8"]

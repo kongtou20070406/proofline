@@ -81,6 +81,7 @@ struct StepDemand {
     double launch_base_us{1.0};
     double triton_wrapper_us{};
     LaunchRegime regime{LaunchRegime::GraphReplay};
+    bool operator==(const StepDemand&) const = default;
 };
 
 // Multi-step program evaluated sequentially per launch (never aggregate-before-overlap).
@@ -88,6 +89,7 @@ struct StepDemand {
 struct ProgramDemand {
     std::string group_id;
     std::vector<StepDemand> steps;
+    bool operator==(const ProgramDemand&) const = default;
 };
 
 struct FitOptions {
@@ -120,6 +122,8 @@ struct CalibratedProfile {
     double group_loo_mape_pct{};
     bool converged{true};
     int iterations{};
+
+    bool operator==(const CalibratedProfile&) const = default;
 };
 
 struct Prediction {
@@ -160,8 +164,7 @@ struct Comparison {
     double kappa = 4.0
 );
 
-[[nodiscard]] Prediction
-predict(const CalibratedProfile& model, const ProgramDemand& program);
+[[nodiscard]] Prediction predict(const CalibratedProfile& model, const ProgramDemand& program);
 
 [[nodiscard]] Comparison compare(
     const CalibratedProfile& model,

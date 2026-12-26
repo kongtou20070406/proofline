@@ -7,6 +7,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 
 namespace proofline::compiler {
 const expression::Expression&
@@ -214,12 +215,14 @@ detail::order_intervals(std::span<const Dimension> dimensions, const IntervalPri
     return order(dimensions, 0., price, 1).steps;
 }
 
+namespace {
+template <class Operand>
 std::vector<ProductTree>
-detail::product_forest(std::span<const Product> products) {
+forest(std::span<const Operand> products) {
     std::vector<bool> internal(products.size());
     for (Index i = 0; i < products.size(); ++i) {
-        const Product& parent = products[i];
-        const auto connect = [&](std::optional<Index> child, Dimension rows, Dimension columns) {
+        const Operand& parent = products[i];
+        const auto connect = [&](std::optional<Index> child, bool left) {
             if (!child) {
                 return;
             }
@@ -228,16 +231,17 @@ detail::product_forest(std::span<const Product> products) {
                     "product operands require single-use topological children"
                 );
             }
-            const Product& product = products[*child];
-            if (product.rows != rows
-                || product.columns != columns
-                || product.batch != parent.batch) {
-                throw std::invalid_argument("product operand shape or batch mismatch");
+            if constexpr (std::is_same_v<Operand, Product>) {
+                const Product& product = products[*child];
+                if (product.rows != (left ? parent.rows : parent.inner)
+                    || product.columns != (left ? parent.inner : parent.columns)
+                    || product.batch != parent.batch)
+                    throw std::invalid_argument("product operand shape or batch mismatch");
             }
             internal[*child] = true;
         };
-        connect(parent.left, parent.rows, parent.inner);
-        connect(parent.right, parent.inner, parent.columns);
+        connect(parent.left, true);
+        connect(parent.right, false);
     }
 
     std::vector<ProductTree> trees;
@@ -248,7 +252,8 @@ detail::product_forest(std::span<const Product> products) {
         }
         ProductTree& tree = trees.emplace_back();
         tree.root = i;
-        tree.dimensions.push_back(products[i].rows);
+        if constexpr (std::is_same_v<Operand, Product>)
+            tree.dimensions.push_back(products[i].rows);
         const auto push_product = [&](Index id) {
             tree.members.push_back(id);
             stack.emplace_back(id, 1);
@@ -258,17 +263,30 @@ detail::product_forest(std::span<const Product> products) {
         while (!stack.empty()) {
             const auto [id, side] = stack.back();
             stack.pop_back();
-            const Product& node = products[id];
+            const Operand& node = products[id];
             const std::optional<Index> child = side == 0 ? node.left : node.right;
             if (child) {
                 push_product(*child);
             } else {
                 tree.leaves.emplace_back(id, side);
-                tree.dimensions.push_back(side == 0 ? node.inner : node.columns);
+                if constexpr (std::is_same_v<Operand, Product>)
+                    tree.dimensions.push_back(side == 0 ? node.inner : node.columns);
             }
         }
     }
     return trees;
+}
+
+} // namespace
+
+std::vector<ProductTree>
+detail::product_forest(std::span<const Product> products) {
+    return forest(products);
+}
+
+std::vector<ProductTree>
+detail::product_forest(std::span<const ProductLinks> products) {
+    return forest(products);
 }
 
 std::vector<ProductTree>

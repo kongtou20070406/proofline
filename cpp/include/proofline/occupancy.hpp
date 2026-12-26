@@ -23,6 +23,8 @@ struct Limits {
     double smem_per_cta;
     double smem_per_sm;
     bool supported;
+
+    bool operator==(const Limits&) const = default;
 };
 
 struct Request {

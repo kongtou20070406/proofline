@@ -262,6 +262,38 @@ project and `--emit-patch` writes the same changes relative to the project
 root. To compare objectives in one Python process, pass the same
 [`SourceSession`](source-incremental.md) to successive `compile_files` calls.
 
+For `source link`, `source analyze` and `source optimize`, use
+`--input [NAME=]SHAPE[:DTYPE][@DEVICE]` or
+`--member QUALNAME=SHAPE[:DTYPE][@DEVICE]`. Repeat the flag or separate
+bindings with `;`. The suffix names the tensor's execution device using
+[PyTorch device names and optional ordinals](https://docs.pytorch.org/docs/main/tensor_attributes.html#torch-device).
+For example, `--input x=B,16:fp16@cuda:1` binds a half-precision tensor on
+CUDA device 1; `--input x=256,16@cpu` fixes host placement. A shape-only
+override of a typed spec, trace or saved IR retains the declared element
+type, device and layout. Bind `--input lengths=B:int64@cpu` alone to keep
+sequence lengths on the host while leaving activation placement open.
+
+The compiler can run on a different machine. `--gpu` and `--profile`
+optionally price the candidates; specifying a GPU to model does not move
+inputs. With no hardware rates, the default `auto`/`multiversion` export
+uses graph structure for eligible optimizations and keeps a portable
+execution path. `--semantics exact` remains the default. Inspect
+`optimization.target` for the resolved `dtype`, `placement` and
+`device_policy`. A profile's measured `format_rates` accepts a mapping or
+an array of pairs. `fp16`, `half`, `float16` and `torch.float16` identify
+the same arithmetic rate. For integer-only inputs, e.g. token IDs,
+`--member Table.weight=256,64:bf16` supplies the arithmetic format. Older
+traces can supply a trace-wide `dtype` or uniformly typed arithmetic results
+as a pricing hint while individual operand types stay open.
+
+The target's `dtype` describes the entry. The compiler also tracks the
+format of each device region: a matrix product of two `.half()` results
+in an FP32 model uses FP16 traffic and FP16 rates. Inspect each candidate's
+`launches[].dtype` for its arithmetic. Set `--dtype` to pin the requested
+format; the program's casts stay intact. A profile's `peak_flops` overrides
+the entry rate, `format_rates` sets per-format rates, and `bandwidth`
+applies across formats.
+
 | Workload | What to specify |
 |---|---|
 | One forward | `--inference` or `--frozen` for stable weights. With algebraic or numerical semantics, compare [last-row propagation](row-demand.md) or [image strips](source-spatial.md). |

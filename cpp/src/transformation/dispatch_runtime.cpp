@@ -1,5 +1,6 @@
 #include "../kernels/emission_internal.hpp"
 #include "dispatch_codegen.hpp"
+#include "torch_runtime.hpp"
 
 namespace proofline::transformation::deploy::detail {
 namespace {
@@ -61,12 +62,20 @@ def _retain(bindings: dict, signature: tuple, launch: Callable) -> None:
         bindings.pop(next(iter(bindings)), None)
 )PY";
 
+// Whether the installed torch can ever create a CUDA tensor is fixed
+// for the lifetime of this module. A CUDA build may still start on CPU
+// and receive its first GPU tensor later, so never probe the host here.
+constexpr std::string_view bind_region = R"PY(
+def _reference(*args: object) -> None:
+    return None
+
+
+def _device_region(implementation: Callable) -> Callable:
+    return implementation if _device_runtime else _reference
+)PY";
+
 constexpr std::string_view modes = R"PY(
 _PLAIN = (torch.Tensor, torch.nn.Parameter)
-_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", lambda: False)
-_TensorGuards = getattr(getattr(getattr(torch._C, "_dynamo", None), "guards", None),
-                        "TensorGuards", None)
-_current_device = getattr(torch._C, "_cuda_getDevice", torch.cuda.current_device)
 _dispatch_depth = getattr(torch._C, "_len_torch_dispatch_stack", lambda: 0)
 _override = getattr(torch.overrides, "_is_torch_function_mode_enabled", lambda: False)
 
@@ -87,6 +96,11 @@ def _pl_execution_mode() -> bool:
 std::string
 plans(bool triton, bool adaptive) {
     std::string source = R"PY(
+_TensorGuards = getattr(getattr(getattr(torch._C, "_dynamo", None), "guards", None),
+                        "TensorGuards", None)
+_current_device = getattr(torch._C, "_cuda_getDevice", torch.cuda.current_device)
+
+
 def _remember(cache: dict, args: tuple[torch.Tensor, ...], calls: tuple) -> None:
     if _TensorGuards is None or not args[0].is_cuda:
         return
@@ -257,16 +271,20 @@ Runtime::emit(const graph_fusion::DeviceSite& site, std::vector<Helper>& helpers
     const auto add = [&](std::string key, std::string_view source) {
         helpers.push_back({file, "gpu.0." + key, std::string(source), site.sidecar});
     };
-    if (triton)
-        add("00",
-            direct ? "import torch\nimport triton\nimport triton.language as tl\n"
-                   : "import torch\n" + triton_graph_imports());
-    else {
-        add("00", cuda_graph_preamble());
+    if (triton || !generated)
+        add("00", "import torch\n");
+    if (library)
+        add("00l",
+            "_addmm_activation = getattr(torch, '_addmm_activation', None) if torch.version.cuda "
+            "is not None else None\n");
+    if (generated && triton)
+        add("00t", triton_graph_imports(direct));
+    else if (generated) {
+        add("00c", cuda_graph_preamble());
         if (reductions)
             add("01", cuda_graph_reduction());
     }
-    if (!direct || instrument || triton)
+    if (!direct || instrument || (generated && triton))
         add("02", "from typing import Any\n");
     if (layout)
         add("03", layout_map);
@@ -274,24 +292,31 @@ Runtime::emit(const graph_fusion::DeviceSite& site, std::vector<Helper>& helpers
         add("03a", output_order);
     if (broadcast)
         add("04", dense_span);
-    if (!direct || triton)
+    if (!direct || (generated && triton))
         add("05", "from collections.abc import Callable\n");
-    if (direct && triton) {
+    if (direct && generated && triton) {
         add("07", triton_graph_runtime());
         add("08", static_bindings);
     }
     if (!direct) {
-        if (triton)
-            add("06",
-                "import os\n"
-                "_INTERPRET = os.environ.get('TRITON_INTERPRET') == '1'\n");
-        else
+        if (generated && !triton)
             add("06", cuda_check);
         if (interpreter_context)
             add("06b", "from contextlib import nullcontext\n");
-        add("07", triton ? triton_graph_runtime() : cuda_graph_runtime());
+        if (instrument)
+            add("06c", "_device_runtime = True\n"); // Observe each reference decision.
+        else {
+            add("06c", "_device_runtime = bool(torch.version.cuda)\n");
+            if (generated && triton)
+                add("06ct", "_device_runtime = _device_runtime or _INTERPRET\n");
+            add("06d", bind_region);
+        }
+        if (generated) {
+            add("07", triton ? triton_graph_runtime() : cuda_graph_runtime());
+            add("09", plans(triton, adaptive));
+        }
+        add("07a", compiler_binding("_compiling"));
         add("08", modes);
-        add("09", plans(triton, adaptive));
     }
     if (instrument)
         add("10", observations);

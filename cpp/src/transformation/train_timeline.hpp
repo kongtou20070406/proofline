@@ -1,6 +1,6 @@
 #pragma once
 
-#include "proofline/transformation/deployment.hpp"
+#include "proofline/transformation/deployment_choices.hpp"
 
 namespace proofline::transformation::deploy::detail {
 
@@ -29,7 +29,7 @@ struct Checkpoint {
 // Each node is a storage summary, never a copy of the callee's IR.
 class TrainingTimeline {
 public:
-    TrainingTimeline(const Context&, const Families&, const std::vector<Selection>&);
+    TrainingTimeline(const Analysis&, const Families&, const std::vector<Selection>&);
     [[nodiscard]] std::vector<TapeRun> evaluate(std::span<const Checkpoint>, Storage&) const;
 
 private:

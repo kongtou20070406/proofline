@@ -27,9 +27,18 @@ for the actual device. An unsupported input or missing backend routes to
 the original expression before launching. A launch failure propagates.
 
 The runtime can also replay Triton on CPU with `TRITON_INTERPRET=1` set
-**before importing Triton** and FP32 inputs. Counters explicitly report
-`triton_interpreter`. This checks control flow and arithmetic; it supplies
-neither GPU timings nor a check of device-specific math intrinsics.
+**before importing Triton** and FP32, FP16 or BF16 inputs. Counters report
+`triton_interpreter`. This checks control flow and arithmetic; use a device
+run for timings and device-specific math intrinsics.
+
+The [Triton interpreter](https://github.com/triton-lang/triton/blob/v3.6.0/python/triton/runtime/interpreter.py)
+represents BF16 storage as arrays of unsigned 16-bit integers. The generated
+interpreter path decodes each operand into FP32 and applies round-to-nearest,
+ties-to-even at every BF16 operation boundary, including the final store.
+Interpreted dot products consume decoded operands. Hardware JIT compilation
+uses the native casts and dot operand types. On a seeded 31×37 tensor pair,
+interpreting `relu((x + y) * x)` with truncating casts changed 519 of 1,147
+BF16 elements relative to PyTorch; explicit rounding matched all 1,147.
 
 ```python
 import torch
@@ -56,18 +65,76 @@ by its instances. No GPU synchronization is added to record hits.
 ## What is eligible?
 
 - **Exact** permits pure pointwise arithmetic including add, subtract,
-  multiply, square, negation, absolute value, ReLU, comparisons and selection.
+  multiply, square, correctly rounded square root, negation, absolute value,
+  minimum, maximum, ReLU, ReLU6, Hardswish, Hardsigmoid, comparisons and selection.
   The emitters preserve intermediate storage rounding. Exact FP16/BF16
   selection also checks scalar representability. The contract is numerical,
   not a guarantee of matching NaN payload bits.
 - **Algebraic** also permits reduction reassociation: last-axis softmax,
-  RMSNorm with optional learned scale, and matrix products or linear
-  projections with optional bias and epilogue. Leading activation axes can
-  be flattened against one shared rank-two factor. A single-block row
-  specialization has a width bound; the manifest records it.
+  RMSNorm with optional learned scale, LayerNorm with independent scale
+  and shift, and matrix products or linear projections with optional bias
+  and epilogue. Matrix launchers accept `[..., K]` against one shared
+  rank-two factor: `[K]` yields `[N]` and `[B, T, K]` yields `[B, T, N]`.
+  A single-block row specialization has a width bound; the manifest records it.
 - **Numerical** also admits division and elementary functions, including
   SiLU, GELU, exponentials and trigonometric operations. Compare against
   the original implementation at the requested precision and workload.
+
+The [scalar instruction set](../cpp/src/kernels/opcodes.hpp) distinguishes
+[GELU's two formulas](https://docs.pytorch.org/docs/2.11/generated/torch.nn.GELU.html):
+`gelu` uses erf and `gelu_tanh` uses tanh of a cubic. Both GPU emitters
+use [one scalar algebra](../cpp/src/kernels/scalar_expression.hpp) for
+pointwise kernels, tiled producers and matrix epilogues. Each instruction
+rounds once at its output. In particular, a direct
+[Hardswish](https://github.com/pytorch/pytorch/blob/v2.11.0/aten/src/ATen/native/cuda/ActivationHardswishKernel.cu)
+or [Hardsigmoid](https://github.com/pytorch/pytorch/blob/v2.11.0/aten/src/ATen/native/cuda/ActivationHardsigmoidKernel.cu)
+computes its clipped factor in FP32 before scaling by the FP32 reciprocal
+of six. The same formula written as a series of tensor operations has
+additional rounding points. Those implementations are distinct in exact mode.
+Minimum and maximum propagate NaNs and choose the CUDA signs for a
+mixed-zero tie (negative and positive respectively).
+
+For normalization the width is the product of the trailing axes in
+`normalized_shape`. A `[B, T, H, D]` input normalized over `[H, D]`
+produces `B*T` rows, each with `H*D` elements. The CUDA and Triton
+emitters use FP32 reductions and apply affine parameters in FP32 before
+the output cast. [LayerNorm](https://docs.pytorch.org/docs/2.11/generated/torch.nn.LayerNorm.html)
+centers before squaring and divides by the logical width, excluding any
+masked lanes. RMSNorm uses the uncentered second moment. Each output
+element keeps its original logical index, including for strided inputs
+described by a fixed address map. An explicit `eps` read at execution
+is a trailing FP32 launch argument on either backend, independent of
+the compiled geometry. A warmed CUDA launch refreshes that argument
+alongside the tensor pointers in thread-local storage. The
+[source-export test](../tests/source/test_deploy_runtime.py) changes
+both scale and epsilon while reusing the shape.
+
+LayerNorm subtracts the first value in a row before summing it. For
+example, a row of 513 copies of the FP32 successor of 1000 produced a
+normalized residual of 0.0193 with an unshifted sum and exactly zero
+with the shift. A plain row reads its first element directly; a fused
+producer shares its computed value across lanes instead of recomputing
+the expression. This [standalone regression](../tests/specialization/test_source_backend.py)
+also exercises masked suffixes, optional affine parameters and vector inputs.
+
+On 2026-12-25, RTX 3070 Ti Laptop (SM86), PyTorch 2.11.0+cu128,
+Triton 3.6.0 and NVRTC 12.8, the unweighted LayerNorm probes compared
+these choices on FP32 and FP16 tensors of shape `(512,128)`,
+`(2048,512)`, `(512,513)`, `(2048,768)`, `(512,2048)` and `(512,4096)`.
+Each sample used two graph replays of 32 kernels; 17 randomized paired
+samples per cell measured by CUDA events. Geometric mean ratios of
+per-cell median time relative to the unshifted sum:
+
+| First value source | Triton | CUDA |
+|---|---:|---:|
+| Direct read | 1.004× | 1.012× |
+| Previously computed row | 1.070× | 1.058× |
+
+This compares the overhead of the two ways to obtain the shift, not
+LayerNorm versus a library implementation. Across the six FP32 shapes,
+the worst absolute deviation from a double-precision reference on rows
+near 1000 (constant, unit-scale noise or 0.01-scale noise) fell from
+0.0193 to below 5e-7 on both backends.
 
 The [source adapter](../proofline/compiler/specialization/capture.py) takes
 local, single-result expressions and eligible adjacent single-use bindings.
@@ -136,6 +203,16 @@ launch table uses two warps for that tile and four for 32×32. FX launch
 selection applies the same cap after resizing the output tile for FP8
 scale ownership. The CUDA emitter has a different layout: eight thread
 rows per tile, with each lane computing multiple outputs.
+
+The [CUDA emitter](../cpp/src/kernels/emit_cuda.cpp) uses physical element
+strides to choose the load direction of each factor. For example, lanes
+read adjacent K entries from a contiguous `[N,K]` Linear weight, then
+transpose the tile in shared memory. A view with strides `(1,N)` already
+has adjacent N entries and needs ordinary row stores instead. Only the
+transposed panels receive [bank padding](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#shared-memory-in-matrix-multiplication-c-aat):
+33 FP32 words per row for a 32×32 tile, 18 for a 16×16 tile. With 16
+columns, two half-warps visit disjoint even and odd banks. Each padded
+panel costs 128 extra bytes per block; the accumulation order is unchanged.
 
 The [shared-address investigation](evidence.md#inspect-a-kernel) compared
 144 offline compilations on 2026-12-22: the inner matrix product from

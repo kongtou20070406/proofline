@@ -90,6 +90,7 @@ if(PROOFLINE_BUILD_PYTHON)
     python/application/source_ast.cpp
     python/application/source_exchange.cpp
     python/application/source_options.cpp
+    python/application/source_physical.cpp
     python/application/source_report.cpp)
   include(python/registry.cmake)
   target_include_directories(_native PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" python)

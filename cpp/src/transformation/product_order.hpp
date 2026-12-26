@@ -2,6 +2,7 @@
 
 #include "proofline/compiler.hpp"
 
+#include <algorithm>
 #include <functional>
 
 namespace proofline::compiler::detail {
@@ -26,5 +27,49 @@ order_intervals(std::span<const Dimension> dimensions, const IntervalPrice& pric
     Dimension batch
 );
 [[nodiscard]] std::vector<ProductTree> product_forest(std::span<const Product> products);
+
+// A symbolic chain has the same ordered occurrences as a concrete one;
+// only its shape and cost depend on the linked workload.
+struct ProductLinks {
+    std::optional<Index> left, right;
+};
+
+[[nodiscard]] std::vector<ProductTree> product_forest(std::span<const ProductLinks> products);
+
+struct ProductSlots {
+    Edge inputs;
+    std::size_t output;
+};
+
+// Named temporaries can evaluate the right subtree first. Replay the
+// original topological order, not a traversal of the final expression:
+// this affects the set of live intermediates at a given multiplication.
+template <class Operand>
+std::vector<Edge>
+source_steps(
+    const std::vector<Operand>& products,
+    const ProductTree& tree,
+    std::span<ProductSlots> slots
+) {
+    auto order = tree.members;
+    std::ranges::sort(order);
+    std::vector<Edge> steps;
+    steps.reserve(order.size());
+    std::size_t next = 0;
+    for (const auto& [id, side] : tree.leaves) {
+        auto& [left, right] = slots[id].inputs;
+        (side == 0 ? left : right) = next++;
+    }
+    for (const auto id : order) {
+        const auto& op = products[id];
+        const auto [left, right] = slots[id].inputs;
+        steps.emplace_back(
+            op.left ? slots[*op.left].output : left,
+            op.right ? slots[*op.right].output : right
+        );
+        slots[id].output = next++;
+    }
+    return steps;
+}
 
 } // namespace proofline::compiler::detail

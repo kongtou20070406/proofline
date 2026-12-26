@@ -24,6 +24,8 @@ struct RewritePolicy {
     bool shared_input{true};
     bool eval_batch_norm{true};
     bool manual_sdpa{true};
+
+    bool operator==(const RewritePolicy&) const = default;
 };
 
 struct Verdict {

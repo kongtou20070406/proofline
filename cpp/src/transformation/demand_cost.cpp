@@ -1,10 +1,11 @@
 #include "demand_cost.hpp"
-#include "deployment_cost.hpp"
+#include "invocation_price.hpp"
 
 #include "demand_attention_cost.hpp"
 #include "demand_types.hpp"
-#include "deployment_extent.hpp"
-#include "source_syntax.hpp"
+#include "machine_extent.hpp"
+#include "proofline/semantics/operators.hpp"
+#include "proofline/semantics/projection.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -18,23 +19,23 @@ using semantics::ValueType;
 using Size = std::size_t;
 
 std::optional<Size>
-selected(RowRange range, Size length, const BoundCall& site) {
+selected(const RowRange& range, Size length, const BoundCall& site) {
     if (!range.parameter.empty()) {
         const auto it = site.bindings.find(range.parameter);
         if (it == site.bindings.end())
             return {};
-        const auto width = extent(it->second);
+        const auto width = machine::extent(it->second);
         if (!width && it->second != "0")
             return {};
         return width ? std::min(length, width) : length;
     }
     if (range.count)
         return std::min(length, static_cast<Size>(*range.count));
-    const auto index = [length](std::optional<int> bound, Size fallback) {
+    const auto index = [length](std::optional<std::int64_t> bound, Size fallback) {
         if (!bound)
             return fallback;
         if (*bound < 0)
-            return length - std::min(length, static_cast<Size>(-*bound));
+            return length - std::min(length, Size(0) - static_cast<Size>(*bound));
         return std::min(length, static_cast<Size>(*bound));
     };
     const Size start = index(range.start, 0), stop = index(range.stop, length);
@@ -45,14 +46,14 @@ Size
 dimension(const ValueType& type, Size axis) {
     if (!type.shape || type.shape->size() < axis)
         return 0;
-    return extent((*type.shape)[type.shape->size() - axis]);
+    return machine::extent((*type.shape)[type.shape->size() - axis]);
 }
 
 // Collapse only axes before the row axis. A broadcast can change this
 // multiplicity, and a linear changes the width, never the number of tokens.
 struct Panel {
     Size batch{}, width{};
-    Size element{}; // Explicit cast width; zero inherits the deployment format.
+    const machine::Target* rate{}; // Null inherits the workload format.
 
     [[nodiscard]] double
     elements(Size rows) const {
@@ -61,18 +62,20 @@ struct Panel {
 };
 
 Panel
-panel(const ValueType& type, Panel fallback = {}) {
+panel(const Analysis& analysis, const ValueType& type, Panel fallback = {}) {
+    if (!analysis.settings.explicit_dtype && !type.dtype.empty())
+        fallback.rate = &hardware(analysis, type);
     if (!type.shape || type.shape->size() < 2)
         return fallback;
     Size batch = 1;
     for (Size i = 0; i + 2 < type.shape->size(); ++i) {
-        const Size n = extent((*type.shape)[i]);
+        const Size n = machine::extent((*type.shape)[i]);
         if (!n || batch > std::numeric_limits<Size>::max() / n)
             return fallback;
         batch *= n;
     }
     const auto width = dimension(type, 1);
-    return {batch, width ? width : fallback.width, fallback.element};
+    return {batch, width ? width : fallback.width, fallback.rate};
 }
 
 struct Value {
@@ -80,123 +83,105 @@ struct Value {
     Size slot{}; // Zero denotes a borrowed input, not a local allocation.
 };
 
-struct Allocation {
-    double bytes, workspace;
-    Size last;
-};
-
-// Track backing allocations rather than tensor names. Inputs survive the
-// allocation of their consumer's result. A Python local additionally holds
-// its tensor until the next assignment to that name or the end of the call.
+// Number slots from one so zero always denotes a borrowed value. A local
+// can extend the lifetime past the final tensor use, until rebinding or return.
 class Timeline {
 public:
     void
     read(Value value) {
         if (value.slot)
-            slots_[value.slot].last = slots_.size() - 1;
+            schedule_.steps[value.slot - 1].last = schedule_.steps.size();
     }
 
     Value
-    produce(Cost cost, Panel shape, double bytes, Value x = {}, Value y = {}) {
-        const Size id = slots_.size();
-        slots_.push_back({bytes, cost.peak_bytes.value_or(0.), id});
+    produce(
+        RowSchedule::Operation op,
+        Size rows,
+        Panel shape,
+        double bytes,
+        Value x = {},
+        Value y = {}
+    ) {
+        const Size id = schedule_.steps.size() + 1;
+        schedule_.steps.push_back({op, rows, bytes, id, shape.rate});
         read(x);
         read(y);
-        total_ = machine::sequence(total_, cost);
         return {shape, id};
     }
 
-    Cost
-    finish(Value output, double common) {
-        // A view of the last row can keep the *entire* producer alive.
-        // Exclude the logical result, not its backing allocation.
-        if (output.slot)
-            slots_[output.slot].bytes = std::max(0., slots_[output.slot].bytes - common);
-        std::vector<double> release(slots_.size());
-        double live = 0., peak = 0.;
-        for (Size i = 1; i < slots_.size(); ++i) {
-            const auto& allocation = slots_[i];
-            live += allocation.bytes;
-            peak = std::max(peak, live + allocation.workspace);
-            release[allocation.last] += allocation.bytes;
-            live -= release[i];
-        }
-        total_.peak_bytes = peak;
-        return total_;
+    Value
+    fixed(Cost cost, Panel shape, double bytes, Value input = {}) {
+        const auto id = schedule_.fixed.size();
+        schedule_.fixed.push_back(std::move(cost));
+        return produce(RowSchedule::Fixed{id}, 1, shape, bytes, input);
+    }
+
+    RowSchedule
+    finish(Value output, Size selected, double bytes) {
+        schedule_.result = output.slot;
+        schedule_.selected = selected;
+        schedule_.result_bytes = bytes;
+        return std::move(schedule_);
     }
 
 private:
-    Cost total_;
-    std::vector<Allocation> slots_{{}};
+    RowSchedule schedule_;
 };
-
-std::string_view
-operation(std::string_view target) {
-    if (target.ends_with(".forward"))
-        target.remove_suffix(8);
-    return target.substr(target.find_last_of('.') + 1);
-}
 
 double
 arithmetic(std::string_view op) {
-    if (op == "LayerNorm" || op == "layer_norm")
+    if (op == "layer_norm")
         return 7;
-    if (op == "GELU" || op == "gelu")
+    if (op == "gelu")
         return 6;
-    if (op == "SiLU"
-        || op == "silu"
-        || op == "RMSNorm"
-        || op == "rms_norm"
-        || op == "Softmax"
-        || op == "softmax"
-        || op == "log_softmax")
+    if (op == "silu" || op == "rms_norm" || op == "softmax" || op == "log_softmax")
         return 5;
-    if (op == "Sigmoid" || op == "sigmoid")
+    if (op == "sigmoid")
         return 4;
     if (op == "clone" || op == "contiguous")
         return 0;
     return 1;
 }
 
+enum class Mode { Original, Pushdown, Attention };
+
 // Replay the same inference arm in all alternatives. With slice_pushdown
 // the attention block stays full and its output is sliced as a view. Only
 // attention_tail shrinks the final query and the block's internal edges.
 class Pricing {
 public:
-    Pricing(
-        const Context& context,
-        const Region& region,
-        Size length,
-        Size width,
-        std::string_view choice
-    )
+    Pricing(const Analysis& context, const Region& region, Size length, Size width, Mode choice)
         : context_(context),
           target_(hardware(context)),
           region_(region),
           full_(length),
           width_(width),
-          inner_(choice == "attention_tail" ? width : length),
-          outer_(choice == "original" ? length : width),
-          original_(choice == "original") {}
+          inner_(choice == Mode::Attention ? width : length),
+          outer_(choice == Mode::Original ? length : width),
+          original_(choice == Mode::Original) {}
 
     std::optional<Cost>
-    run(const BoundCall& site, RowRange range) {
+    run(const BoundCall& site, const RowRange& range) {
         const auto result = execute(site, range.source, true);
         if (!result)
             return {};
-        const double bytes = result->shape.elements(width_) * element(result->shape);
-        if (range.gather && (original_ || !range.replace_gather)) {
-            const auto copy = machine::estimate(target_, {.bytes = 2 * bytes, .launches = 1});
-            const auto output = timeline_.produce(copy, result->shape, bytes, *result);
-            return timeline_.finish(output, bytes);
-        }
-        return timeline_.finish(*result, bytes);
+        const double bytes = result->shape.elements(1) * element(result->shape);
+        Value output = *result;
+        if (range.gather && (original_ || !range.replace_gather))
+            output = timeline_.produce(
+                RowSchedule::Map{0., 2 * bytes, 0., 0.},
+                width_,
+                result->shape,
+                bytes,
+                *result
+            );
+        return timeline_.finish(output, width_, bytes).price(target_);
     }
 
     bool approximate{};
 
-    std::optional<Cost>
-    rows(const BoundCall& site, const RowProgram& program, Panel input, bool copy) {
+    std::optional<RowSchedule>
+    rows(const BoundCall& site, const RowProgram& program, Panel input) {
         if (!input.width || !input.batch)
             return {};
         std::optional<Value> value{Value{input}};
@@ -223,20 +208,11 @@ public:
         }
         if (!value || !value->slot)
             return {};
-        const double bytes = value->shape.elements(width_) * element(value->shape);
-        Cost cost = timeline_.finish(*value, copy ? 0. : bytes);
-        if (copy) {
-            // Write directly to the final result's slice. The returned
-            // tensor is common; just this panel is transient.
-            const auto write =
-                machine::estimate(target_, {.bytes = 2 * bytes, .launches = 1, .peak_bytes = 0.});
-            cost = machine::sequence(cost, write);
-        }
-        return cost;
+        return timeline_.finish(*value, width_, value->shape.elements(1) * element(value->shape));
     }
 
 private:
-    const Context& context_;
+    const Analysis& context_;
     const machine::Target& target_;
     const Region& region_;
     const Size full_, width_, inner_, outer_;
@@ -245,7 +221,7 @@ private:
 
     Size
     element(Panel shape) const {
-        return shape.element ? shape.element : target_.element_bytes;
+        return shape.rate ? shape.rate->element_bytes : target_.element_bytes;
     }
 
     std::optional<Value>
@@ -255,42 +231,47 @@ private:
         Value input,
         Panel output,
         Value rhs = {},
-        double broadcast = 0.
+        double broadcast = 0.,
+        bool batched = false
     ) {
-        if (op == "Identity" || op == "Dropout" || op == "dropout")
+        if (semantics::eval_identity(op))
             return input;
         if (!output.width || !output.batch)
             return {};
         const auto bytes = element(output);
-        const double n = output.elements(rows), result = bytes * n;
-        Cost cost{};
-        if (op == "Linear" || op == "linear" || op == "matmul" || op == "mm") {
+        const double n = output.elements(1), result = bytes * n;
+        if (op == "linear" || op == "addmm" || op == "matmul" || op == "mm" || op == "bmm") {
             if (!input.shape.width
                 || (rows && output.batch > std::numeric_limits<Size>::max() / rows))
                 return {};
-            if (bytes != target_.element_bytes)
-                return {}; // No GEMM profile was supplied for the explicitly cast type.
-            cost = machine::gemm(target_, rows * output.batch, input.shape.width, output.width);
-        } else {
-            const auto x = input.shape.elements(rows), y = rhs.shape.elements(rows);
-            if (!x && rows)
-                return {};
-            const bool layer = op == "LayerNorm" || op == "layer_norm";
-            const bool rms = op == "RMSNorm" || op == "rms_norm";
-            const double affine = (layer ? 2. : rms ? 1. : 0.) * output.width;
-            const double auxiliary = (layer ? 8. : rms ? 4. : 0.) * output.batch * rows;
-            cost = machine::estimate(
-                target_,
-                {.work = op == "mean" ? x : n * arithmetic(op),
-                 .bytes = element(input.shape) * x
-                          + element(rhs.shape) * y
-                          + bytes * (n + affine + broadcast)
-                          + auxiliary,
-                 .launches = 1,
-                 .peak_bytes = auxiliary}
+            return timeline_.produce(
+                RowSchedule::Projection{
+                    batched ? 1 : output.batch,
+                    input.shape.width,
+                    output.width,
+                    batched ? output.batch : 1
+                },
+                rows,
+                output,
+                result,
+                input,
+                rhs
             );
         }
-        return timeline_.produce(cost, output, result, input, rhs);
+        const auto x = input.shape.elements(1), y = rhs.shape.elements(1);
+        if (!x && rows)
+            return {};
+        const bool layer = op == "layer_norm";
+        const bool rms = op == "rms_norm";
+        const double affine = (layer ? 2. : rms ? 1. : 0.) * output.width;
+        const double auxiliary = (layer ? 8. : rms ? 4. : 0.) * output.batch;
+        const RowSchedule::Map work{
+            op == "mean" ? x : n * arithmetic(op),
+            element(input.shape) * x + element(rhs.shape) * y + result + auxiliary,
+            bytes * (affine + broadcast),
+            auxiliary
+        };
+        return timeline_.produce(work, rows, output, result, input, rhs);
     }
 
     std::optional<Value>
@@ -298,18 +279,18 @@ private:
         const auto* call = get(site.fn, id);
         if (!call)
             return {};
-        const auto sample = price_sdpa(context_, site, *call, inner_ == full_ ? 0 : inner_);
+        auto sample = price_sdpa(context_, site, *call, inner_ == full_ ? 0 : inner_);
         if (!sample)
             return {};
         approximate |= sample->approximate;
-        Panel output = panel(site.type(result));
+        Panel output = panel(context_, site.type(result));
         if (!output.batch)
             output.batch = static_cast<Size>(sample->heads);
         if (!output.batch)
             return {};
         if (!output.width)
             output.width = static_cast<Size>(sample->heads * sample->value_width / output.batch);
-        Value value = timeline_.produce(sample->cost, output, sample->output_bytes);
+        Value value = timeline_.fixed(std::move(sample->cost), output, sample->output_bytes);
         // A single query has no sequence stride to reorder. With several
         // rows the head transpose followed by a merge may need a copy.
         if ((result.op == "view" || result.op == "reshape" || result.op == "flatten")
@@ -323,35 +304,53 @@ private:
 
     std::optional<Value>
     sequential(const BoundCall& site, const Term& call, Value x, Size rows) {
-        const auto slots = site.facts.slots.find(call.id);
-        if (slots == site.facts.slots.end() || slots->second.empty())
+        const auto& computation = context_.computation(site.fn);
+        const auto* sequence = computation.call(call.id);
+        if (!sequence || sequence->steps.empty())
             return {};
-        const std::string prefix(attribute(call, "member"));
-        // The linker can expose a known prefix of a Sequential. A prefix is
-        // insufficient to assign a complete storage bound to this candidate.
-        const auto* container = context_.member(site.fn.owner, prefix);
-        if (!container
-            || !container->attributes.contains("length")
-            || extent(container->attributes.at("length")) != slots->second.size())
-            return {};
-        for (Size i = 0; i < slots->second.size(); ++i) {
-            const auto key = prefix + "[" + std::to_string(i) + "]";
-            const auto* member = context_.member(site.fn.owner, key);
-            if (!member)
-                return {};
-            const auto kind = operation(member->target);
-            Panel output = panel(slots->second[i].type, {x.shape.batch, 0, x.shape.element});
-            if (kind == "Linear") {
-                if (const auto w = site.members.find(key + ".weight"); w != site.members.end()) {
-                    if (const auto width = dimension(w->second, 2))
-                        output.width = width;
-                }
-            } else if (member->target.starts_with("torch.nn.")) {
-                output = x.shape;
-            } else {
-                return {};
+        // Use the entire ordered computation, including nested containers.
+        // A shared definition can have a different width on each call edge.
+        for (const Id id : sequence->steps) {
+            const auto& layer = computation.steps.at(id);
+            if (layer.op.empty()) {
+                const auto* target = context_.modules().method(layer.target, "forward");
+                if (!target || target->outputs.size() != 1)
+                    return {};
+                const auto bound = site.callee(context_, call.id, target->symbol, layer.ordinal);
+                if (!bound)
+                    return {};
+                const auto next = execute(*bound, target->outputs.front(), false, x, rows);
+                if (!next)
+                    return {};
+                x = *next;
+                continue;
             }
-            const auto value = kernel(kind, rows, x, output);
+            Panel output = x.shape;
+            if (!context_.settings.explicit_dtype && !layer.type.dtype.empty())
+                output.rate = &hardware(context_, layer.type);
+            if (layer.op == "linear") {
+                output.width = 0;
+                if (!site.members.empty()) {
+                    const auto w = site.members.find(layer.member + ".weight");
+                    if (w != site.members.end())
+                        output.width = dimension(w->second, 2);
+                }
+                if (!output.width && layer.type.shape && !layer.type.shape->empty()) {
+                    const auto& width = layer.type.shape->back();
+                    output.width = machine::extent(width);
+                    if (!output.width)
+                        output.width =
+                            machine::extent(semantics::workload::substitute(width, site.bindings));
+                }
+                if (!output.width)
+                    output.width = machine::extent(
+                        semantics::workload::substitute(
+                            semantics::option(layer.attributes, "out_features"),
+                            site.bindings
+                        )
+                    );
+            }
+            const auto value = kernel(layer.op, rows, x, output);
             if (!value)
                 return {};
             x = *value;
@@ -385,7 +384,7 @@ Pricing::execute(
         if (const auto found = edges.find(id); found != edges.end())
             return found->second;
         const auto* term = get(fn, id);
-        return term ? Value{panel(site.type(*term))} : Value{};
+        return term ? Value{panel(context_, site.type(*term))} : Value{};
     };
     for (const Term& term : fn.terms) {
         const bool outer = root && region_.outer.contains(term.id);
@@ -397,7 +396,7 @@ Pricing::execute(
                 && attribute(term, "name") == fn.parameters[fn.owner.empty() ? 0 : 1])
                 edges.emplace(term.id, *argument);
             if (term.inputs.empty()
-                || !edges.contains(term.inputs.front())
+                || !edges.contains(term.inputs[data_slot(term)])
                 || term.op == "return"
                 || term.op == "dtype"
                 || term.op == "device"
@@ -421,12 +420,14 @@ Pricing::execute(
         } else {
             if (term.inputs.empty())
                 return {};
-            Value x = operand(term.inputs.front());
+            Value x = operand(term.inputs[data_slot(term)]);
             const bool call =
                 term.op == "call_module" || term.op == "call_method" || term.op == "call";
-            if (call && term.target == "torch.nn.Sequential.forward") {
+            const std::string_view op =
+                call ? semantics::module_op(term.target) : std::string_view(term.op);
+            if (op == "sequential") {
                 output = sequential(site, term, x, rows);
-            } else if (call && !term.target.starts_with("torch.nn.")) {
+            } else if (call && op.empty()) {
                 const auto child = site.callee(context_, term);
                 if (!child || child->fn.outputs.size() != 1)
                     return {};
@@ -439,14 +440,20 @@ Pricing::execute(
                     rows
                 );
             } else {
-                const std::string_view op =
-                    call ? operation(term.target) : std::string_view(term.op);
-                const bool affine = op == "Linear" || op == "linear" || op == "matmul";
+                const auto matrix = semantics::matrix_form(term);
+                const bool affine = op == "linear" || matrix || semantics::is_projection(term);
+                bool batched = matrix == semantics::MatrixForm::Bmm;
+                if (matrix == semantics::MatrixForm::Matmul && term.inputs.size() == 2) {
+                    const auto* rhs = get(fn, term.inputs[1 - data_slot(term)]);
+                    const auto& dims = site.type(*rhs).shape;
+                    batched = dims && dims->size() > 2;
+                }
                 Panel shape = panel(
+                    context_,
                     site.type(term),
-                    {x.shape.batch, affine ? 0 : x.shape.width, x.shape.element}
+                    {x.shape.batch, affine ? 0 : x.shape.width, x.shape.rate}
                 );
-                if (op == "Linear" && (!shape.width || !x.shape.width)) {
+                if (call && op == "linear" && (!shape.width || !x.shape.width)) {
                     const auto w =
                         site.members.find(std::string(attribute(term, "member")) + ".weight");
                     if (w != site.members.end()) {
@@ -459,46 +466,57 @@ Pricing::execute(
                 Value rhs;
                 double broadcast = 0.;
                 if (row_join(term)) {
-                    const auto* other = get(fn, term.inputs[1]);
-                    if (edges.contains(term.inputs[1])
+                    const Id other_id = term.inputs[1 - data_slot(term)];
+                    const auto* other = get(fn, other_id);
+                    if (edges.contains(other_id)
                         || (other && dimension(site.type(*other), 2) == full_))
-                        rhs = operand(term.inputs[1]);
+                        rhs = operand(other_id);
                     else if (other) {
                         const auto& type = site.type(*other);
                         if (type.shape && type.shape->size() == 1)
                             broadcast = dimension(type, 1);
                         else if (dimension(type, 2) == 1)
-                            broadcast = panel(type).elements(1);
+                            broadcast = panel(context_, type).elements(1);
                     }
                 }
                 // Many hand-written RMS normalizations execute reductions
                 // in fp32 and cast back. The two edges can have different
                 // physical sizes even when they have identical shapes.
-                Size cast = 0;
-                if (term.op == "type_as" && term.inputs.size() == 2)
-                    cast = element(operand(term.inputs[1]).shape);
-                else if (term.op == "float")
-                    cast = 4;
-                else if (term.op == "double")
-                    cast = 8;
-                else if (term.op == "half" || term.op == "bfloat16")
-                    cast = 2;
-                if (cast && cast == element(x.shape))
-                    output = x;
-                else {
-                    if (cast)
-                        shape.element = cast;
-                    output = kernel(op, rows, x, shape, rhs, broadcast);
+                std::string_view cast;
+                if (term.op == "type_as" && term.inputs.size() == 2) {
+                    const auto* other = get(fn, term.inputs[1]);
+                    if (other)
+                        cast = semantics::element_name(site.type(*other).dtype);
+                    if (cast.empty())
+                        shape.rate = operand(term.inputs[1]).shape.rate;
+                } else if (
+                    term.op == "float"
+                    || term.op == "double"
+                    || term.op == "half"
+                    || term.op == "bfloat16"
+                )
+                    cast = semantics::element_name(term.op);
+                if (!cast.empty()) {
+                    // Equal storage width does not mean an identity: fp16
+                    // and bf16 use different representations.
+                    const auto& input = site.type(*get(fn, term.inputs[data_slot(term)]));
+                    if (cast == semantics::element_name(input.dtype))
+                        output = x;
+                    else {
+                        shape.rate = context_.formats.resolve(cast);
+                        if (!shape.rate)
+                            shape.rate = &machine::nominal(cast);
+                    }
                 }
+                if (!output)
+                    output = kernel(op, rows, x, shape, rhs, broadcast, batched);
             }
         }
         if (!output)
             return {};
         edges.emplace(term.id, *output);
-        const auto* expression = context_.node(term.location);
-        const auto* name = expression ? syntax::assigned(context_.parent(expression)) : nullptr;
-        if (name && name->kind == "Name") {
-            auto& previous = locals[name->text("id")];
+        if (const auto name = semantics::local_binding(fn, term.id); !name.empty()) {
+            auto& previous = locals[name];
             timeline_.read(previous);
             previous = *output;
         }
@@ -513,93 +531,130 @@ Pricing::execute(
     return it->second;
 }
 
-bool
-model(
-    const Context& context,
+} // namespace
+
+std::optional<RowCosts>
+price(
+    const Analysis& analysis,
     const semantics::Function& fn,
     const Region& region,
-    RowRange range,
-    Family& family
+    const RowRange& range
 ) {
-    const auto sites = bound_calls(context, fn);
-    if (sites.empty())
-        return false;
     const auto* source = get(fn, range.source);
     if (!source)
-        return false;
+        return {};
     Size full = 0, width = 0, calls = 0;
     bool approximate = false;
     bool exact = true;
-    std::vector<InvocationPrice> samples(1 + family.alternatives.size());
-    for (const auto& site : sites) {
+    machine::InvocationPrice original, pushdown, attention;
+    for (const auto& site : bound_calls(analysis, fn)) {
         calls += site.count;
         exact &= site.exact;
         full = dimension(site.type(*source), 2);
         if (!full && source->op == "scaled_dot_product_attention") {
-            const auto kernel = price_sdpa(context, site, *source, 0);
+            const auto kernel = price_sdpa(analysis, site, *source, 0);
             if (kernel)
                 full = kernel->query_length;
         }
         const auto selected_rows = selected(range, full, site);
         if (!full || !selected_rows)
-            return false;
+            return {};
         width = *selected_rows;
-        for (Size i = 0; i < samples.size(); ++i) {
-            const std::string_view choice =
-                i ? std::string_view(family.alternatives[i - 1].name) : "original";
-            Pricing pricing(context, region, full, width, choice);
+        const auto charge = [&](Mode mode, machine::InvocationPrice& samples) {
+            Pricing pricing(analysis, region, full, width, mode);
             const auto sample = pricing.run(site, range);
             if (!sample)
                 return false;
-            samples[i].add(*sample, site.count);
+            samples.add(*sample, site.count);
             approximate |= pricing.approximate;
-        }
+            return true;
+        };
+        if (!charge(Mode::Original, original)
+            || (!region.outer.empty() && !charge(Mode::Pushdown, pushdown))
+            || (!region.inner.empty() && !charge(Mode::Attention, attention)))
+            return {};
     }
     if (!calls)
-        return false;
-    family.original = samples.front().mean();
-    for (Size i = 0; i < family.alternatives.size(); ++i) {
-        auto& implementation = family.alternatives[i];
-        implementation.cost = samples[i + 1].mean();
-        implementation.reason +=
-            approximate ? "; estimated layout or opaque extents" : "; linked extents";
-        implementation.reason +=
-            calls == 1
-                ? "; " + std::to_string(full) + " to " + std::to_string(width) + " rows"
-                : "; mean per call and maximum workspace over " + std::to_string(calls) + " calls";
-        if (!exact)
-            implementation.reason += "; symbolic container multiplicity";
-    }
-    return true;
+        return {};
+    RowCosts result{original.mean()};
+    if (!pushdown.empty())
+        result.pushdown = pushdown.mean();
+    if (!attention.empty())
+        result.attention = attention.mean();
+    result.explanation = approximate ? "; estimated layout or opaque extents" : "; linked extents";
+    result.explanation +=
+        calls == 1
+            ? "; " + std::to_string(full) + " to " + std::to_string(width) + " rows"
+            : "; mean per call and maximum workspace over " + std::to_string(calls) + " calls";
+    if (!exact)
+        result.explanation += "; symbolic container multiplicity";
+    return result;
 }
 
-} // namespace
+machine::Cost
+RowSchedule::price(const machine::Target& target, Size panel) const {
+    // At a cut we reuse the same lifetimes but reprice every kernel. A
+    // basic slice can keep its entire backing allocation alive: only the
+    // selected logical result is common to the original and the replacement.
+    const double common = result_bytes * (panel ? panel : selected);
+    std::vector<double> release(steps.size() + 1);
+    double live = 0., peak = 0.;
+    Cost total;
+    Size id = 0;
+    for (const Step& step : steps) {
+        ++id;
+        const Size rows = panel ? panel : step.rows;
+        const auto& rate = step.rate ? *step.rate : target;
+        Cost kernel;
+        if (const auto* product = std::get_if<Projection>(&step.op)) {
+            kernel = machine::gemm(
+                rate,
+                rows * product->rows_per_panel,
+                product->input,
+                product->output,
+                product->batches
+            );
+        } else if (const auto* op = std::get_if<Map>(&step.op)) {
+            kernel = machine::estimate(
+                rate,
+                {.work = rows * op->work,
+                 .bytes = rows * op->traffic + op->fixed_traffic,
+                 .launches = 1,
+                 .peak_bytes = rows * op->workspace}
+            );
+        } else {
+            kernel = fixed[std::get<Fixed>(step.op).index];
+        }
+        const double bytes =
+            std::max(0., step.bytes * rows - (id == result && !panel ? common : 0.));
+        live += bytes;
+        peak = std::max(peak, live + kernel.peak_bytes.value_or(0.));
+        release[step.last] += bytes;
+        live -= release[id];
+        total = machine::sequence(std::move(total), kernel);
+    }
+    total.peak_bytes = peak;
+    if (panel) {
+        // Stream directly into the returned tensor. The panel remains live
+        // through this copy; the destination is common to both schedules.
+        const auto write =
+            machine::estimate(target, {.bytes = 2 * common, .launches = 1, .peak_bytes = 0.});
+        total = machine::sequence(std::move(total), write);
+    }
+    return total;
+}
 
-std::optional<machine::Cost>
-price_rows(
-    const Context& context,
+std::optional<RowSchedule>
+schedule_rows(
+    const Analysis& context,
     const BoundCall& site,
     const RowProgram& program,
     const semantics::ValueType& input,
-    std::size_t rows,
-    bool copy
+    std::size_t rows
 ) {
     const Region region;
-    Pricing pricing(context, region, dimension(input, 2), rows, "original");
-    return pricing.rows(site, program, panel(input), copy);
-}
-
-void
-price(
-    const Context& context,
-    const semantics::Function& fn,
-    const Region& region,
-    RowRange range,
-    Family& family
-) {
-    if (!model(context, fn, region, range, family))
-        for (auto& alternative : family.alternatives)
-            alternative.reason += "; symbolic row domain or incomplete shape facts";
+    Pricing pricing(context, region, rows, rows, Mode::Original);
+    return pricing.rows(site, program, panel(context, input));
 }
 
 } // namespace proofline::transformation::deploy::tail

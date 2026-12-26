@@ -1,14 +1,74 @@
 #include "proofline/semantics/tensor_facts.hpp"
+#include "proofline/semantics/catalog.hpp"
+#include "proofline/semantics/computation.hpp"
 #include "proofline/semantics/dimension.hpp"
+#include "proofline/semantics/selection.hpp"
 #include "refinement_strides.hpp"
 #include "refinement_transfer.hpp"
 
 #include <algorithm>
 #include <charconv>
 #include <limits>
+#include <numeric>
 #include <string_view>
 
 namespace proofline::semantics {
+
+std::optional<Shape>
+dimension_list(std::string_view value) {
+    const auto trim = [](std::string_view text) {
+        const auto start = text.find_first_not_of(" \t\r\n");
+        return start == text.npos
+                   ? std::string_view{}
+                   : text.substr(start, text.find_last_not_of(" \t\r\n") + 1 - start);
+    };
+    value = trim(value);
+    if (value.empty())
+        return {};
+    if (value == "None")
+        return Shape{};
+    if (value.starts_with("torch.Size(") && value.ends_with(')'))
+        value = trim(value.substr(11, value.size() - 12));
+    if (value.empty() || (value.front() != '(' && value.front() != '['))
+        return Shape{simplify_dimension(value)};
+    if (value.back() != (value.front() == '(' ? ')' : ']'))
+        return Shape{simplify_dimension(value)};
+    value = trim(value.substr(1, value.size() - 2));
+    Shape result;
+    std::size_t start = 0, depth = 0;
+    for (std::size_t i = 0; i <= value.size(); ++i) {
+        if (i == value.size() || (!depth && value[i] == ',')) {
+            const auto part = trim(value.substr(start, i - start));
+            if (!part.empty())
+                result.push_back(simplify_dimension(part));
+            else if (i != value.size())
+                return {};
+            start = i + 1;
+        } else if (value[i] == '(' || value[i] == '[')
+            ++depth;
+        else if (value[i] == ')' || value[i] == ']') {
+            if (!depth)
+                return {};
+            --depth;
+        }
+    }
+    if (depth)
+        return {};
+    return result;
+}
+
+std::optional<Shape>
+spatial_dimensions(std::string_view text, std::size_t rank) {
+    auto dimensions = dimension_list(text);
+    if (!dimensions || dimensions->empty())
+        return {};
+    if (dimensions->size() == 1)
+        dimensions->resize(rank, dimensions->front());
+    if (dimensions->size() != rank)
+        return {};
+    return dimensions;
+}
+
 namespace {
 using Inputs = std::span<const TensorFacts>;
 using Dims = std::span<const std::string>;
@@ -89,7 +149,16 @@ broadcast(TensorFacts& facts, Dims a, Dims b) {
             dim = y;
         else {
             facts.constraints.push_back("broadcastable(" + x + ", " + y + ")");
-            dim = "broadcast(" + x + ", " + y + ")";
+            // For a valid broadcast a known non-unit extent fixes the
+            // result, including zero. The open axis must equal it or one.
+            const auto left = number<std::size_t>(x);
+            const auto right = number<std::size_t>(y);
+            if (left && !right)
+                dim = x;
+            else if (right && !left)
+                dim = y;
+            else
+                dim = "broadcast(" + x + ", " + y + ")";
         }
     }
     return result;
@@ -103,7 +172,7 @@ matmul(TensorFacts& result, Dims a, Dims b, std::string_view op) {
         return;
     if ((op == "mm" || op == "addmm") && (a.size() != 2 || b.size() != 2))
         return;
-    if (a.empty() || b.empty() || (linear && b.size() != 2))
+    if (a.empty() || b.empty() || (linear && b.size() > 2))
         return;
     const auto k = a.back();
     require_equal(result, k, linear || b.size() == 1 ? b.back() : b[b.size() - 2]);
@@ -199,38 +268,10 @@ reshape(TensorFacts& result, Dims shape, Shape target) {
     result.type.shape = std::move(target);
 }
 
-void
-permute(TensorFacts& result, Dims shape, const Shape& order) {
-    if (order.size() != shape.size())
-        return;
-    Shape out;
-    std::vector<bool> used(shape.size());
-    for (const auto& dim : order) {
-        const auto i = axis(shape.size(), dim);
-        if (!i || used[*i])
-            return;
-        used[*i] = true;
-        out.push_back(shape[*i]);
-    }
-    result.type.shape = std::move(out);
-    result.type.layout = "strided";
-}
-
 const TensorFacts*
 slot(Inputs args, const Attributes& attrs, std::size_t position, std::string_view key) {
-    const auto index = refinement::option_slot(args.size(), attrs, position, key);
+    const auto index = option_slot(args.size(), attrs, position, key);
     return index ? &args[*index] : nullptr;
-}
-
-// A model spec supplies attributes directly. A trace preserves the same
-// metadata under trace.* and records tensor operands only. In particular,
-// an omitted trace axis is unknown, not Python's reduce-all default.
-const std::string*
-metadata(const Attributes& attrs, std::string_view key) {
-    auto it = attrs.find(key);
-    if (it == attrs.end() && attrs.contains("trace.input_parents"))
-        it = attrs.find("trace." + std::string(key));
-    return it == attrs.end() ? nullptr : &it->second;
 }
 
 std::string
@@ -243,39 +284,9 @@ option(
 ) {
     if (const auto* value = slot(args, attrs, position, key))
         return value->scalar.value_or("");
-    if (const auto* value = metadata(attrs, key))
-        return *value;
+    if (const auto value = find_option(attrs, key))
+        return std::string(*value);
     return fallback;
-}
-
-// The exchange adapter retains list/tuple spellings, including "(1,)".
-// Only decode flat dimensional data. Unknown expressions remain opaque.
-std::optional<Shape>
-dimension_list(std::string_view value) {
-    if (value.empty())
-        return {};
-    if (value == "None")
-        return Shape{};
-    if (value.front() != '(' && value.front() != '[')
-        return Shape{std::string(value)};
-    if (value.back() != ')' && value.back() != ']')
-        return {};
-    value.remove_prefix(1);
-    value.remove_suffix(1);
-    Shape result;
-    while (!value.empty()) {
-        const auto sep = value.find(',');
-        const auto item = value.substr(0, sep);
-        const auto start = item.find_first_not_of(" \t");
-        if (start == item.npos)
-            return {};
-        const auto end = item.find_last_not_of(" \t");
-        result.emplace_back(item.substr(start, end - start + 1));
-        if (sep == value.npos)
-            break;
-        value.remove_prefix(sep + 1);
-    }
-    return result;
 }
 
 void
@@ -284,9 +295,9 @@ reduction(TensorFacts& result, Dims shape, Inputs args, const Attributes& attrs)
     std::optional<Shape> dims;
     if (const auto* arg = slot(args, attrs, 0, "dim"))
         dims = dimensions({arg, 1});
-    else if (const auto* dim = metadata(attrs, "dim"))
+    else if (const auto dim = find_option(attrs, "dim"))
         dims = dimension_list(*dim);
-    else if (const auto* axes = metadata(attrs, "reduce_dims"))
+    else if (const auto axes = find_option(attrs, "reduce_dims"))
         dims = dimension_list(*axes);
     else if (!trace)
         dims = Shape{};
@@ -315,20 +326,6 @@ reduction(TensorFacts& result, Dims shape, Inputs args, const Attributes& attrs)
             out.emplace_back("1");
     }
     result.type.shape = std::move(out);
-}
-
-std::optional<Shape>
-spatial(std::string text, std::size_t rank) {
-    if (text.empty())
-        return {};
-    if (text.front() != '(' && text.front() != '[')
-        return Shape(rank, text);
-    auto result = dimension_list(text);
-    if (!result || result->size() != rank)
-        return {};
-    for (auto& dim : *result)
-        dim = simplify_dimension(dim);
-    return result;
 }
 
 // Pooling and convolution use the same sliding-window geometry. In ceil
@@ -374,15 +371,15 @@ convolution(
     std::size_t rank,
     bool transposed
 ) {
-    const auto kernel = spatial(attr(config, "kernel_size"), rank);
-    const auto stride = spatial(attr(config, "stride", "1"), rank);
-    const auto dilation = spatial(attr(config, "dilation", "1"), rank);
+    const auto kernel = spatial_dimensions(attr(config, "kernel_size"), rank);
+    const auto stride = spatial_dimensions(attr(config, "stride", "1"), rank);
+    const auto dilation = spatial_dimensions(attr(config, "dilation", "1"), rank);
     std::string mode = attr(config, "padding", "0");
-    if (mode == "'valid'" || mode == R"("valid")")
+    if (mode == "valid" || mode == "'valid'" || mode == R"("valid")")
         mode = "0";
-    const bool same = mode == "'same'" || mode == R"("same")";
-    const auto padding = spatial(mode, rank);
-    const auto extra = spatial(attr(config, "output_padding", "0"), rank);
+    const bool same = mode == "same" || mode == "'same'" || mode == R"("same")";
+    const auto padding = spatial_dimensions(mode, rank);
+    const auto extra = spatial_dimensions(attr(config, "output_padding", "0"), rank);
     const auto channels = attr(config, "out_channels");
     if ((x.size() != rank + 1 && x.size() != rank + 2)
         || channels.empty()
@@ -394,7 +391,8 @@ convolution(
         return;
     Shape out(x.begin(), x.end());
     const std::size_t c = x.size() - rank - 1;
-    require_equal(facts, x[c], attr(config, "in_channels", x[c]));
+    if (const auto channels_in = attr(config, "in_channels"); !channels_in.empty())
+        require_equal(facts, x[c], channels_in);
     out[c] = channels;
     for (std::size_t i = 0; i < rank && !same; ++i) {
         const std::size_t j = c + 1 + i;
@@ -419,6 +417,8 @@ convolution(
     }
     facts.type.shape = out;
     const auto groups = attr(config, "groups", "1");
+    if (groups.empty())
+        return;
     if (groups != "1") {
         require_equal(facts, simplify_dimension(factor(x[c]) + "%" + factor(groups)), "0");
         require_equal(facts, simplify_dimension(factor(channels) + "%" + factor(groups)), "0");
@@ -452,7 +452,7 @@ pool(
                           std::string fallback = {}) -> std::optional<Shape> {
         if (const auto* input = slot(args, attrs, pos, key); input && input->dimensions)
             return input->dimensions->size() == rank ? input->dimensions : std::nullopt;
-        return spatial(option(args, attrs, pos, key, std::move(fallback)), rank);
+        return spatial_dimensions(option(args, attrs, pos, key, std::move(fallback)), rank);
     };
     const auto off = x.size() - rank;
     Shape out(x.begin(), x.end());
@@ -510,6 +510,19 @@ flatten(TensorFacts& result, Dims shape, const std::string& first, const std::st
     }
 }
 
+void
+unflatten(TensorFacts& result, Dims shape, std::string_view dim, std::optional<Shape> sizes) {
+    const auto index = axis(shape.size(), dim);
+    if (!index || !sizes || sizes->empty())
+        return;
+    reshape(result, shape.subspan(*index, 1), std::move(*sizes));
+    if (!result.type.shape)
+        return;
+    auto& out = *result.type.shape;
+    out.insert(out.begin(), shape.begin(), shape.begin() + *index);
+    out.insert(out.end(), shape.begin() + *index + 1, shape.end());
+}
+
 bool
 matches(std::string_view value, std::initializer_list<std::string_view> names) {
     return std::find(names.begin(), names.end(), value) != names.end();
@@ -550,59 +563,68 @@ pixel_shuffle(TensorFacts& result, const ValueType& input, const std::string& sc
 void
 module(TensorFacts& result, const Member& member, const ValueType& input) {
     const Shape& shape = *input.shape;
-    std::string_view name = member.target;
-    if (!name.starts_with("torch.nn."))
-        return;
-    name.remove_prefix(9);
+    const std::string_view name = module_op(member.target);
     const Attributes& attrs = member.attributes;
-    if (name == "Linear" && attrs.contains("out_features") && !shape.empty()) {
-        const Shape weights{attrs.at("out_features"), attr(attrs, "in_features", shape.back())};
+    if ((name == "linear" || name == "lazy_linear")
+        && !semantics::option(attrs, "out_features").empty()
+        && !shape.empty()) {
+        const auto in = semantics::option(attrs, "in_features");
+        const Shape weights{attrs.at("out_features"), in.empty() ? shape.back() : std::string(in)};
         matmul(result, shape, weights, "linear");
-    } else if (
-        matches(
-            name,
-            {"Conv1d", "Conv2d", "Conv3d", "ConvTranspose1d", "ConvTranspose2d", "ConvTranspose3d"}
-        )
-    ) {
-        convolution(
+    } else if (const auto conv = convolution_kind(name)) {
+        convolution(result, shape, attrs, conv->rank, conv->transposed);
+    } else if (name == "flatten") {
+        flatten(result, shape, attr(attrs, "start_dim", "1"), attr(attrs, "end_dim", "-1"));
+    } else if (name == "unflatten") {
+        unflatten(
             result,
             shape,
-            attrs,
-            static_cast<std::size_t>(name[name.size() - 2] - '0'),
-            name.starts_with("ConvTranspose")
+            attr(attrs, "dim"),
+            dimension_list(attr(attrs, "unflattened_size"))
         );
-    } else if (name == "Flatten") {
-        flatten(result, shape, attr(attrs, "start_dim", "1"), attr(attrs, "end_dim", "-1"));
-    } else if (name == "PixelShuffle" || name == "PixelUnshuffle") {
-        const bool inverse = name == "PixelUnshuffle";
+    } else if (name == "pixel_shuffle" || name == "pixel_unshuffle") {
+        const bool inverse = name == "pixel_unshuffle";
         pixel_shuffle(
             result,
             input,
             attr(attrs, inverse ? "downscale_factor" : "upscale_factor"),
             inverse
         );
-    } else if (name.ends_with("Pool1d") || name.ends_with("Pool2d") || name.ends_with("Pool3d")) {
-        const auto kind = name.substr(0, name.size() - 2);
-        if (matches(kind, {"AvgPool", "AdaptiveAvgPool", "MaxPool", "AdaptiveMaxPool"}))
-            pool(
-                result,
-                shape,
-                attrs,
-                {},
-                static_cast<std::size_t>(name[name.size() - 2] - '0'),
-                name.starts_with("Adaptive"),
-                name.contains("Max"),
-                true
-            );
-    } else if (name == "Embedding" && attrs.contains("embedding_dim")) {
+    } else if (const auto p = pooling_kind(name)) {
+        pool(result, shape, attrs, {}, p->rank, p->adaptive, p->maximum, true);
+    } else if (name == "embedding" && !semantics::option(attrs, "embedding_dim").empty()) {
         result.type.shape = Shape(shape.begin(), shape.end());
         result.type.shape->push_back(attrs.at("embedding_dim"));
-        result.type.dtype = member.type.dtype;
-    } else if (refinement::preserves_extents(member.target)) {
+        if (const auto weight = module_state(member, "weight")) {
+            result.type.dtype = weight->dtype;
+            result.type.device = weight->device;
+        }
+    } else if (refinement::preserves_extents(name)) {
         result.type.shape = Shape(shape.begin(), shape.end());
-        if (name == "Identity")
+        if (name == "identity")
             result.flops = "0";
     }
+}
+
+std::string
+tuple(Dims dims) {
+    std::string text = "(";
+    for (const auto& dim : dims)
+        text += dim + ",";
+    return text + ")";
+}
+
+void
+functional_convolution(TensorFacts& result, const Term& term, Inputs inputs) {
+    const auto* x = slot(inputs, term.attributes, 0, "input");
+    if (!x || !x->type.shape)
+        return;
+    const auto spec = convolution_spec(term, inputs);
+    if (!spec)
+        return;
+    convolution(result, *x->type.shape, spec->attributes, spec->kind.rank, spec->kind.transposed);
+    result.type.dtype = x->type.dtype;
+    result.type.device = x->type.device;
 }
 
 std::optional<std::string>
@@ -626,7 +648,7 @@ scalar_arithmetic(std::string_view op, const std::string& a, const std::string& 
 std::optional<std::string>
 scalar_comparison(std::string_view op, std::string_view a, std::string_view b) {
     const auto lhs = number<std::int64_t>(a), rhs = number<std::int64_t>(b);
-    if (!lhs || !rhs || !matches(op, {"eq", "ne", "lt", "le", "gt", "ge"}))
+    if (!lhs || !rhs || !is_comparison(op))
         return {};
     const bool match = op == "eq"   ? *lhs == *rhs
                        : op == "ne" ? *lhs != *rhs
@@ -663,6 +685,82 @@ binary(TensorFacts& result, const std::string& op, const TensorFacts& a, const T
     }
     if (result.type.shape && matches(op, {"mul", "add", "sub", "div"}))
         result.flops = product(*result.type.shape);
+}
+
+// Unlike unary activations, selectors and tensor-valued clamp bounds can
+// introduce broadcast axes. Scalar options (e.g. alpha) are not tensor ports.
+void
+pointwise(TensorFacts& result, const Term& term, Inputs inputs) {
+    const std::size_t arity = pointwise_inputs(term.op);
+    const auto names = parameter_names(term);
+    if (arity > names.size() || (term.op == "where" && inputs.size() != 3))
+        return;
+    const auto required = input_prefix(term.op);
+    bool typed = false;
+    Shape combined;
+    for (std::size_t port = 0; port < arity; ++port) {
+        const auto* arg = slot(inputs, term.attributes, port, names[port]);
+        if (!arg) {
+            if (port < required)
+                return;
+            continue;
+        }
+        if (arg->scalar)
+            continue;
+        if (!arg->type.shape)
+            return;
+        combined = broadcast(result, combined, *arg->type.shape);
+        if (names[port] == "condition" || names[port] == "mask")
+            continue;
+        if (!typed) {
+            result.type.dtype = arg->type.dtype;
+            result.type.device = arg->type.device;
+            typed = true;
+        } else if (result.type.dtype != arg->type.dtype)
+            result.type.dtype.clear();
+    }
+    if (typed)
+        result.type.shape = std::move(combined);
+}
+
+void
+combine(TensorFacts& result, const Term& term, Inputs inputs) {
+    const bool stack = term.op == "stack";
+    const auto empty_vector = [](const TensorFacts& value) {
+        return value.type.shape
+               && value.type.shape->size() == 1
+               && value.type.shape->front() == "0";
+    };
+    const auto first = stack ? inputs.begin() : std::ranges::find_if_not(inputs, empty_vector);
+    if (first == inputs.end()) {
+        result.type = inputs.front().type;
+        return;
+    }
+    if (!first->type.shape)
+        return;
+    Shape shape = *first->type.shape;
+    const auto dim = axis(shape.size() + stack, find_option(term, "dim").value_or("0"));
+    if (!dim)
+        return;
+    std::string dtype = first->type.dtype;
+    for (auto it = inputs.begin(); it != inputs.end(); ++it) {
+        if (it->type.dtype != dtype)
+            dtype.clear();
+        if (it == first || (!stack && empty_vector(*it)))
+            continue;
+        if (!it->type.shape || it->type.shape->size() != shape.size())
+            return;
+        for (std::size_t j = 0; j < shape.size(); ++j) {
+            const auto& extent = (*it->type.shape)[j];
+            if (!stack && j == *dim)
+                shape[j] = simplify_dimension(shape[j] + "+" + extent);
+            else
+                require_equal(result, shape[j], extent);
+        }
+    }
+    if (stack)
+        shape.insert(shape.begin() + *dim, std::to_string(inputs.size()));
+    result.type = {std::move(shape), std::move(dtype), first->type.device, "contiguous"};
 }
 
 // A dimension map zips shape vectors and broadcasts scalar operands over
@@ -801,7 +899,10 @@ derive(const Term& term, Inputs operands, const Member* member) {
         return result;
     }
     if (op == "tuple" || op == "list") {
-        result.dimensions = dimensions(operands);
+        // A shape argument may be passed as a tuple instead of variadically.
+        // A tuple literal, in contrast, preserves each level of nesting.
+        if (operands.size() != 1 || !operands.front().dimensions)
+            result.dimensions = dimensions(operands);
         return result;
     }
     if (op == "shape_sequence" && operands.size() == 1) {
@@ -824,10 +925,17 @@ derive(const Term& term, Inputs operands, const Member* member) {
             result.type = operands[1].type;
         return result;
     }
-    if (operands.empty()
-        || attrs.contains("starred")
-        || attr(attrs, "keywords").find("**") != std::string::npos)
+    if (attrs.contains("starred") || attr(attrs, "keywords").find("**") != std::string::npos)
         return result;
+    if (refinement::factory(op))
+        return refinement::factory_facts(term, operands);
+    if (operands.empty())
+        return result;
+    if (op == "stack" || op == "cat") {
+        if (operands.front().type.shape)
+            combine(result, term, operands);
+        return result;
+    }
     if (op == "scaled_dot_product_attention") {
         const auto* q = slot(operands, attrs, 0, "query");
         const auto* k = slot(operands, attrs, 1, "key");
@@ -871,12 +979,70 @@ derive(const Term& term, Inputs operands, const Member* member) {
         }
         return result;
     }
-    const TensorFacts& x = operands[0];
+    const auto source = term.inputs.size() == operands.size()
+                            ? data_slot(term)
+                            : option_slot(operands.size(), attrs, 0, "input").value_or(0);
+    if (source >= operands.size())
+        return result;
+    const TensorFacts& x = operands[source];
     const Inputs args = operands.subspan(1);
-    if (term.target == "torch.eye" && x.scalar) {
-        const auto m = option(operands, attrs, 1, "m", *x.scalar);
-        if (!m.empty())
-            result.type.shape = Shape{*x.scalar, m};
+    if (op == "embedding") {
+        // ATen takes weight first; functional.embedding takes indices first.
+        const auto names = parameter_names(term);
+        const auto* indices = slot(operands, attrs, names.front() == "input" ? 0 : 1, "input");
+        const auto* weights = slot(operands, attrs, names.front() == "weight" ? 0 : 1, "weight");
+        if (weights) {
+            result.type.dtype = weights->type.dtype;
+            result.type.device = weights->type.device;
+            if (indices
+                && indices->type.shape
+                && weights->type.shape
+                && weights->type.shape->size() == 2) {
+                result.type.shape = indices->type.shape;
+                result.type.shape->push_back(weights->type.shape->back());
+            }
+        }
+        if (indices && result.type.device.empty())
+            result.type.device = indices->type.device;
+        return result;
+    }
+    if (op == "convolution" || convolution_kind(op)) {
+        functional_convolution(result, term, operands);
+        return result;
+    }
+    if (matches(
+            op,
+            {"where", "clamp", "clamp_min", "clamp_max", "addcmul", "addcdiv", "masked_fill"}
+        )) {
+        pointwise(result, term, operands);
+        return result;
+    }
+    if (op == "view_as_complex"
+        || op == "view_as_real"
+        || op == "real"
+        || op == "imag"
+        || (op == "view" && matches(attr(attrs, "name"), {"real", "imag"}))) {
+        result.type.device = x.type.device;
+        result.type.layout = "strided";
+        const auto dtype = element_name(x.type.dtype);
+        if (op == "view_as_complex") {
+            if (x.type.shape && !x.type.shape->empty()) {
+                require_equal(result, x.type.shape->back(), "2");
+                result.type.shape = Shape(x.type.shape->begin(), x.type.shape->end() - 1);
+            }
+            result.type.dtype = dtype == "fp64"   ? "complex128"
+                                : dtype == "fp32" ? "complex64"
+                                : dtype == "fp16" ? "complex32"
+                                                  : "";
+        } else {
+            result.type.shape = x.type.shape;
+            if (op == "view_as_real" && result.type.shape)
+                result.type.shape->push_back("2");
+            result.type.dtype = dtype == "complex128"  ? "fp64"
+                                : dtype == "complex64" ? "fp32"
+                                : dtype == "complex32" ? "fp16"
+                                                       : dtype;
+        }
         return result;
     }
     if (op == "neg" && x.scalar)
@@ -889,8 +1055,7 @@ derive(const Term& term, Inputs operands, const Member* member) {
         if (i)
             result.scalar = (*x.dimensions)[*i];
     }
-    const bool comparison =
-        matches(op, {"lt", "le", "gt", "ge", "eq", "ne", "logical_and", "logical_or"});
+    const bool comparison = is_comparison(op) || op == "logical_and" || op == "logical_or";
     if (!args.empty()
         && (comparison
             || matches(
@@ -908,7 +1073,11 @@ derive(const Term& term, Inputs operands, const Member* member) {
             ))) {
         result.type.dtype = x.type.dtype;
         result.type.device = x.type.device;
-        binary(result, op, x, args[0]);
+        const auto names = parameter_names(term);
+        const auto* rhs = slot(operands, attrs, 1, names.size() > 1 ? names[1] : "other");
+        if (!rhs)
+            return result;
+        binary(result, op, x, *rhs);
         if (comparison && result.type.shape)
             result.type.dtype = "bool";
         return result;
@@ -967,30 +1136,40 @@ derive(const Term& term, Inputs operands, const Member* member) {
         result.type.dtype = "bool";
     } else if (op == "call_module" && member) {
         module(result, *member, x.type);
-    } else if (
-        matches(op, {"matmul", "linear", "mm", "bmm"}) && !args.empty() && args[0].type.shape
-    ) {
-        matmul(result, shape, *args[0].type.shape, op);
+    } else if (matches(op, {"matmul", "linear", "mm", "bmm", "mv"})) {
+        const auto names = parameter_names(term);
+        const auto* rhs = slot(operands, attrs, 1, names.size() > 1 ? names[1] : "other");
+        if (!rhs || !rhs->type.shape)
+            return result;
+        const auto spelling = semantics::option(term, "overload");
+        const auto contract = op == "matmul" && (spelling == "mm" || spelling == "bmm")
+                                  ? spelling
+                                  : std::string_view(op);
+        matmul(result, shape, *rhs->type.shape, contract);
         if (x.type.dtype.empty())
-            result.type.dtype = args[0].type.dtype;
+            result.type.dtype = rhs->type.dtype;
         if (x.type.device.empty())
-            result.type.device = args[0].type.device;
-    } else if (matches(op, {"sum", "mean", "amax", "amin", "prod"})) {
+            result.type.device = rhs->type.device;
+    } else if (matches(op, {"sum", "mean", "amax", "amin", "prod", "argmax", "argmin"})) {
         reduction(result, shape, args, attrs);
-    } else if ((op == "view" && attrs.contains("name")) || op == "t") {
-        const auto name = attr(attrs, "name", "T");
-        if (name == "T") {
-            result.type.shape = Shape(shape.rbegin(), shape.rend());
-            result.type.layout = "strided";
-        } else if (name == "mT" && shape.size() >= 2) {
-            result.type.shape = shape;
-            std::swap(result.type.shape->back(), (*result.type.shape)[shape.size() - 2]);
+        if (op == "argmax" || op == "argmin")
+            result.type.dtype = "int64";
+    } else if (
+        (op == "view" && attrs.contains("name"))
+        || matches(op, {"t", "transpose", "permute", "movedim"})
+    ) {
+        if (const auto order = refinement::permutation(term, shape.size(), operands)) {
+            Shape out;
+            out.reserve(order->size());
+            for (auto i : *order)
+                out.push_back(shape[i]);
+            result.type.shape = std::move(out);
             result.type.layout = "strided";
         }
     } else if (op == "flatten") {
         if (attrs.contains("trace.input_parents")
-            && !metadata(attrs, "start_dim")
-            && !metadata(attrs, "end_dim"))
+            && !find_option(attrs, "start_dim")
+            && !find_option(attrs, "end_dim"))
             return result;
         flatten(
             result,
@@ -998,31 +1177,37 @@ derive(const Term& term, Inputs operands, const Member* member) {
             option(args, attrs, 0, "start_dim", "0"),
             option(args, attrs, 1, "end_dim", "-1")
         );
-    } else if (matches(op, {"adaptive_avg_pool2d", "avg_pool2d", "max_pool2d"})) {
-        pool(
+    } else if (op == "unflatten") {
+        const auto* sizes = slot(args, attrs, 1, "sizes");
+        unflatten(
             result,
             shape,
-            attrs,
-            args,
-            2,
-            op.starts_with("adaptive_"),
-            op.starts_with("max_"),
-            false
+            option(args, attrs, 0, "dim"),
+            sizes ? sizes->dimensions : dimension_list(semantics::option(term, "sizes"))
         );
-    } else if (matches(op, {"reshape", "view", "permute"})) {
+    } else if (op == "pixel_shuffle" || op == "pixel_unshuffle") {
+        const bool inverse = op == "pixel_unshuffle";
+        pixel_shuffle(
+            result,
+            x.type,
+            option(args, attrs, 0, inverse ? "downscale_factor" : "upscale_factor"),
+            inverse
+        );
+    } else if (const auto p = pooling_kind(op)) {
+        pool(result, shape, attrs, args, p->rank, p->adaptive, p->maximum, false);
+    } else if (matches(op, {"reshape_as", "view_as", "expand_as"}) && !args.empty()) {
+        result.type.shape = args.front().type.shape;
+        result.type.layout = "strided";
+    } else if (matches(op, {"reshape", "view"})) {
         std::optional<Shape> dims;
         if (!args.empty())
             dims = dimensions(args);
-        else if (const auto* shape_arg = metadata(attrs, op == "permute" ? "dims" : "shape"))
+        else if (const auto shape_arg = find_option(attrs, "shape"))
             dims = dimension_list(*shape_arg);
-        else if (const auto* size = metadata(attrs, "size"); op == "view" && size)
+        else if (const auto size = find_option(attrs, "size"); op == "view" && size)
             dims = dimension_list(*size);
-        if (dims) {
-            if (op == "permute")
-                permute(result, shape, *dims);
-            else
-                reshape(result, shape, *dims);
-        }
+        if (dims)
+            reshape(result, shape, *dims);
     } else if (op == "expand") {
         auto dims = dimensions(args);
         if (dims && dims->size() >= shape.size()) {
@@ -1038,13 +1223,62 @@ derive(const Term& term, Inputs operands, const Member* member) {
             result.type.shape = std::move(dims);
             result.type.layout = "strided";
         }
-    } else if (op == "transpose") {
-        const auto a = axis(shape.size(), option(args, attrs, 0, "dim0"));
-        const auto b = axis(shape.size(), option(args, attrs, 1, "dim1"));
-        if (a && b) {
+    } else if (op == "slice") {
+        if (const auto range = refinement::tensor_slice(term, operands)) {
             result.type.shape = shape;
-            std::swap((*result.type.shape)[*a], (*result.type.shape)[*b]);
+            result.type.shape->at(range->dim) = range->length(shape[range->dim]);
             result.type.layout = "strided";
+        }
+    } else if (op == "select" || op == "narrow" || op == "index_select") {
+        if (const auto i = axis(shape.size(), option(args, attrs, 0, "dim"))) {
+            result.type.shape = shape;
+            if (op == "select")
+                result.type.shape->erase(result.type.shape->begin() + *i);
+            else if (op == "narrow") {
+                const auto length = option(args, attrs, 2, "length");
+                if (length.empty())
+                    return {};
+                (*result.type.shape)[*i] = length;
+            } else {
+                const auto* indices = slot(args, attrs, 1, "index");
+                if (!indices || !indices->type.shape || indices->type.shape->size() > 1)
+                    return {};
+                (*result.type.shape)[*i] =
+                    indices->type.shape->empty() ? "1" : indices->type.shape->front();
+            }
+            result.type.layout = op == "index_select" ? "contiguous" : "strided";
+        }
+    } else if (op == "gather") {
+        if (const auto* indices = slot(args, attrs, 1, "index"))
+            result.type.shape = indices->type.shape;
+    } else if (op == "repeat") {
+        const auto repeats =
+            args.empty() ? dimension_list(option(args, attrs, 0, "repeats")) : dimensions(args);
+        if (!repeats || repeats->size() < shape.size())
+            return result;
+        Shape out = *repeats;
+        for (std::size_t i = 0; i < shape.size(); ++i) {
+            auto& repeat = out[i + out.size() - shape.size()];
+            repeat = product(Shape{shape[i], repeat});
+        }
+        result.type.shape = std::move(out);
+        result.type.layout = "contiguous";
+    } else if (op == "repeat_interleave") {
+        const auto dim = option(args, attrs, 1, "dim", "None");
+        Shape out = dim == "None" ? Shape{product(shape)} : shape;
+        const auto i = axis(out.size(), dim == "None" ? "0" : dim);
+        const auto count = option(args, attrs, 0, "repeats");
+        const auto total = option(args, attrs, 2, "output_size");
+        if (i && (!total.empty() || !count.empty())) {
+            out[*i] = total.empty() ? product(Shape{out[*i], count}) : total;
+            result.type.shape = std::move(out);
+        }
+    } else if (op == "multinomial" && (shape.size() == 1 || shape.size() == 2)) {
+        const auto samples = option(args, attrs, 0, "num_samples");
+        if (!samples.empty()) {
+            result.type.shape = shape;
+            result.type.shape->back() = samples;
+            result.type.dtype = "int64";
         }
     } else if (
         op == "getitem"
@@ -1074,7 +1308,7 @@ derive(const Term& term, Inputs operands, const Member* member) {
     // A linked local call already has its return type. Never infer facts for
     // an opaque call from the first input just because it has a known rank.
     if (result.type.shape && !term.type.shape) {
-        if (result.type.dtype.empty() && (!member || member->target != "torch.nn.Embedding"))
+        if (result.type.dtype.empty() && (!member || module_op(member->target) != "embedding"))
             result.type.dtype = x.type.dtype;
         if (result.type.device.empty())
             result.type.device = x.type.device;
@@ -1084,103 +1318,229 @@ derive(const Term& term, Inputs operands, const Member* member) {
 
 } // namespace
 
-// Python evaluates keyword arguments in source order. Resolve slots locally
-// without reordering the semantic term's input occurrences.
-std::optional<std::size_t>
-refinement::option_slot(
-    std::size_t size,
-    const Attributes& attrs,
-    std::size_t position,
-    std::string_view key
-) {
-    std::string_view names;
-    if (const auto it = attrs.find("keywords"); it != attrs.end())
-        names = it->second;
-    const std::size_t count = names.empty() ? 0 : 1 + std::count(names.begin(), names.end(), ',');
-    if (count > size)
+std::optional<ConvolutionSpec>
+convolution_spec(const Term& term, std::span<const TensorFacts> inputs) {
+    const auto& attrs = term.attributes;
+    const auto* w = slot(inputs, attrs, 1, "weight");
+    if (!w || !w->type.shape)
         return {};
-    if (position < size - count)
-        return position;
-    for (std::size_t i = size - count; i < size; ++i) {
-        const auto sep = names.find(',');
-        if (names.substr(0, sep) == key)
-            return i;
-        if (sep == names.npos)
-            break;
-        names.remove_prefix(sep + 1);
+    const Shape& weight = *w->type.shape;
+    if (weight.size() < 3 || weight.size() > 5)
+        return {};
+    const auto keys = parameter_names(term);
+    const auto setting = [&](std::string_view key, std::string_view fallback) {
+        const auto it = std::ranges::find(keys, key);
+        const auto index =
+            it == keys.end() ? key.npos : static_cast<std::size_t>(it - keys.begin());
+        if (const auto* param = slot(inputs, attrs, index, key)) {
+            if (param->dimensions)
+                return tuple(*param->dimensions);
+            return param->scalar.value_or("");
+        }
+        return std::string(find_option(attrs, key).value_or(fallback));
+    };
+    auto kind = convolution_kind(term.op);
+    if (term.op == "convolution") {
+        const auto transposed = setting("transposed", "");
+        if (!matches(transposed, {"True", "true", "1", "False", "false", "0"}))
+            return {};
+        kind = Convolution{weight.size() - 2, matches(transposed, {"True", "true", "1"})};
     }
-    return {};
+    if (!kind || kind->rank + 2 != weight.size())
+        return {};
+    const std::string groups = setting("groups", "1");
+    if (groups.empty())
+        return {};
+    const auto channels = product(Shape{weight[1], groups});
+    Attributes config{
+        {"kernel_size", tuple(Dims(weight).subspan(2))},
+        {"in_channels", kind->transposed ? weight[0] : channels},
+        {"out_channels", kind->transposed ? channels : weight[0]},
+        {"stride", setting("stride", "1")},
+        {"padding", setting("padding", "0")},
+        {"dilation", setting("dilation", "1")},
+        {"groups", groups},
+        {"output_padding", setting("output_padding", "0")}
+    };
+    return ConvolutionSpec{*kind, std::move(config)};
+}
+
+std::string
+refinement::Slice::length(const std::string& extent) const {
+    if (const auto size = semantics::integer(extent); size && *size >= 0) {
+        const auto clipped = [size](std::int64_t position) {
+            return std::clamp(position < 0 ? position + *size : position, std::int64_t{}, *size);
+        };
+        const auto count = clipped(stop) - clipped(start);
+        return std::to_string(count <= 0 ? 0 : 1 + (count - 1) / step);
+    }
+    const auto clipped = [&](std::int64_t k) {
+        return k < 0 ? "max(0, (" + extent + ")" + std::to_string(k) + ")"
+                     : "min(" + extent + ", " + std::to_string(k) + ")";
+    };
+    const bool tail = stop == std::numeric_limits<std::int64_t>::max();
+    std::string count;
+    if (start == 0)
+        count = tail ? extent : clipped(stop);
+    else if (tail && start < 0)
+        count = "min(" + extent + ", " + std::to_string(start).substr(1) + ")";
+    else {
+        const std::string end = tail ? extent : clipped(stop);
+        count = "max(0, (" + end + ")-" + clipped(start) + ")";
+    }
+    return step == 1 ? count : "ceildiv(" + count + ", " + std::to_string(step) + ")";
+}
+
+std::optional<refinement::Slice>
+refinement::tensor_slice(const Term& term, Inputs operands) {
+    const auto source = data_slot(term);
+    if (source >= operands.size() || !operands[source].type.shape)
+        return {};
+    const auto& attrs = term.attributes;
+    const auto dim =
+        axis(operands[source].type.shape->size(), option(operands, attrs, 1, "dim", "0"));
+    const auto bound = [&](std::size_t pos, std::string_view key, std::int64_t fallback) {
+        const auto text = option(operands, attrs, pos, key, "None");
+        return text == "None" ? std::optional{fallback} : semantics::integer(text);
+    };
+    const auto start = bound(2, "start", 0);
+    const auto stop = bound(3, "end", std::numeric_limits<std::int64_t>::max());
+    const auto step = bound(4, "step", 1);
+    if (!dim || !start || !stop || !step || *step <= 0)
+        return {};
+    return Slice{*dim, *start, *stop, *step};
+}
+
+std::optional<std::vector<std::size_t>>
+refinement::permutation(const Term& term, std::size_t rank, Inputs operands) {
+    std::vector<std::size_t> order(rank);
+    std::iota(order.begin(), order.end(), 0);
+    const Attributes& attrs = term.attributes;
+    if (term.op == "transpose") {
+        const auto a = axis(rank, option(operands, attrs, 1, "dim0"));
+        const auto b = axis(rank, option(operands, attrs, 2, "dim1"));
+        if (!a || !b)
+            return {};
+        std::swap(order[*a], order[*b]);
+    } else if (term.op == "permute") {
+        std::optional<Shape> dims;
+        if (operands.size() > 2 && !attrs.contains("keywords"))
+            dims = dimensions(operands.subspan(1));
+        else if (const auto* named = slot(operands, attrs, 1, "dims"))
+            dims = dimensions({named, 1});
+        else
+            dims = dimension_list(semantics::option(term, "dims"));
+        if (!dims || dims->size() != rank)
+            return {};
+        std::vector<bool> used(rank);
+        for (std::size_t i = 0; i < rank; ++i) {
+            const auto idx = axis(rank, (*dims)[i]);
+            if (!idx || used[*idx])
+                return {};
+            used[*idx] = true;
+            order[i] = *idx;
+        }
+    } else if (term.op == "movedim") {
+        const auto axes = [&](std::size_t index, std::string_view name) {
+            const auto* value = slot(operands, attrs, index, name);
+            return value ? dimensions({value, 1}) : dimension_list(semantics::option(term, name));
+        };
+        const auto from = axes(1, "source"), to = axes(2, "destination");
+        if (!from || !to || from->size() != to->size())
+            return {};
+        std::ranges::fill(order, rank);
+        std::vector<bool> moved(rank);
+        for (std::size_t i = 0; i < from->size(); ++i) {
+            const auto a = axis(rank, (*from)[i]), b = axis(rank, (*to)[i]);
+            if (!a || !b || moved[*a] || order[*b] != rank)
+                return {};
+            moved[*a] = true;
+            order[*b] = *a;
+        }
+        std::size_t next = 0;
+        for (auto& i : order)
+            if (i == rank) {
+                while (moved[next])
+                    ++next;
+                i = next++;
+            }
+    } else if (term.op == "t" || semantics::option(term, "name") == "T")
+        std::ranges::reverse(order);
+    else if (rank >= 2 && semantics::option(term, "name") == "mT")
+        std::swap(order.back(), order[rank - 2]);
+    else
+        return {};
+    return order;
+}
+
+std::optional<std::vector<std::size_t>>
+refinement::permutation(const Function& function, const Term& term, std::size_t rank) {
+    std::vector<TensorFacts> operands(term.inputs.size());
+    const auto input = data_slot(term);
+    for (std::size_t i = 0; i < operands.size(); ++i) {
+        if (i == input)
+            continue;
+        const Term& arg = selection::definition(function, term.inputs[i]);
+        if (arg.op == "list" || arg.op == "tuple") {
+            Shape& dims = operands[i].dimensions.emplace();
+            for (const Id id : arg.inputs) {
+                const auto dim = selection::integer64(function, selection::find(function, id));
+                if (!dim)
+                    return {};
+                dims.push_back(std::to_string(*dim));
+            }
+        } else if (const auto dim = selection::integer64(function, &arg))
+            operands[i].scalar = std::to_string(*dim);
+    }
+    return permutation(term, rank, operands);
 }
 
 bool
 refinement::preserves_extents(std::string_view op) {
     if (op.starts_with("torch.nn."))
-        return matches(
-            op.substr(9),
-            {"LayerNorm",
-             "RMSNorm",
-             "BatchNorm1d",
-             "BatchNorm2d",
-             "BatchNorm3d",
-             "GroupNorm",
-             "ReLU",
-             "ReLU6",
-             "Hardswish",
-             "Hardsigmoid",
-             "LeakyReLU",
-             "GELU",
-             "SiLU",
-             "Identity",
-             "Dropout",
-             "Softmax",
-             "Tanh",
-             "Sigmoid"}
-        );
+        op = module_op(op);
+    if (pointwise_inputs(op) == 1)
+        return true;
     return matches(
         op,
         {"contiguous",
          "detach",
          "clone",
-         "abs",
-         "relu",
-         "relu6",
-         "hardswish",
-         "hardsigmoid",
-         "leaky_relu",
-         "gelu",
-         "silu",
-         "sigmoid",
-         "exp",
-         "tanh",
-         "log",
+         "hardshrink",
+         "threshold",
+         "softmin",
+         "softmax2d",
+         "softshrink",
+         "prelu",
+         "rrelu",
          "softmax",
          "log_softmax",
-         "rsqrt",
-         "sqrt",
-         "square",
-         "neg",
          "dropout",
+         "dropout1d",
+         "dropout2d",
+         "dropout3d",
+         "alpha_dropout",
+         "feature_alpha_dropout",
          "rms_norm",
          "layer_norm",
          "batch_norm",
          "group_norm",
+         "instance_norm",
+         "sync_batch_norm",
+         "local_response_norm",
+         "normalize",
+         "identity",
+         "channel_shuffle",
+         "transformer_encoder_layer",
+         "transformer_encoder",
+         "cumsum",
+         "empty_like",
+         "randint_like",
          "ones_like",
          "zeros_like",
          "full_like",
          "rand_like",
          "randn_like",
-         "mish",
-         "softplus",
-         "sin",
-         "cos",
-         "tan",
-         "erf",
-         "log1p",
-         "log2",
-         "log10",
-         "expm1",
-         "exp2",
-         "reciprocal",
          "tril",
          "triu"}
     );
@@ -1213,6 +1573,20 @@ infer_tensor(const Term& term, Inputs operands, const Member* member) {
         result.type.device = declared.device;
     if (!declared.layout.empty())
         result.type.layout = declared.layout;
+    return result;
+}
+
+TensorFacts
+infer_module(const Member& field, const TensorFacts& input) {
+    static const Term invocation{.op = "call_module"};
+    TensorFacts result = infer_tensor(invocation, {&input, 1}, &field);
+    if (!result.type.shape) {
+        // A composite has no explicit instruction at which the ordinary
+        // refinement walk would transfer rank-independent placement facts.
+        const RefinedType source{.type = input.type};
+        const RefinedType* operand = &source;
+        result.type = refinement::transfer(invocation, result, {&operand, 1}, {}, {}, &field).type;
+    }
     return result;
 }
 } // namespace proofline::semantics

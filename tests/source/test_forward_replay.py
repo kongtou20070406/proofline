@@ -129,7 +129,8 @@ def test_plain_export_has_a_replay_entry_and_keeps_the_author_api(
     deployed(x).sum().backward()
     eager(x).sum().backward()
     torch.testing.assert_close(deployed.proj.weight.grad, eager.proj.weight.grad)
-    # A new deployment in the same directory retires only the generated sidecar.
+    # Replacing a deployment removes replay independently of any surviving
+    # compiled regions. Only a file with no remaining GPU work loses its helper.
     for opts in (
         {"cuda_graphs": False},
         {"backend": "inductor"},
@@ -139,8 +140,17 @@ def test_plain_export_has_a_replay_entry_and_keeps_the_author_api(
     ):
         file, report = _publish(tmp_path, **opts)
         assert not report["replay_entries"]
-        assert file.read_text() == _MODEL
-        assert list(file.parent.glob("*.py")) == [file]
+        siblings: list[Path] = [p for p in file.parent.glob("*.py") if p != file]
+        if report["device_regions"]:
+            (helper,) = siblings
+            assert "def make_replay(" not in helper.read_text()
+            candidate: nn.Module = _load(file)
+            candidate.load_state_dict(eager.state_dict())
+            with torch.inference_mode():
+                torch.testing.assert_close(candidate(x), eager(x))
+        else:
+            assert file.read_text() == _MODEL
+            assert not siblings
 
 
 @_CUDA

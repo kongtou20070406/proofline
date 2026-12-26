@@ -1,6 +1,9 @@
 #include "demand_attention.hpp"
-#include "source_syntax.hpp"
 
+#include "proofline/semantics/operators.hpp"
+#include "proofline/semantics/tensor_facts.hpp"
+
+#include <algorithm>
 #include <limits>
 #include <utility>
 
@@ -9,238 +12,159 @@ namespace {
 
 using semantics::Function;
 using semantics::Term;
-using Arguments = std::span<const Node* const>;
 
-// Keep the full-demand path's call signature verbatim, including named
-// query/key/value and scale or GQA options. Let Python bind optional operands
-// once on the selected path. Dropout draws still cover the full score matrix.
-std::string
-suffix_helper(const std::string& name, const std::string& torch) {
-    return "def "
-           + name
-           + R"py((attend, rows, rank, /, *args, **options):
-    if not rows:
-        return attend(*args, **options)
-    return )py"
-           + name
-           + R"py(_suffix(attend, rows, rank, *args, **options)
+// Each dimension carries its operand occurrence, including projections
+// from shape tuples. Its defining instruction can belong to a prior binding.
+struct Dimension {
+    const Term* value;
+    std::size_t operand;
+    std::optional<std::size_t> component;
+};
 
-def )py"
-           + name
-           + R"py(_suffix(
-    attend, rows, rank, query, key, value,
-    attn_mask=None, dropout_p=0.0, is_causal=False, **options
-):
-    # A positive-axis selector e.g. [:, -1:, :] could address heads in a
-    # higher-rank invocation. Leave that selector to its original consumer.
-    if rank and (query.ndim != rank or key.ndim > rank or value.ndim > rank):
-        return attend(query, key, value, attn_mask=attn_mask, dropout_p=dropout_p,
-                      is_causal=is_causal, **options)
-    length = query.size(-2)
-    if (rows >= length or dropout_p or
-            (attn_mask is not None and (is_causal or attn_mask.__class__ is not )py"
-           + torch
-           + R"py(.Tensor))):
-        output = attend(query, key, value, attn_mask=attn_mask, dropout_p=dropout_p,
-                        is_causal=is_causal, **options)
-        return output[..., -rows:, :]
-    if is_causal:
-        # PyTorch's original causal mask is upper-left aligned. The first
-        # retained query has absolute index length - rows, even for L != S.
-        offset = length - rows
-        columns = key.size(-2)
-        if offset + 1 < columns:
-            attn_mask = query.new_ones((rows, columns), dtype=)py"
-           + torch
-           + R"py(.bool).tril_(offset)
-    elif attn_mask is not None and attn_mask.ndim >= 2:
-        attn_mask = attn_mask[..., -rows:, :]
-    return attend(query[..., -rows:, :], key, value, attn_mask=attn_mask, is_causal=False, **options)
-)py";
-}
-
-Arguments
-arguments(const Context& context, const Term& term) {
-    const Node* call = context.node(term.location, "Call");
-    if (!call || term.attributes.contains("starred"))
-        return {};
-    Arguments args = call->children("args");
-    if (term.receiver.empty() && !args.empty())
-        args = args.subspan(1); // functional spelling: torch.reshape(input, shape)
-    if (args.size() == 1 && (args[0]->kind == "Tuple" || args[0]->kind == "List"))
-        return args[0]->children("elts");
-    return args;
-}
-
-// An SDPA result has [..., head, token, width]. Follow an explicit
-// [..., token, head, width] merge, not a reshape that changes token grouping.
-bool
-swaps_heads(const Context& context, const Term& term, int rank) {
-    auto axis = [rank](const Node& n) {
-        const auto value = integer(&n);
-        return !value ? -1 : *value < 0 ? *value + rank : *value;
-    };
-    const auto dims = arguments(context, term);
-    if (term.op == "transpose" && dims.size() == 2) {
-        auto x = axis(*dims[0]), y = axis(*dims[1]);
-        if (x > y)
-            std::swap(x, y);
-        return x == rank - 3 && y == rank - 2;
+std::vector<Dimension>
+dimensions(const Uses& uses, const Term& term) {
+    std::vector<Dimension> result;
+    if (term.attributes.contains("starred") || term.attributes.contains("unbound_operands"))
+        return result;
+    const auto data = data_slot(term);
+    for (std::size_t i = 0; i < term.inputs.size(); ++i) {
+        if (i == data)
+            continue;
+        const Term& argument = uses.at(term.inputs[i]);
+        if (term.inputs.size() == 2 && (argument.op == "tuple" || argument.op == "list")) {
+            for (std::size_t j = 0; j < argument.inputs.size(); ++j)
+                result.push_back({&uses.at(argument.inputs[j]), i, j});
+        } else {
+            result.push_back({&argument, i, {}});
+        }
     }
-    if (term.op != "permute" || dims.size() != static_cast<std::size_t>(rank))
+    return result;
+}
+
+} // namespace
+
+// SDPA produces [..., head, token, width]. The output projection expects
+// [..., token, head, width], not an arbitrary regrouping of these values.
+bool
+swaps_heads(const Function& fn, const Term& term, std::size_t rank) {
+    if (rank < 3)
         return false;
-    for (int i = 0; i < rank; ++i) {
-        const int expected = i == rank - 3 ? i + 1 : i == rank - 2 ? i - 1 : i;
-        if (axis(*dims[i]) != expected)
+    const auto axes = semantics::refinement::permutation(fn, term, rank);
+    if (!axes)
+        return false;
+    for (std::size_t i = 0; i < rank; ++i) {
+        const auto expected = i == rank - 3 ? i + 1 : i == rank - 2 ? i - 1 : i;
+        if ((*axes)[i] != expected)
             return false;
     }
     return true;
 }
 
+namespace {
 class AttentionPath {
 public:
     AttentionPath(
-        const Context& context,
-        const Function& function,
+        const Analysis& analysis,
+        const Function& fn,
         const Uses& uses,
-        std::string_view count,
-        std::size_t rank
+        std::size_t rank,
+        Flow* flow
     )
-        : context_(context),
-          function_(function),
+        : analysis_(analysis),
+          fn_(fn),
           uses_(uses),
-          count_(count),
-          rank_(rank) {}
+          rank_(rank),
+          flow_(flow) {}
 
-    bool
-    narrow(const Term& root, Alternative& candidate, Id* attention_site) {
+    std::optional<Id>
+    narrow(const Term& root) {
         const Term* current = &root;
-        while (current && row_local(context_, function_, *current))
-            current = producer(*current);
+        while (current && row_local(analysis_, fn_, *current))
+            current = producer(*current, data_slot(*current));
         if (current
             && (current->op == "view" || current->op == "reshape" || current->op == "flatten")) {
             current = merge_heads(*current);
-            rank_ = 0; // The head merge establishes the rank of the consumer.
+            rank_ = 0; // A proven merge fixes the consumer's token axis.
         }
         if (!current)
-            return false;
+            return {};
         if (current->op == "phi" && current->inputs.size() == 3) {
-            // E.g. fused attention on modern devices and a manual branch on
-            // the rest. Crop the latter's result before rejoining the paths.
+            // A fused-attention branch can rejoin a manual implementation.
+            // Retain full inputs on the other branch and crop its result.
             const Term* hot = producer(*current, 1);
             const Term* cold = producer(*current, 2);
             if (!hot || !cold)
-                return false;
+                return {};
             if (hot->op != "scaled_dot_product_attention")
                 std::swap(hot, cold);
-            if (cold->op == "scaled_dot_product_attention") {
-                if (!narrow_call(*cold))
-                    return false;
-            } else {
-                // A phi may reference a value evaluated before the branch.
-                // Only edit an expression owned by the alternate arm.
-                const Node* node = context_.node(cold->location);
-                if (!syntax::contains(current->location, cold->location)
-                    || !node
-                    || (node->kind != "BinOp" && node->kind != "Call" && node->kind != "IfExp"))
-                    return false;
-                const std::string other = syntax::expression(context_, node);
-                std::string axes;
-                if (!rank_)
-                    axes = "..., ";
+            if (flow_) {
+                if (cold->op == "scaled_dot_product_attention")
+                    flow_->actions.emplace_back(Query{cold->id, rank_});
                 else
-                    for (std::size_t i = 2; i < rank_; ++i)
-                        axes += ":, ";
-                const std::string suffix = other + "[" + axes + "-(" + count_ + "):, :]";
-                edits_.push_back(
-                    {cold->location, "(" + suffix + " if " + count_ + " else " + other + ")"}
-                );
+                    flow_->actions.emplace_back(Crop{current->id, cold->id, rank_});
             }
             current = hot;
         }
-        if (!narrow_call(*current))
-            return false;
-        if (attention_site)
-            *attention_site = current->id;
-        candidate.edits.insert(candidate.edits.end(), edits_.begin(), edits_.end());
-        const auto file = current->location.file;
-        const std::string name = context_.prefix(file) + "tail_sdpa";
-        candidate.helpers.push_back(
-            {file, name, suffix_helper(name, context_.torch_alias(file)), {}}
-        );
-        if (adjusts_extent_) {
-            const auto mod = context_.prefix(file) + "builtins";
-            candidate.helpers.push_back({file, mod, "import builtins as " + mod + "\n", {}});
-        }
-        return true;
+        if (current->op != "scaled_dot_product_attention")
+            return {};
+        if (flow_)
+            flow_->actions.emplace_back(Query{current->id, rank_});
+        return current->id;
     }
 
 private:
-    const Context& context_;
-    const Function& function_;
+    const Analysis& analysis_;
+    const Function& fn_;
     const Uses& uses_;
-    std::string count_;
     std::size_t rank_;
-    bool adjusts_extent_{};
-    std::vector<TextEdit> edits_;
+    Flow* flow_;
 
     const Term*
-    producer(const Term& term, std::size_t operand = 0) const {
+    producer(const Term& term, std::size_t operand) const {
         if (term.inputs.size() <= operand)
             return nullptr;
-        const auto id = term.inputs[operand];
+        const Id id = term.inputs[operand];
         return uses_.users(id).size() == 1 ? &uses_.at(id) : nullptr;
     }
 
     bool
     shape_axis(const Term& extent, int rank, int from_end) const {
-        const Node* node = context_.node(extent.location);
-        if (!node || extent.inputs.empty())
+        if (extent.inputs.empty())
             return false;
-        const Term& owner = uses_.at(extent.inputs.front());
-        const Node* axis = nullptr;
-        if (extent.op == "getitem" && owner.op == "shape" && !owner.inputs.empty()) {
-            if (node->kind == "Name") {
-                const Node* unpack = context_.parent(node);
-                if (!unpack)
-                    return false;
-                const auto fields = unpack->children("elts");
-                const auto offset = static_cast<std::size_t>(from_end);
-                return fields.size() >= offset && fields[fields.size() - offset] == node;
-            }
-            axis = node->child("slice");
+        const Term* owner = &uses_.at(extent.inputs[data_slot(extent)]);
+        const Term* axis;
+        if (extent.op == "getitem"
+            && extent.inputs.size() == 2
+            && owner->op == "shape"
+            && !owner->inputs.empty()) {
+            owner = &uses_.at(owner->inputs.front());
+            axis = &uses_.at(extent.inputs[1]);
         } else if (extent.op == "size") {
-            const auto dims = arguments(context_, extent);
-            if (dims.size() == 1)
-                axis = dims.front();
-        }
-        const auto dim = integer(axis);
-        if (!dim)
+            axis = option(fn_, extent, 1, "dim");
+        } else {
             return false;
-        const auto& shape =
-            (extent.op == "size" ? owner : uses_.at(owner.inputs.front())).type.shape;
-        if (*dim == -from_end)
-            return true;
-        // The source is commonly either the projection input [..., T, C]
-        // or the split query [..., H, T, D].
-        return shape ? *dim == static_cast<int>(shape->size()) - from_end
-                     : *dim == rank - from_end - 1 || *dim == rank - from_end;
+        }
+        const auto position = integer(fn_, axis);
+        if (!position)
+            return false;
+        if (*position < 0)
+            return *position == -from_end;
+        if (owner->type.shape)
+            return *position == static_cast<int>(owner->type.shape->size()) - from_end;
+        if (const auto arity = semantics::integer(attribute(extent, "arity")))
+            return *position == *arity - from_end;
+        // An older image may lack the unpack arity. Its source is typically
+        // either the projection input [..., T, C] or split query [..., H, T, D].
+        return *position == rank - from_end - 1 || *position == rank - from_end;
     }
 
     // Reshaping [B,T,H,D] to [B,T,H*D] preserves the row domain. Grouping
-    // tokens as [B,T//2,2*H*D] does not, even if a dimension is inferred.
+    // tokens as [B,T//2,2*H*D] does not, even with an inferred dimension.
     bool
-    sequence_extent(const Term& reshape, int rank, bool inferred) const {
-        if (reshape.inputs.size() < 2)
-            return false;
-        auto ids = std::span(reshape.inputs).subspan(1);
-        if (ids.size() == 1)
-            ids = uses_.at(ids.front()).inputs;
-        if (ids.size() != static_cast<std::size_t>(rank - 1))
-            return false;
+    sequence_extent(std::span<const Dimension> dims, int rank, bool inferred) const {
         if (!inferred)
-            return shape_axis(uses_.at(ids[ids.size() - 2]), rank, 2);
-        const Term& width = uses_.at(ids.back());
+            return shape_axis(*dims[dims.size() - 2].value, rank, 2);
+        const Term& width = *dims.back().value;
         if (width.op != "mul" || width.inputs.size() != 2)
             return shape_axis(width, rank, 1);
         const Term& first = uses_.at(width.inputs[0]);
@@ -251,35 +175,36 @@ private:
 
     const Term*
     merge_heads(const Term& reshape) {
-        const auto dims = arguments(context_, reshape);
+        const auto dims = dimensions(uses_, reshape);
         int rank = static_cast<int>(dims.size()) + 1;
-        const Node* rows = nullptr;
+        const Dimension* rows = nullptr;
         if (reshape.op == "flatten") {
-            if (dims.empty())
-                return nullptr;
-            const auto start = integer(dims[0]);
+            const auto start = integer(fn_, option(fn_, reshape, 1, "start_dim"));
             if (!start
                 || (*start < 1 && *start != -2)
                 || *start > std::numeric_limits<int>::max() - 2)
                 return nullptr;
             rank = *start == -2 ? (rank_ ? static_cast<int>(rank_) + 1 : 4) : *start + 2;
-            if (dims.size() > 1 && integer(dims[1]) != -1 && integer(dims[1]) != rank - 1)
-                return nullptr;
+            if (const Term* end = option(fn_, reshape, 2, "end_dim")) {
+                const auto dim = integer(fn_, end);
+                if (dim != -1 && dim != rank - 1)
+                    return nullptr;
+            }
         } else {
             if (dims.size() < 2)
                 return nullptr;
-            rows = dims[dims.size() - 2];
+            rows = &dims[dims.size() - 2];
         }
         if (rank_ && rank_ != static_cast<std::size_t>(rank - 1))
             return nullptr;
-        const Term* reorder = producer(reshape);
+        const Term* reorder = producer(reshape, data_slot(reshape));
         if (reorder && reorder->op == "contiguous")
-            reorder = producer(*reorder);
-        if (!reorder || !swaps_heads(context_, *reorder, rank))
+            reorder = producer(*reorder, data_slot(*reorder));
+        if (!reorder || !swaps_heads(fn_, *reorder, rank))
             return nullptr;
-        const Term* heads = producer(*reorder);
+        const Term* heads = producer(*reorder, data_slot(*reorder));
         if (heads && heads->op == "contiguous")
-            heads = producer(*heads);
+            heads = producer(*heads, data_slot(*heads));
         if (!heads)
             return nullptr;
         if (heads->type.shape) {
@@ -294,74 +219,29 @@ private:
             }
         }
         if (rows) {
-            const bool inferred = integer(rows) == -1;
+            const bool inferred = integer(fn_, rows->value) == -1;
             if ((!heads->type.shape || !reshape.type.shape)
-                && !sequence_extent(reshape, rank, inferred))
+                && !sequence_extent(dims, rank, inferred))
                 return nullptr;
-            if (!inferred) {
-                const std::string size(context_.text(rows->location));
-                const std::string min = context_.prefix(rows->location.file) + "builtins.min(";
-                adjusts_extent_ = true;
-                edits_.push_back(
-                    {rows->location,
-                     "(" + min + count_ + ", " + size + ") if " + count_ + " else " + size + ")"}
-                );
-            }
+            if (!inferred && flow_)
+                flow_->actions.emplace_back(Resize{reshape.id, rows->operand, rows->component});
         }
         return heads;
-    }
-
-    bool
-    narrow_call(const Term& term) {
-        if (term.op != "scaled_dot_product_attention" || !term.location.known())
-            return false;
-        const Node* call = context_.node(term.location, "Call");
-        const Node* fn = call ? call->child("func") : nullptr;
-        if (!fn || fn->dotted().empty())
-            return false;
-        const auto original = context_.text(term.location);
-        // Change just the call prefix; keep the original argument bytes,
-        // comments and any independent edits to their computation.
-        std::size_t open = fn->location.end - term.location.begin;
-        while (open < original.size() && original[open] != '(') {
-            if (original[open] == '#') {
-                open = original.find_first_of("\r\n", open);
-                if (open == original.npos)
-                    return false;
-            } else {
-                ++open;
-            }
-        }
-        if (open >= original.size())
-            return false;
-        const std::string name = context_.prefix(term.location.file) + "tail_sdpa";
-        const SourceSpan prefix{
-            term.location.file,
-            term.location.begin,
-            term.location.begin + open + 1
-        };
-        std::string replacement = name + "(" + std::string(original.substr(0, open)) + ", ";
-        replacement.append(count_).append(", ").append(std::to_string(rank_)).append(", ");
-        edits_.push_back({prefix, std::move(replacement)});
-        return true;
     }
 };
 
 } // namespace
 
-bool
+std::optional<Id>
 attention(
-    const Context& context,
+    const Analysis& context,
     const Function& function,
     const Uses& uses,
     const Term& root,
-    std::string_view count,
     std::size_t rank,
-    Alternative& candidate,
-    Id* attention_site
+    Flow* flow
 ) {
-    return AttentionPath(context, function, uses, count, rank)
-        .narrow(root, candidate, attention_site);
+    return AttentionPath(context, function, uses, rank, flow).narrow(root);
 }
 
 } // namespace proofline::transformation::deploy::tail

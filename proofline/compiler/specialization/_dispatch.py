@@ -12,6 +12,7 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from functools import lru_cache
 from importlib import import_module
+from math import prod
 from types import ModuleType
 from typing import Any
 
@@ -118,7 +119,10 @@ _INTERPRET: bool = os.environ.get("TRITON_INTERPRET") == "1"
 @lru_cache(maxsize=32)
 def _available(backend: str, sm: int) -> bool:
     if backend == "triton":
-        return globals().get("triton") is not None
+        # Legacy explicit launchers provide the symbol at module import.
+        # Complete products share a deferred loader with graph regions.
+        load: Callable[[], bool] | None = globals().get("_load_triton")
+        return load() if load is not None else globals().get("triton") is not None
     try:
         # A driver import alone does not establish that the local compiler
         # can build for this architecture. The query also returns a status.
@@ -178,6 +182,8 @@ class _Dispatch:
         excluded: tuple[_Shape, ...],
         hot_threshold: int,
         capacity: int,
+        normalized_shape: _Shape = (),
+        weight: bool = False,
     ) -> None:
         self.launcher: _Launcher = launcher
         self.backend: str = backend
@@ -187,6 +193,9 @@ class _Dispatch:
         self.broadcast: tuple[int, ...] = broadcast
         self.transpose_b: bool = transpose_b
         self.bias: bool = bias
+        self.affine_inputs: int = int(weight) + int(bias)
+        self.normalized_shape: _Shape = normalized_shape
+        self.width: int = prod(normalized_shape) if normalized_shape else 0
         self.dtype: torch.dtype = dtype
         self.min_sm: int = min_sm
         self.max_width: int = max_width
@@ -263,7 +272,7 @@ class _Dispatch:
                 return "index_width"
         if self.family == "gemm":
             b: torch.Tensor = args[1]
-            if x.ndim < 2 or b.ndim != 2:
+            if x.ndim == 0 or b.ndim != 2:
                 return "rank"
             k: int
             n: int
@@ -274,11 +283,16 @@ class _Dispatch:
                 return "index_width"
         else:
             if self.family != "pointwise":
-                if x.ndim == 0 or x.shape[-1] > self.max_width:
+                shape: _Shape = self.normalized_shape or tuple(x.shape[-1:])
+                if not shape or x.shape[-len(shape) :] != shape:
                     return "width"
-                if self.bias and args[-1].shape != (x.shape[-1],):
+                if (self.width or x.shape[-1]) > self.max_width:
+                    return "width"
+                if self.affine_inputs and any(
+                    param.shape != shape for param in args[-self.affine_inputs :]
+                ):
                     return "weight"
-            peers: tuple[torch.Tensor, ...] = args[1:-1] if self.bias else args[1:]
+            peers: tuple[torch.Tensor, ...] = args[1 : len(args) - self.affine_inputs]
             for index, peer in enumerate(peers, 1):
                 if peer.shape != x.shape and (
                     index not in self.broadcast or not _span(x, peer)
@@ -301,7 +315,7 @@ class _Dispatch:
                 if self.family == "pointwise"
                 else size // shape[-1]
                 if self.family == "gemm"
-                else shape[-1]
+                else self.width or shape[-1]
             )
             for maximum, block, warps in self.buckets:
                 if extent <= maximum:
@@ -347,16 +361,7 @@ class _Dispatch:
                     if x.is_cuda and torch.cuda.is_current_stream_capturing():
                         self._record("reference:capture")
                         return reference()
-                    if self.family == "gemm" and x.ndim > 2:
-                        # A shared rank-2 right factor makes the leading axes
-                        # of a contiguous activation a single row dimension.
-                        flat: torch.Tensor = x.view(-1, x.shape[-1])
-                        matrix: torch.Tensor = self.launcher((flat, *args[1:]), *tile)
-                        result: torch.Tensor = matrix.view(
-                            *x.shape[:-1], matrix.shape[-1]
-                        )
-                    else:
-                        result = self.launcher(args, *tile)
+                    result: torch.Tensor = self.launcher(args, *tile)
                 execution: str = self.backend if x.is_cuda else "triton_interpreter"
                 self._record(f"{execution}:{path}:{tile[0]}x{tile[1]}")
                 return result

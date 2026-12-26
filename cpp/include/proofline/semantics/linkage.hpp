@@ -6,6 +6,8 @@
 
 namespace proofline::semantics {
 
+class Modules;
+
 using InputTypes = std::map<std::string, ValueType>;
 
 struct LinkRequest {
@@ -17,6 +19,8 @@ struct LinkRequest {
     // receiver path (first.W), or an unambiguous member (W).
     InputTypes members;
     Attributes bindings;
+
+    bool operator==(const LinkRequest&) const = default;
 };
 
 struct FunctionFacts {
@@ -43,6 +47,28 @@ struct CallEdge {
     InputTypes inputs;
     Attributes bindings;
     InputTypes members;
+    // Implicit module invocations in a container have their own event IDs,
+    // distinct from tensor results. The enclosing term supplies the source
+    // address; ordinal indexes the flattened computational sequence.
+    std::optional<Id> origin;
+    std::optional<std::size_t> ordinal;
+    // A runtime-selected child of a container has a reachable body but no
+    // known position, multiplicity, operand shape or guaranteed execution.
+    bool possible{};
+
+    [[nodiscard]] Id
+    source_site() const {
+        return origin.value_or(site);
+    }
+};
+
+// A loop over module slots can invoke a shared definition more often
+// than it owns distinct states. Both counts refer to the same call edge.
+struct Invocation {
+    const CallEdge* edge;
+    const FunctionFacts* summary;
+    std::size_t count, owners;
+    bool exact;
 };
 
 // One body per definition. Per-site bindings live on ordinary call edges,
@@ -60,12 +86,43 @@ struct Linkage {
 // or adding a call-string identity to any semantic value.
 [[nodiscard]] std::map<Id, ValueType>
 edge_types(const FunctionFacts& summary, const CallEdge& edge);
+// The same substitutions apply to projected values, including intermediate
+// slots introduced after linkage. Compute the environment once per edge.
+[[nodiscard]] Attributes edge_bindings(const FunctionFacts& summary, const CallEdge& edge);
+[[nodiscard]] Attributes
+edge_bindings(const FunctionFacts& summary, const CallEdge& edge, const Attributes& parent);
 
 namespace workload {
+// A direct use occurs once, while an iteration over module slots takes the
+// instantiated container length. Conditional calls have no exact count.
+[[nodiscard]] std::optional<std::size_t> multiplicity(
+    const Modules& modules,
+    const Function& caller,
+    const FunctionFacts& summary,
+    const CallEdge& edge
+);
 // Reuse the linker's constructor environment for layers nested in containers.
 [[nodiscard]] std::string substitute(std::string_view text, const Attributes& bindings);
+[[nodiscard]] ValueType specialize(ValueType type, const Attributes& bindings);
 [[nodiscard]] Member
 instantiate(Member field, const Attributes& bindings, const InputTypes& members);
+// The receiver already has its caller's substitutions. Apply its supplied
+// and default arguments, including inherited constructors, even for nested
+// modules without an explicit forward edge.
+[[nodiscard]] FunctionFacts
+bind_module(const Modules& modules, const Member& receiver, const FunctionFacts& caller);
+[[nodiscard]] std::optional<Member> resolve(
+    const Modules& modules,
+    std::string_view owner,
+    std::string_view path,
+    const FunctionFacts& caller
+);
+[[nodiscard]] std::optional<std::vector<Member>> children(
+    const Modules& modules,
+    std::string_view owner,
+    const Member& resolved_group,
+    const FunctionFacts& caller
+);
 } // namespace workload
 
 } // namespace proofline::semantics

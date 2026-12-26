@@ -743,13 +743,14 @@ Flow::define(
             selected = workload::project_selection(
                 function_,
                 facts_,
+                output_,
                 returned_,
                 term,
                 arguments_at_use_,
                 operands_.front()->dense_input_strides,
                 result
             );
-        value = transfer(term, result, operands_, terms_, member);
+        value = transfer(term, result, operands_, terms_, output_, member);
         if (term.op == "argument" && term.attributes.contains("name")) {
             const auto arg = arguments_.find(term.attributes.at("name"));
             if (arg != arguments_.end())

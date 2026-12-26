@@ -38,6 +38,12 @@ in T and mechanical dispatch in the runtime adapter. A data-dependent branch
 belongs to S even if T specializes both arms. A runtime with independently
 managed online policy and rollout state would warrant a fresh boundary review.
 
+For the [native source compiler](physical-planning.md), S exposes both
+invocation effects and tensor computations. T plans physical alternatives
+on the latter, and K supplies implementations. Only the source realization
+adapter receives syntax trees. A producer ID can own multiple source
+occurrences; a container span can own several producers.
+
 ## 2. Problem space: subdomains and supporting knowledge
 
 | Core subdomain | Supporting subdomains | Principal contexts |

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "proofline/semantics/region.hpp"
+#include "proofline/semantics/operators.hpp"
 
 #include <string>
 #include <string_view>
@@ -10,8 +10,11 @@ namespace proofline::transformation::tensor_ir {
 
 struct Block;
 
-enum class Operator { Other, Pointwise, Product, Reduction, Attention };
+using Operator = semantics::OperatorClass;
 [[nodiscard]] Operator classify(std::string_view op);
+// Effects and scalar metadata delimit executable tensor operations.
+// Explicit schedule dependencies remain edges, not tensor operands.
+[[nodiscard]] Operator classify(const semantics::Term& term);
 
 enum class Mapping { Element, Row, Matrix, Attention };
 enum class AddressSpace { Global, Workgroup, Private, Constant };

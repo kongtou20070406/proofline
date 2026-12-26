@@ -4,7 +4,7 @@
 
 namespace proofline::kernels::emission {
 enum class TritonForm { Standard, TiledGemm, PackedGemm, DynamicNorm };
-enum class LaunchMode { Legacy, Direct, Prepared };
+enum class LaunchMode { Legacy, Dispatched, Direct, Prepared };
 
 // K is the logical reduction width of one panel, not the packed row pitch.
 struct FixedProduct {
@@ -34,6 +34,17 @@ struct Addressing {
         return port < ports.size() && !ports[port].shape.empty();
     }
 
+    // A row can span several trailing axes. The map's innermost axis
+    // supplies a default only when neither the op nor a site fixes the row.
+    [[nodiscard]] std::optional<std::size_t>
+    row_width(const KernelProgram& kernel, std::optional<std::size_t> specialized) const {
+        if (const std::optional<std::size_t> suffix = kernel.width())
+            return suffix;
+        if (specialized || !width)
+            return specialized;
+        return width;
+    }
+
     [[nodiscard]] std::string
     offset(std::size_t port, Backend backend, std::string_view linear) const;
     [[nodiscard]] std::string store_offset(Backend backend, std::string_view linear) const;
@@ -41,22 +52,27 @@ struct Addressing {
     matrix(std::size_t port, Backend backend, std::string_view row, std::string_view column) const;
 };
 
-// Pipeline only ordinary GEMMs. A prelude stages its input panels in
-// addition to the product operands, even if they share a packed pointer.
-// With one stage the producer feeds the dot directly and the fixed-tile
-// price counts just the two live panels, independently of prelude arity.
-[[nodiscard]] constexpr std::size_t
-triton_gemm_stages(bool has_prelude) {
-    return has_prelude ? 1 : 3;
-}
-
 [[nodiscard]] std::string scalar(double value);
 [[nodiscard]] bool comparison(Op op);
+
+// A row launch can carry one live scalar after its tensor slots. Keep
+// the cold launcher and the cached callable on the same portable ABI.
+[[nodiscard]] inline std::string
+launch_arguments(std::size_t tensors, bool scalar) {
+    if (!scalar)
+        return "tuple[torch.Tensor, ...]";
+    std::string result = "tuple[";
+    for (std::size_t i = 0; i < tensors; ++i)
+        result += "torch.Tensor, ";
+    return result + "float]";
+}
+
 [[nodiscard]] std::string triton(
     const KernelProgram& kernel,
     const std::string& key,
     TritonForm form = TritonForm::Standard,
-    const KernelProgram* prefix = nullptr
+    const KernelProgram* prefix = nullptr,
+    LaunchMode mode = LaunchMode::Legacy
 );
 [[nodiscard]] std::string cuda(const KernelProgram& kernel, const std::string& key);
 [[nodiscard]] std::string cuda_prelude(bool reductions = true);
@@ -65,10 +81,16 @@ triton_gemm_stages(bool has_prelude) {
 // A fixed output map describes a compact permutation of the logical domain.
 // For dynamic Triton pointwise output order, preserve_output adds a final
 // layout entry for the store and an out_strides tuple for host allocation.
-[[nodiscard]] std::string triton_graph_imports();
+[[nodiscard]] std::string triton_graph_imports(bool direct = false);
+// The interpreter stores BF16 in uint16 arrays and truncates ordinary
+// casts. Keep conversion points explicit, including in multi-output code.
+enum class TritonCast { Load, Round, Store };
+[[nodiscard]] std::string
+triton_cast(const std::string& value, TritonCast cast, std::string_view output = "out");
 [[nodiscard]] std::string
 product_tile(std::span<const LaunchBucket> tiles, const std::string& rows);
-[[nodiscard]] std::string triton_definition(std::string code, bool direct);
+[[nodiscard]] std::string
+triton_definition(std::string code, LaunchMode mode, const std::string& key);
 [[nodiscard]] std::string triton_graph_runtime();
 // A direct site has one implementation. Its grid still depends on the
 // live shape, and Triton specializes pointer types and alignment.
@@ -99,6 +121,7 @@ triton_direct_lookup(const std::string& key, std::size_t inputs, const std::stri
     std::optional<std::size_t> fixed_width = {},
     std::span<const InputMap> addressing = {},
     const InputMap& output = {},
-    FixedProduct product = {}
+    FixedProduct product = {},
+    bool dynamic_epsilon = false
 );
 } // namespace proofline::kernels::emission

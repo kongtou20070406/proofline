@@ -63,6 +63,17 @@ def delta(before: Counts) -> Counts:
     }
 
 
+def balanced_orders(routes: list[str], blocks: int, seed: int) -> list[list[str]]:
+    """Place every treatment at each position once within each random block."""
+    labels: list[str] = routes.copy()
+    rng: np.random.Generator = np.random.default_rng(seed)
+    rows: list[list[str]] = []
+    for _ in range(blocks):
+        rng.shuffle(labels)
+        rows.extend(labels[i:] + labels[:i] for i in range(len(labels)))
+    return rows
+
+
 def ratio(
     reference: list[float], candidate: list[float], draws: np.ndarray
 ) -> dict[str, Any]:

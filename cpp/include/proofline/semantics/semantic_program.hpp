@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace proofline::semantics {
@@ -38,6 +39,8 @@ struct Model {
     std::vector<std::string> bases;
     std::vector<Member> members;
     std::vector<std::string> mro;
+    // Components referenced as values, e.g. a layer class passed to a factory.
+    std::vector<std::string> components;
 };
 
 // A lexical block is a path predicate or loop body, not a statement
@@ -67,6 +70,9 @@ struct Term {
     std::vector<Id> dependencies;
 };
 
+using Definitions = std::unordered_map<Id, const Term*>;
+using SequenceTypes = std::map<Id, std::vector<ValueType>>;
+
 struct Function {
     std::string symbol, owner;
     SourceSpan location;
@@ -75,7 +81,21 @@ struct Function {
     std::vector<Term> terms;
     std::vector<Id> outputs;
     Attributes attributes;
+    // Referenced symbols whose use is not itself a call edge.
+    std::vector<std::string> references;
+    // Linked projection only: output types in execution order for composites
+    // whose custom children use exactly one shared function body each.
+    SequenceTypes sequence_types;
 };
+
+// The declaration owns source locations. The receiver supplies fields and virtual methods.
+[[nodiscard]] const std::string& receiver_type(const Function&);
+[[nodiscard]] std::string_view local_binding(const Function&, Id);
+// A renderer accounting for every local alias can still encounter a closure
+// or reflective read whose lifetime reaches beyond the lexical use set.
+[[nodiscard]] bool local_captured(const Function&, std::string_view binding);
+[[nodiscard]] bool local_escapes(const Function&, std::string_view binding);
+[[nodiscard]] bool local_escapes(const Function&, Id);
 
 struct Program {
     std::vector<Model> models;

@@ -12,7 +12,7 @@ struct Options {
     bool text{}, diagnostics{}, library{};
     std::filesystem::path emit_source, emit_patch, project_root, root, output;
 
-    explicit Options(const py::dict& args);
+    explicit Options(const py::dict& args, const app::Image* image = nullptr);
 };
 
 } // namespace proofline::bindings::source

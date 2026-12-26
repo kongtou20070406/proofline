@@ -1,8 +1,8 @@
 # Frozen weights in source deployment
 
 The [source compiler](source-ir.md) derives tensor recipes in C++ from
-source locations, resolved members and the linked graph. It can publish
-the application before the checkpoint exists. For a project containing a
+linked value and state identities. It can publish the application before
+the checkpoint exists. For a project containing a
 `Stack` such as the [projection example](../tests/source/test_deploy_weights.py):
 
 ```sh
@@ -19,17 +19,47 @@ state dictionary with `strict=True`. The first call under `eval()` and
 The [snapshot code](../cpp/src/transformation/weights.cpp) belongs to the
 generated project; running it requires neither Proofline nor FX.
 
+## From a graph to a deployment
+
+[Planning](../cpp/src/transformation/frozen.cpp) consumes the same computation
+for Python, Model Spec, Runtime Trace and a saved graph. In particular,
+[projection semantics](../cpp/src/semantics/projection.cpp) identify an
+activation, a matrix, its orientation and an optional bias. A module call,
+a keyword-bound functional call and a unit-scaled `addmm` can therefore
+share a plan even when one weight is stored transposed. Each plan owns its
+recipe and refers to values by local IDs. The source tree, model instance
+and accelerator are outside this interface.
+
+At the optimize stage, `optimization.weight_choices` lists the alternatives
+before deployment selection: root and covered operations, input IDs, state
+slots, channel counts, and original and transformed costs when known. A
+[round-trip example](../tests/source/test_frozen_plans.py) removes the source
+and compares two projections across the four front ends. Both outputs escape,
+so each requires independent storage. Returning their concatenation instead
+lets one matrix product supply the entire result.
+
+For Python publication, the emitter binds the selected graph region to the
+author's expressions and statements. It preserves activation evaluation and
+the order of original calls on a multiversion miss. Edits use source locations;
+locations decide *where* to publish, while graph operands, uses and effects
+decide *which* transformation applies.
+
 ## What executes per call?
 
 | Source expression | Derived once | Activation path |
 |---|---|---|
-| [Residual adapter or affine chain](../cpp/src/transformation/weight_merge.cpp) | For `base(x) + s * up(down(x))`, form `W_base + s W_up W_down` and compose the biases. | One linear operation. Transposition and scaling belong to the recipe when the algebra permits. |
-| [Q/K/V or gated projections](../cpp/src/transformation/weight_pack.cpp) | Concatenate output rows and, if any branch has a bias, a complete bias vector. | One wider linear operation. A matching last-axis concatenation consumes its result directly. Internal read-only consumers can use views; returned aliases, incompatible views and mutation boundaries get independent contiguous storage. |
-| [Convolution or linear plus BatchNorm](../cpp/src/transformation/weight_fold.cpp) | With running statistics, multiply output channels by `gamma / sqrt(var + eps)` and transform the bias. Transposed convolutions partition the filter by group first. | Apply the folded filter. Batch statistics still require a reduction, including evaluation with `track_running_stats=False`. |
+| [Residual adapter or affine chain](../cpp/src/transformation/frozen_merge.cpp) | For `base(x) + s * up(down(x))`, form `W_base + s W_up W_down` and compose the biases. | One linear operation. Transposition and scaling belong to the recipe when the algebra permits. |
+| [Q/K/V or gated projections](../cpp/src/transformation/frozen_pack.cpp) | Concatenate output rows and, if any branch has a bias, a complete bias vector. | One wider linear operation. A matching last-axis concatenation consumes its result directly. Internal read-only consumers can use views; returned aliases, incompatible views and mutation boundaries get independent contiguous storage. |
+| [Convolution or linear plus BatchNorm](../cpp/src/transformation/frozen_fold.cpp) | With running statistics, multiply output channels by `gamma / sqrt(var + eps)` and transform the bias. Transposed convolutions partition the filter by group first. | Apply the folded filter. Batch statistics still require a reduction, including evaluation with `track_running_stats=False`. |
+| [Stationary right operand](../cpp/src/transformation/dispatch_codegen.cpp) | Copy the transposed filter into the contiguous orientation selected by the device schedule. | The launch reads the prepared matrix. A multiversion miss runs the original path before touching the snapshot. |
 
 Original parameters and buffers remain the checkpoint authority. A reload
 clears the owning module's derived state. Derivation runs outside autocast;
-the activation operation inherits the caller's precision policy.
+the activation operation inherits the caller's precision policy. With
+[TF32](https://docs.pytorch.org/docs/stable/notes/numerical_accuracy.html#tensorfloat-32-tf32-on-nvidia-ampere-and-later-devices)
+a folded filter is rounded *after* scaling rather than rounding the original
+filter and scaling the activation. Compare outputs at the deployment precision.
+Exact semantics retain the original arithmetic.
 
 ### Choosing the entry contract
 
@@ -95,7 +125,18 @@ over the requested reuse. The per-call work and time are averages when a
 single definition has several linked uses. Its persistent storage sums
 across distinct receivers, including statically sized module lists. An
 unresolved container extent is reported per slot. There is one function
-definition throughout.
+definition throughout. A container invocation specializes its linked slot
+facts with these edge bindings, including outputs of custom child modules.
+Constructor slot order reflects list mutations up to the splat, and preserves
+registration names in ordered dictionaries.
+
+When physical rates are absent, [structural gain](../cpp/src/transformation/structural_gain.hpp)
+compares the same units across standalone and joint alternatives: removed
+launches, with memory traffic breaking close ties. Concatenation counts as a
+launch on the original path; each independent clone counts on the packed
+path. For three branches and three required clones, a wider product would
+increase the launch count from three to four. A forced choice can still
+exercise that layout or a profile can demonstrate a win on a target.
 
 `cost.peak_bytes` estimates **additional steady-state** storage. It includes
 `cost.retained_bytes` (new snapshots), overlapping temporary tensors and

@@ -1,9 +1,10 @@
 #pragma once
 
-#include "proofline/semantics/semantic_program.hpp"
+#include "proofline/semantics/computation.hpp"
 #include "proofline/transformation/edit_policy.hpp"
 #include "proofline/transformation/machine_plan.hpp"
 #include "proofline/transformation/rewrites.hpp"
+#include "proofline/transformation/standard_pattern.hpp"
 #include "proofline/transformation/tensor_launch.hpp"
 
 namespace proofline::transformation::tensor_ir {
@@ -64,6 +65,16 @@ struct Function {
     std::vector<InlineSite> inlines;
     std::vector<machine::Decision> decisions;
     std::vector<rewrites::ProductOrders> product_orders;
+    // The logical instructions record observable calls. The computational
+    // projection exposes their math under the original invocation contract.
+    semantics::Computation computation;
+    std::vector<Block> expanded;
+    std::vector<StandardPattern> patterns;
+
+    [[nodiscard]] const std::vector<Block>&
+    compute_blocks() const {
+        return expanded.empty() ? blocks : expanded;
+    }
 };
 
 struct Module {

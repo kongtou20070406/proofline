@@ -1,411 +1,23 @@
+#include "graph_fusion_source.hpp"
+#include "module_observation.hpp"
+#include "source_syntax.hpp"
 #include "weights.hpp"
 
-#include "proofline/transformation/projections.hpp"
-#include "source_syntax.hpp"
-
 #include <algorithm>
-#include <limits>
-#include <unordered_map>
 
 namespace proofline::transformation::deploy::weights_detail {
 namespace {
-using semantics::Effect;
 using semantics::Function;
 using semantics::Term;
 
-using Terms = std::vector<const Term*>;
+using Captures = std::span<const std::pair<Id, std::string>>;
 
-struct Edges {
-    std::unordered_map<Id, const Term*> terms;
-    std::unordered_map<Id, Terms> users;
-
-    explicit Edges(const Function& function) {
-        for (const Term& term : function.terms) {
-            terms.emplace(term.id, &term);
-            for (Id input : term.inputs)
-                users[input].push_back(&term);
-        }
-    }
-
-    const Term&
-    at(Id id) const {
-        return *terms.at(id);
-    }
-
-    const Terms&
-    uses(Id id) const {
-        static const Terms empty;
-        const auto it = users.find(id);
-        return it == users.end() ? empty : it->second;
-    }
-};
-
-std::string_view
-attribute(const Term& term, std::string_view name) {
-    const auto it = term.attributes.find(name);
-    return it == term.attributes.end() ? std::string_view{} : it->second;
-}
-
-// Normalize Linear(x), F.linear(x, w, b) and x @ w to a shared-input
-// projection in F.linear orientation. Keep each underlying slot, rather
-// than caching a transient transpose view that changes identity every call.
-struct Projection {
-    const Term* term;
-    std::string x, module, weight, bias;
-    bool transpose{}, matrix{};
-};
-
-std::optional<Projection>
-linear(const Context& ctx, const Term& term) {
-    if ((term.target != "torch.nn.Linear.forward"
-         && term.target != "torch.nn.modules.linear.Linear.forward")
-        || (term.op != "call_module" && term.op != "call_method")
-        || term.inputs.size() != 1
-        || term.receiver.empty()
-        || term.attributes.contains("starred")
-        || term.attributes.contains("unbound_operands")
-        || term.attributes.contains("explicit")
-        || term.attributes.contains("binding"))
-        return {};
-    const auto* call = ctx.node(term.location, "Call");
-    const auto inputs = syntax::operands(call, term);
-    if (inputs.size() != 1 || !inputs[0] || inputs[0]->kind != "Name")
-        return {};
-    const Node* callee = call->child("func");
-    // A computed subscript can execute user code or select another module.
-    if (!callee
-        || (callee->kind != "Attribute"
-            && !(callee->kind == "Subscript" && callee->child("slice")->kind == "Constant")))
-        return {};
-    const std::string module(ctx.text(callee->location));
-    return Projection{
-        &term,
-        std::string(ctx.text(inputs[0]->location)),
-        module,
-        module + ".weight",
-        module + ".bias"
-    };
-}
-
-bool
-parameter(const Edges& graph, const Term& value) {
-    if (value.op == "parameter" || attribute(value, "kind") == "buffer")
-        return true;
-    if (value.op != "attribute" || value.inputs.size() != 1)
-        return false;
-    const auto& module = graph.at(value.inputs.front());
-    const auto name = attribute(value, "name");
-    return module.op == "member"
-           && module.target == "torch.nn.Linear"
-           && (name == "weight" || name == "bias");
-}
-
-std::optional<Projection>
-product(const Context& ctx, const Edges& graph, const Term& term) {
-    const bool functional = term.op == "linear";
-    if ((!functional && term.op != "matmul" && term.op != "mm")
-        || (term.inputs.size() != 2 && !(functional && term.inputs.size() == 3))
-        || term.effect != Effect::Pure
-        || term.attributes.contains("unbound_operands")
-        || term.attributes.contains("starred"))
-        return {};
-    const Node* node = ctx.node(term.location);
-    const auto operands = syntax::operands(node, term);
-    if (operands.empty() || !operands[0] || operands[0]->kind != "Name")
-        return {};
-    const Term* weight = &graph.at(term.inputs[1]);
-    bool transpose = !functional;
-    while (weight->inputs.size() == 1
-           && (weight->op == "t"
-               || (weight->op == "view"
-                   && (attribute(*weight, "name") == "T" || attribute(*weight, "name") == "mT")))) {
-        weight = &graph.at(weight->inputs[0]);
-        transpose = !transpose;
-    }
-    if (!parameter(graph, *weight))
-        return {};
-    std::string bias = "None";
-    if (term.inputs.size() == 3) {
-        const auto& b = graph.at(term.inputs[2]);
-        if (parameter(graph, b))
-            bias = ctx.text(b.location);
-        else if (attribute(b, "kind") != "NoneType")
-            return {};
-    }
-    return Projection{
-        &term,
-        std::string(ctx.text(operands[0]->location)),
-        {},
-        std::string(ctx.text(weight->location)),
-        std::move(bias),
-        transpose,
-        term.op == "mm"
-            || term.target.ends_with(".mm")
-            || (node->kind == "Call" && node->child("func")->text("attr") == "mm")
-    };
-}
-
-bool
-metadata_only(const Context& ctx, const Node& node, std::string_view value) {
-    if (node.kind == "Name" && node.text("id") == value) {
-        const Node* parent = ctx.parent(&node);
-        if (!parent || parent->kind != "Attribute")
-            return false;
-        const auto member = parent->text("attr");
-        return member == "shape" || member == "ndim" || member == "dtype" || member == "device";
-    }
-    for (const auto& field : node.fields)
-        for (const auto* child : field.children())
-            if (child && !metadata_only(ctx, *child, value))
-                return false;
-    return true;
-}
-
-// A slice of a packed projection has gaps between rows. Subdividing just
-// the channel axis is a legal view even with those gaps. Flattening across
-// the row boundary requires a real contiguous result.
-bool
-split_features(const Context& ctx, const Edges& graph, const Term& view, Id input) {
-    if (view.inputs.size() < 3)
-        return false;
-    const auto& first = graph.at(view.inputs[1]);
-    if (first.op != "getitem" || first.inputs.empty())
-        return false;
-    const auto& shape = graph.at(first.inputs.front());
-    if (shape.op != "shape" || shape.inputs != std::vector<Id>{input})
-        return false;
-    const auto* node = ctx.node(shape.location);
-    const auto* unpack = node ? ctx.parent(node) : nullptr;
-    if (!unpack || unpack->kind != "Assign" || unpack->children("targets").size() != 1)
-        return false;
-    const auto names = unpack->children("targets").front()->children("elts");
-    if (names.size() < 2 || view.inputs.size() <= names.size())
-        return false;
-    for (std::size_t i = 0; i + 1 < names.size(); ++i) {
-        const Term& axis = graph.at(view.inputs[i + 1]);
-        if (names[i]->kind != "Name"
-            || axis.op != "getitem"
-            || axis.inputs.empty()
-            || axis.inputs.front() != shape.id
-            || attribute(axis, "index") != std::to_string(i))
-            return false;
-    }
-    return names.back()->kind == "Name";
-}
-
-// Track only observations of the split's storage. A returned alias from a
-// private helper continues at its call; an alias returned by the owning
-// forward is observable and receives independent, contiguous storage.
-enum class Exposure { Local, Returned, Observed };
-
-class Storage {
-public:
-    explicit Storage(const Context& context)
-        : ctx_(context) {}
-
-    const Edges&
-    graph(const Function& f) {
-        return graphs_.try_emplace(&f, f).first->second;
-    }
-
-    Exposure
-    trace(const Function& function, Id id, Id root) {
-        const Edges& edges = graph(function);
-        const Term& term = edges.at(id);
-        const auto [it, fresh] = memo_.try_emplace(&term, Exposure::Observed);
-        if (!fresh)
-            return it->second;
-        auto& summary = it->second;
-        auto exposure = Exposure::Local;
-        for (const Term* user : edges.uses(id)) {
-            exposure = std::max(exposure, use(function, edges, term, *user, root));
-            if (exposure == Exposure::Observed)
-                break;
-        }
-        return summary = exposure;
-    }
-
-private:
-    const Context& ctx_;
-    std::unordered_map<const Function*, Edges> graphs_;
-    std::unordered_map<const Term*, Exposure> memo_;
-
-    Exposure
-    use(const Function& function, const Edges& edges, const Term& term, const Term& user, Id root) {
-        if (user.op == "return")
-            return Exposure::Returned;
-        if (user.op == "call") {
-            const auto* callee = ctx_.function(user.target);
-            if (!callee
-                || user.attributes.contains("keywords")
-                || !callee->owner.empty()
-                || callee->attributes.contains("decorated"))
-                return Exposure::Observed;
-            const Function& helper = *callee;
-            Exposure result = Exposure::Local;
-            for (std::size_t i = 0; i < user.inputs.size(); ++i) {
-                if (user.inputs[i] != term.id)
-                    continue;
-                if (i >= helper.parameters.size()
-                    || i >= helper.terms.size()
-                    || helper.terms[i].op != "argument")
-                    return Exposure::Observed;
-                const Id argument = helper.terms[i].id;
-                result = std::max(result, trace(helper, argument, argument));
-            }
-            return result == Exposure::Returned ? trace(function, user.id, root) : result;
-        }
-        if (user.op == "opaque"
-            && term.op == "argument"
-            && (attribute(user, "syntax") == "Assert" || attribute(user, "syntax") == "ListComp")) {
-            const auto* syntax = ctx_.node(user.location);
-            if (syntax && metadata_only(ctx_, *syntax, attribute(term, "name")))
-                return Exposure::Local;
-        }
-        if (user.effect != Effect::Pure && user.op != "scaled_dot_product_attention")
-            return Exposure::Observed;
-        if (!user.writes.empty())
-            return Exposure::Observed;
-        // A shape query tolerates row gaps. A stride observation or an
-        // explicitly addressed view can see the neighboring projection.
-        if (user.op == "stride"
-            || user.op == "is_contiguous"
-            || user.op == "as_strided"
-            || user.op == "view_as"
-            || user.op == "view_as_complex")
-            return Exposure::Observed;
-        if (user.op == "view"
-            && !user.attributes.contains("name")
-            && !split_features(ctx_, edges, user, root))
-            return Exposure::Observed;
-        if (user.op == "tuple" || user.op == "list") {
-            // A tuple destructuring uses one getitem per slot. Observing
-            // one result should not force copies of all its siblings.
-            auto result = Exposure::Local;
-            for (const Term* next : edges.uses(user.id)) {
-                if (next->op != "getitem" || !next->attributes.contains("index"))
-                    return trace(function, user.id, root);
-                const auto index = attribute(*next, "index");
-                std::size_t position{};
-                const auto end = index.data() + index.size();
-                const auto [p, ec] = std::from_chars(index.data(), end, position);
-                if (ec != std::errc{} || p != end || position >= user.inputs.size())
-                    return trace(function, user.id, root);
-                if (user.inputs[position] == term.id)
-                    result = std::max(result, trace(function, next->id, root));
-            }
-            return result;
-        }
-        if (user.op == "phi" || user.alias == term.id)
-            return trace(function, user.id, root);
-        return Exposure::Local;
-    }
-};
-
-bool
-biased(const Context& ctx, const Function& f, const Projection& p) {
-    if (p.module.empty())
-        return p.bias != "None";
-    const auto* member = ctx.member(f.owner, attribute(*p.term, "member"));
-    return !member
-           || !member->attributes.contains("bias")
-           || member->attributes.at("bias") != "False";
-}
-
-// Compare the producer region with one GEMM plus just the escaping copies.
-// The pack remains resident; only its concatenation runs once per receiver.
-void
-cost(
-    const Context& ctx,
-    const Function& f,
-    Family& family,
-    const Term& input,
-    const std::vector<Projection>& calls,
-    const std::vector<std::size_t>& copies,
-    bool concatenated = false,
-    double* output_bytes = nullptr
-) {
-    if (!ctx.target)
-        return;
-    const auto& target = *ctx.target;
-    const bool bias =
-        std::ranges::any_of(calls, [&](const Projection& p) { return biased(ctx, f, p); });
-    const auto transfer = [&](double elements) {
-        return machine::estimate(
-            target,
-            {.bytes = 2 * elements * target.element_bytes, .launches = 1}
-        );
-    };
-    double output = 0.;
-    const auto estimate = [&](const Actuals& actuals) -> std::optional<Estimate> {
-        const auto activation = matrix(input, actuals);
-        if (!activation)
-            return {};
-        const auto [m, k] = *activation;
-        machine::Cost baseline{};
-        double transient = 0., copied = 0.;
-        std::size_t width = 0;
-        std::vector<std::size_t> sizes;
-        for (const auto& projection : calls) {
-            const auto y = matrix(*projection.term, actuals);
-            if (!y || y->rows != m || width > std::numeric_limits<std::size_t>::max() - y->cols)
-                return {};
-            width += y->cols;
-            sizes.push_back(y->cols);
-            const auto product = machine::gemm(target, m, k, y->cols);
-            baseline = machine::sequence(baseline, product);
-            const double live = concatenated ? double(m) * width * target.element_bytes : 0.;
-            transient = std::max(transient, live + product.peak_bytes.value_or(0.));
-        }
-        output = std::max(output, double(m) * width * target.element_bytes);
-        if (concatenated)
-            baseline = machine::sequence(baseline, transfer(double(m) * width));
-        baseline.peak_bytes = transient;
-
-        auto packed = machine::gemm(target, m, k, width);
-        const double workspace = packed.peak_bytes.value_or(0.);
-        for (const std::size_t i : copies) {
-            const double elements = double(m) * sizes[i];
-            packed = machine::sequence(packed, transfer(elements));
-            copied += elements * target.element_bytes;
-        }
-        packed.setup_us = transfer(double(k) * width).us;
-        if (bias)
-            packed.setup_us += transfer(width).us;
-        packed.retained_bytes = (double(k) + bias) * width * target.element_bytes;
-        packed.peak_bytes = packed.retained_bytes + std::max(workspace, copied);
-        return Estimate{baseline, packed};
-    };
-    auto& candidate = family.alternatives.front();
-    if (const auto sample = per_invocation(ctx, f.symbol, candidate, estimate)) {
-        family.original = sample->baseline;
-        candidate.cost = sample->cached;
-        if (output_bytes)
-            *output_bytes = output;
-    }
-}
-
-// A channel-wise cat already asks for the packed representation. Preserve
-// the matrix directly instead of splitting it into views and copying back.
-const Term*
-concatenation(const Edges& graph, const Term& first, const Node* tuple) {
-    if (!tuple || graph.uses(first.id).size() != 1)
-        return nullptr;
-    const auto& aggregate = *graph.uses(first.id).front();
-    const auto& uses = graph.uses(aggregate.id);
-    if (aggregate.location != tuple->location || uses.size() != 1)
-        return nullptr;
-    const Term& cat = *uses.front();
-    if (cat.op != "cat"
-        || cat.effect != Effect::Pure
-        || cat.inputs.size() != 2
-        || cat.inputs.front() != aggregate.id)
-        return nullptr;
-    const auto& axis = graph.at(cat.inputs.back());
-    if (axis.op != "neg" || axis.inputs.size() != 1)
-        return nullptr;
-    const auto& one = graph.at(axis.inputs.front());
-    return one.op == "constant" && attribute(one, "value") == "1" ? &cat : nullptr;
+const std::string&
+captured(Captures captures, Id id, const std::string& fallback) {
+    for (const auto& [key, name] : captures)
+        if (key == id)
+            return name;
+    return fallback;
 }
 
 // The output layout, transpose pattern and escaping slices are properties
@@ -414,21 +26,38 @@ concatenation(const Edges& graph, const Term& first, const Node* tuple) {
 std::string
 request(
     const Context& ctx,
-    const Function& f,
-    std::span<const Projection> calls,
+    const Body& body,
+    std::span<const ProjectionUse> calls,
+    std::string_view input,
     Alternative& plan,
     bool joined,
     const std::vector<std::size_t>& copies,
-    Entry entry = Entry::Local
+    Entry entry = Entry::Local,
+    Captures receivers = {},
+    std::optional<std::size_t> rank = {}
 ) {
     const bool fixed = ctx.settings.dispatch == Dispatch::Static;
     const auto& first = calls.front();
-    const auto& owner = f.parameters.front();
+    const auto& owner = body.function.parameters.front();
     const auto site = first.term->location;
     const auto key = "pack_" + std::to_string(site.begin);
     const auto name = "@P@" + key;
     std::string params, actuals, layers, type_checks, tensors, weights, biases;
-    bool explicit_tensors = false, matrix = false, has_bias = false;
+    bool explicit_tensors = false, has_bias = false;
+    // A standalone pack executes at its first projection. Later aliases
+    // may not be bound yet. Address their declared slot on the owner;
+    // joint cuts and private alias relocation supply captured receivers.
+    const auto address = [&](Id id, const auto& value) {
+        const auto& lexical = value.receiver;
+        if (entry == Entry::Local
+            && !value.member.empty()
+            && !value.member.contains("[*]")
+            && !lexical.starts_with(owner + ".")) {
+            const auto stable = owner + "." + value.member;
+            return captured(receivers, id, stable);
+        }
+        return captured(receivers, id, lexical);
+    };
     for (std::size_t i = 0; i < calls.size(); ++i) {
         const auto& item = calls[i];
         const auto n = std::to_string(i);
@@ -446,14 +75,31 @@ request(
             return param;
         };
         std::string weight, bias;
-        if (item.module.empty()) {
+        const semantics::StateRead& read = *body.computation.state(item.ports.weight);
+        if (!read.implicit) {
             explicit_tensors = true;
-            weight = bind(item.weight, "w" + n);
-            bias = bind(item.bias, "b" + n);
+            weight = bind(address(read.id, read), "w" + n);
+            bias = item.ports.bias
+                       ? bind(
+                             address(*item.ports.bias, *body.computation.state(*item.ports.bias)),
+                             "b" + n
+                         )
+                       : "None";
+            // A disabled module bias can still be passed explicitly as
+            // None. Keep it as a live operand in a reusable snapshot.
+            if (!fixed && !item.ports.bias) {
+                for (Id id : item.term->inputs)
+                    if (const auto* state = body.computation.state(id); state && state->absent)
+                        bias = bind(address(id, *state), "b" + n);
+            }
         } else {
-            const auto layer = bind(item.module, "layer" + n);
+            const auto& module = *body.computation.step(item.term->id);
+            const auto layer = bind(address(item.term->id, module), "layer" + n);
             layers += ", " + layer;
-            type_checks += "\n            or type(" + layer + ") is not @P@torch.nn.Linear";
+            type_checks +=
+                module.attributes.contains("implementation")
+                    ? "\n            or not (" + inherited_module(layer, "@P@torch.nn.Linear") + ")"
+                    : "\n            or type(" + layer + ") is not @P@torch.nn.Linear";
             weight = layer + ".weight";
             bias = layer + ".bias";
         }
@@ -466,10 +112,11 @@ request(
             weights += ", ";
             biases += ", ";
         }
-        weights += weight + (item.transpose ? ".t()" : "");
+        weights += weight + (item.ports.transpose ? ".t()" : "");
         biases += bias;
-        matrix |= item.matrix;
-        has_bias |= !fixed || biased(ctx, f, item);
+        if (item.ports.matrix_only)
+            rank = 2;
+        has_bias |= !fixed || item.ports.bias.has_value();
     }
     const auto build = name + "_build";
     std::string code = "def "
@@ -507,13 +154,12 @@ request(
                     + layers
                     + ")"
                     + type_checks
+                    + (rank ? "\n            or x.ndim != " + std::to_string(*rank) : "")
                     + "):\n        return None\n";
         }
         code += "    tensors = (" + tensors + ")\n";
-        if (explicit_tensors) {
+        if (explicit_tensors && entry == Entry::Local) {
             code += "    if (";
-            if (matrix)
-                code += "x.ndim != 2 or ";
             code += "any(w.ndim != 2 for w in tensors[::2])\n"
                     "            or any(b is not None and b.ndim != 1 for b in tensors[1::2])):\n"
                     "        return None\n";
@@ -528,6 +174,10 @@ request(
                   "    packed = @P@torch.nn.functional.linear(x, weight, bias)\n";
         if (copies.empty()) {
             code += "    return packed.split(widths, dim=-1)\n";
+        } else if (copies.size() == calls.size()) {
+            // Return independent, compact tensors. The functional API
+            // allocates them, unlike split's views into the packed result.
+            code += "    return @P@torch.split_with_sizes_copy(packed, widths, dim=-1)\n";
         } else {
             code += "    parts = packed.split(widths, dim=-1)\n    return (\n";
             for (std::size_t i = 0; i < calls.size(); ++i) {
@@ -540,31 +190,26 @@ request(
         }
     }
     plan.helpers.push_back({site.file, "weights." + key, code});
-    return name + "(" + owner + ", " + first.x + actuals + ")";
+    return name + "(" + owner + ", " + std::string(input) + actuals + ")";
 }
 
-void
-offer(
-    const Context& ctx,
-    Storage& storage,
-    const Function& f,
-    const std::vector<Projection>& calls,
-    Families& out
-) {
-    if (!rewrites::pack(calls.size(), ctx.policy).apply)
-        return;
+} // namespace
+
+std::optional<Family>
+bind(const Context& ctx, const Body& graph, const frozen::Plan& choice, const frozen::Pack& pack) {
+    const Function& f = graph.function;
+    std::vector<ProjectionUse> calls;
+    for (std::size_t i = 0; i < pack.branches.size(); ++i)
+        calls.push_back({&graph.at(choice.origins[i]), pack.branches[i]});
     const auto& first = *calls.front().term;
-    const Id root = first.inputs.front();
+    const Id root = choice.inputs.front();
+    const auto& copies = pack.copies;
+    Family family = weights_detail::family(choice, first.location);
+    Alternative& plan = family.alternatives.front();
     const auto* call = ctx.node(first.location);
     const Node* tuple = ctx.parent(call);
-    std::vector<std::size_t> copies;
-    Family family{"pack_projections", f.symbol, first.location};
     for (std::size_t i = 0; i < calls.size(); ++i) {
         const Term& item = *calls[i].term;
-        family.origins.push_back(item.id);
-        if (storage.trace(f, item.id, root) != Exposure::Local) {
-            copies.push_back(i);
-        }
         if (tuple
             && ((tuple->kind != "Tuple" && tuple->kind != "List")
                 || tuple->children("elts").size() != calls.size()
@@ -572,26 +217,83 @@ offer(
             tuple = nullptr;
     }
     const auto slot = std::to_string(first.location.begin);
-    const Edges& graph = storage.graph(f);
-    const Term* cat = concatenation(graph, first, tuple);
+    const Term* cat = pack.joined ? &graph.at(choice.root) : nullptr;
+    const auto port = std::ranges::find(first.inputs, root);
+    if (port == first.inputs.end())
+        return {};
+    std::string input(syntax::local_operand(ctx, first, port - first.inputs.begin()));
+    std::optional<graph_fusion::BoundRegion> binding;
+    std::vector<std::pair<Id, std::string>> receivers;
+    if (cat && (!tuple || !syntax::contains(cat->location, tuple->location))) {
+        // The channel-wise cat may use private intermediate names. Consume
+        // their definitions as a single cut only if the projection can
+        // account for every occurrence and preserve evaluation order.
+        if (const auto* tensor = ctx.tensor_function(f.symbol)) {
+            const graph_fusion::Source source(ctx, f, *tensor);
+            graph_fusion::Invocation cut{cat->id, family.origins, {root}, {}};
+            cut.members.push_back(graph.uses(first.id).front()->id);
+            for (const ProjectionUse& item : calls) {
+                if (const auto* module = graph.computation.call(item.term->id);
+                    module
+                    && (module->receiver.find_first_of(".[(") == std::string::npos
+                        || source.capture_receiver(item.term->id, cat->id))) {
+                    cut.receivers.emplace_back(
+                        item.term->id,
+                        ctx.prefix(cat->location.file)
+                            + "pack_slot_"
+                            + std::to_string(item.term->id)
+                    );
+                }
+                for (Id id : item.term->inputs)
+                    if (const auto* port = graph.computation.state(id); port && port->absent) {
+                        cut.members.push_back(id);
+                        cut.transparent.push_back(id);
+                    }
+                for (Id state : {item.ports.weight, item.ports.bias.value_or(-1)}) {
+                    if (state < 0 || !graph.terms.contains(state))
+                        continue;
+                    cut.members.push_back(state);
+                    cut.transparent.push_back(state);
+                }
+            }
+            binding = source.bind(cut, {&cat->id, 1});
+            receivers = std::move(cut.receivers);
+        }
+        if (binding)
+            input = binding->arguments.front();
+        else
+            return {};
+    }
+    if (input.empty())
+        return {};
     const std::string local = "@P@parts_" + slot;
-    Alternative plan;
-    plan.name = cat ? "packed_result" : copies.empty() ? "split_views" : "split_materialized";
-    plan.gain = 3. * static_cast<double>(calls.size() - 1);
-    plan.reason = std::to_string(calls.size())
-                  + " shared-input projections; "
-                  + (cat ? "consume the packed channel axis directly"
-                         : std::to_string(copies.size()) + " independently materialized outputs");
-    const auto expression = request(ctx, f, calls, plan, cat != nullptr, copies);
+    const auto guards = wrapper_guards(ctx, graph, choice, receivers);
+    if (!guards)
+        return {};
+    auto expression = request(
+        ctx,
+        graph,
+        calls,
+        input,
+        plan,
+        cat != nullptr,
+        copies,
+        Entry::Local,
+        receivers,
+        pack.rank
+    );
+    if (!guards->empty())
+        expression = "(" + expression + " if " + *guards + " else None)";
+    if (binding) {
+        plan.edits = std::move(binding->edits);
+        plan.absorbed_calls = std::move(binding->absorbed_calls);
+    }
     const bool fixed = ctx.settings.dispatch == Dispatch::Static;
     if (fixed && (cat || (tuple && tuple->kind == "Tuple"))) {
         family.anchor = cat ? cat->location : tuple->location;
-        if (cat)
-            family.origins.push_back(cat->id);
         plan.edits.push_back({family.anchor, expression});
     } else if (cat) {
         family.anchor = cat->location;
-        family.origins.push_back(cat->id);
         const auto indent = ctx.indent(cat->location);
         plan.edits.push_back(
             {cat->location,
@@ -604,7 +306,7 @@ offer(
                  + ") is not None\n"
                  + indent
                  + "    else "
-                 + std::string(ctx.text(cat->location))
+                 + (binding ? binding->references.front() : std::string(ctx.text(cat->location)))
                  + ")"}
         );
     } else if (tuple && tuple->kind == "Tuple") {
@@ -657,12 +359,12 @@ offer(
             );
         }
     }
-    family.alternatives.push_back(std::move(plan));
-    cost(ctx, f, family, graph.at(root), calls, copies, cat != nullptr);
-    out.push_back(std::move(family));
+    if (binding && !binding->bindings.empty()) {
+        auto& replacement = plan.edits.back().replacement;
+        replacement = graph_fusion::capture_expression(binding->bindings, std::move(replacement));
+    }
+    return family;
 }
-
-} // namespace
 
 std::optional<std::string>
 packed_result(
@@ -670,84 +372,97 @@ packed_result(
     const Function& f,
     std::span<const Term* const> calls,
     std::vector<Helper>& helpers,
-    Family* projection_cost,
-    const Term* shared_input,
-    double* output_bytes
+    std::string_view input,
+    std::vector<std::string>* requirements,
+    Captures receivers
 ) {
     if (!ctx.settings.frozen
         || f.parameters.empty()
         || calls.empty()
         || !rewrites::pack(calls.size(), ctx.policy).apply)
         return {};
-    std::vector<Projection> projections;
-    for (const auto* op : calls) {
-        auto item = linear(ctx, *op);
-        if (!item || op->inputs != calls.front()->inputs || op->block != calls.front()->block)
+    const Body body(ctx, f);
+    std::vector<ProjectionUse> projections;
+    projections.reserve(calls.size());
+    for (const Term* op : calls) {
+        const auto ports = semantics::state_projection(*op, body.computation, body.terms);
+        if (!ports
+            || (!projections.empty() && ports->input != projections.front().ports.input)
+            || op->block != calls.front()->block)
             return {};
-        projections.push_back(std::move(*item));
+        projections.push_back({op, *ports});
     }
-    if (projection_cost) {
-        *projection_cost = {};
-        projection_cost->symbol = f.symbol;
-        projection_cost->alternatives.emplace_back();
-        if (!shared_input) {
-            const auto input = std::ranges::find(f.terms, calls.front()->inputs.front(), &Term::id);
-            if (input != f.terms.end())
-                shared_input = &*input;
+    if (input.empty()) {
+        const auto& operands = calls.front()->inputs;
+        const auto it = std::ranges::find(operands, projections.front().ports.input);
+        if (it == operands.end())
+            return {};
+        input = syntax::local_operand(ctx, *calls.front(), it - operands.begin());
+    }
+    if (input.empty())
+        return {};
+    if (requirements && ctx.settings.dispatch != Dispatch::Static) {
+        std::string expected;
+        bool matrix = false;
+        for (const auto& use : projections) {
+            const auto& ports = use.ports;
+            const auto& weight = *body.computation.state(ports.weight);
+            const auto* module = body.computation.step(use.term->id);
+            const std::string w =
+                module ? captured(receivers, use.term->id, module->receiver) + ".weight"
+                       : captured(receivers, weight.id, weight.receiver);
+            const std::string width = w + (ports.transpose ? ".shape[1]" : ".shape[0]");
+            if (!weight.implicit) {
+                requirements->push_back(w + ".ndim == 2");
+                for (Id id : use.term->inputs)
+                    if (const auto* state = body.computation.state(id); state && state->absent)
+                        requirements->push_back(
+                            captured(receivers, id, state->receiver) + " is None"
+                        );
+                if (ports.bias) {
+                    const auto& b = captured(
+                        receivers,
+                        *ports.bias,
+                        body.computation.state(*ports.bias)->receiver
+                    );
+                    requirements->push_back(
+                        "("
+                        + b
+                        + " is None or ("
+                        + b
+                        + ".ndim == 1 and "
+                        + b
+                        + ".shape[0] == "
+                        + width
+                        + "))"
+                    );
+                }
+            }
+            matrix |= ports.matrix_only;
+            if (expected.empty())
+                expected = width;
+            else
+                requirements->push_back(width + " == " + expected);
+            requirements->push_back(
+                w
+                + (ports.transpose ? ".shape[0]" : ".shape[1]")
+                + " == "
+                + std::string(input)
+                + ".shape[-1]"
+            );
         }
-        if (shared_input)
-            cost(ctx, f, *projection_cost, *shared_input, projections, {}, false, output_bytes);
+        if (matrix)
+            requirements->push_back(std::string(input) + ".ndim == 2");
     }
     Alternative binding;
     const auto site = calls.front()->location;
-    binding.edits.push_back({site, request(ctx, f, projections, binding, true, {}, Entry::Joint)});
+    binding.edits.push_back(
+        {site, request(ctx, body, projections, input, binding, true, {}, Entry::Joint, receivers)}
+    );
     instantiate(ctx, binding, Entry::Joint);
     for (auto& helper : binding.helpers)
         helpers.push_back(std::move(helper));
     return std::move(binding.edits.front().replacement);
-}
-
-void
-pack(const Context& ctx, Families& out) {
-    Storage storage(ctx);
-    std::unordered_map<std::string_view, const Function*> linked;
-    for (const auto& f : ctx.linked.program.functions)
-        linked.emplace(f.symbol, &f);
-    for (const auto& original : ctx.program.functions) {
-        if (original.owner.empty()
-            || original.parameters.empty()
-            || !ctx.reachable(original.symbol))
-            continue;
-        const auto bound = linked.find(original.symbol);
-        const Function& f = bound == linked.end() ? original : *bound->second;
-        ProjectionGroups<Projection> groups;
-        std::uint64_t epoch = 0;
-        Id scope = -1;
-        for (const Term& term : f.terms) {
-            // Sibling arms never execute together. A resumed parent is a
-            // new island, even if the child ended with a pure operation.
-            if (scope != term.block) {
-                ++epoch;
-                scope = term.block;
-            }
-            auto item = linear(ctx, term);
-            if (!item && (term.op == "linear" || term.op == "matmul" || term.op == "mm"))
-                item = product(ctx, storage.graph(f), term);
-            if (item)
-                groups.append(
-                    {term.inputs.front(), {}, 1, LinearProjection{1, 0}, epoch, 0},
-                    std::move(*item)
-                );
-            else if (
-                !term.writes.empty()
-                || (term.effect != Effect::Pure
-                    && !(term.op == "attribute" && parameter(storage.graph(f), term)))
-            )
-                ++epoch;
-        }
-        for (const auto& calls : groups.groups())
-            offer(ctx, storage, f, calls, out);
-    }
 }
 
 } // namespace proofline::transformation::deploy::weights_detail

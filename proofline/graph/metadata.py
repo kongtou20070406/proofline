@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Sequence, TypeAlias
 
 import torch
@@ -106,7 +107,62 @@ def _extract_layout_attrs(
     return out
 
 
-def annotate(trace: _DAGTraceMeter, call: Packet, node_attrs: dict[str, Any]) -> None:
+@lru_cache(maxsize=256)
+def _formals(target: Any) -> tuple[tuple[str, str | None], ...]:
+    """Keep scalar argument identity even when the DAG contains tensor edges only."""
+    schema: Any = getattr(target, "_schema", None)
+    if schema is None or not schema.name.startswith("aten::"):
+        return ()
+    return tuple(
+        (arg.name, arg.default_value if isinstance(arg.default_value, str) else None)
+        for arg in schema.arguments
+    )
+
+
+def _record_options(target: Any, call: Packet, node_attrs: dict[str, Any]) -> None:
+    # ATen's schema supplies the *dispatched* overload's names. Preserve
+    # explicit scalars and dimensions; materializing symbolic tensors or
+    # reading their values would change the observed execution.
+    formals: tuple[tuple[str, str | None], ...] = _formals(target)
+    if not formals:
+        return
+    node_attrs["overload_name"] = str(target)
+    roles: list[str] = []
+    for i, (key, default) in enumerate(formals):
+        value: Any = (
+            call.args[i] if i < len(call.args) else call.kwargs.get(key, default)
+        )
+        if type(value) in (str, bool, int, float):
+            node_attrs.setdefault(key, value)
+        elif isinstance(value, (tuple, list)) and all(type(v) is int for v in value):
+            node_attrs.setdefault(key, tuple(value))
+        elif i < len(call.args) and isinstance(value, torch.Tensor):
+            roles.append(key)
+    roles.extend(
+        key for key, value in call.kwargs.items() if isinstance(value, torch.Tensor)
+    )
+    if len(roles) == len(call.inputs):
+        node_attrs["operand_roles"] = tuple(roles)
+        if len(roles) > len(node_attrs.get("in_shapes", ())):
+            node_attrs["in_shapes"] = tuple(
+                tuple(int(d) for d in tensor.shape) for tensor in call.inputs
+            )
+    if len(call.outputs) > 1:
+        # A trace is not a tuple of tensor-returning calls. Distinct slots
+        # of the same producer can have the same shape but different storage.
+        node_attrs["output_root_ids"] = tuple(id(t) for t in call.outputs)
+    if call.outputs:
+        node_attrs["out_dtype"] = str(call.outputs[0].dtype).removeprefix("torch.")
+
+
+def annotate(
+    trace: _DAGTraceMeter,
+    call: Packet,
+    node_attrs: dict[str, Any],
+    target: Any = None,
+) -> None:
+    if target is not None:
+        _record_options(target, call, node_attrs)
     short: str = call.short
     args: tuple[Any, ...] = call.args
     kwargs: dict[str, Any] = call.kwargs

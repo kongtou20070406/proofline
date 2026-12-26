@@ -144,3 +144,50 @@ class Pairs(nn.Module):
         x: Tensor = torch.randn(2, 4, 10, 8)
         last: Tensor = nn.functional.scaled_dot_product_attention(x, x, x)[..., -2:, :]
         torch.testing.assert_close(model(x), last.transpose(1, 2).reshape(2, 1, 64))
+
+
+@pytest.mark.parametrize(
+    "reorder",
+    [
+        "torch.permute(dims=(0, 2, 1, 3), input=y)",
+        "torch.movedim(destination=2, input=y, source=1)",
+        "y.transpose(1,2)",
+    ],
+)
+def test_head_merge_uses_the_shape_at_the_actual_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reorder: str
+) -> None:
+    attend: Any = nn.functional.scaled_dot_product_attention
+    queries: list[int] = []
+
+    def recorded(q: Tensor, k: Tensor, v: Tensor, **options: Any) -> Tensor:
+        queries.append(q.size(-2))
+        return attend(q, k, v, **options)
+
+    monkeypatch.setattr(nn.functional, "scaled_dot_product_attention", recorded)
+    model: nn.Module = _publish(
+        tmp_path,
+        "Merge",
+        f"""import torch
+from torch import nn
+class Merge(nn.Module):
+    def forward(self, x):
+        batch, heads, length, width = x.shape
+        shape = (batch, length, heads * width)
+        y = nn.functional.scaled_dot_product_attention(x, x, x, is_causal=True)
+        z = {reorder}
+        merged = torch.reshape(shape=shape, input=z)
+        return merged[..., -2:, :], shape
+""",
+        {"x": [2, 3, 11, 4]},
+    )
+    with torch.inference_mode():
+        for length in (11, 7):
+            x: Tensor = torch.randn(2, 3, length, 4)
+            actual, saved_shape = model(x)
+            expected: Tensor = attend(x, x, x, is_causal=True)
+            torch.testing.assert_close(
+                actual, expected.transpose(1, 2).reshape(2, length, 12)[:, -2:]
+            )
+            assert tuple(saved_shape) == (2, length, 12)
+    assert queries == [2, 2]

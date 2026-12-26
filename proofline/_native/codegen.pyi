@@ -11,6 +11,7 @@ class KernelSpec:
         semantics: str,
         ops: Sequence[str],
         constants: Sequence[float] = (),
+        normalized_shape: Sequence[int] = (),
     ) -> None: ...
     @property
     def family(self) -> str: ...
@@ -24,6 +25,8 @@ class KernelSpec:
     def ops(self) -> list[str]: ...
     @property
     def constants(self) -> list[float]: ...
+    @property
+    def normalized_shape(self) -> list[int]: ...
 
 class Guard:
     @property

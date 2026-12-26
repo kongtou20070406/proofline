@@ -1,5 +1,7 @@
 #include "dispatch_regions.hpp"
+#include "deferred_receiver.hpp"
 #include "dispatch_codegen.hpp"
+#include "dispatch_specialization.hpp"
 #include "source_syntax.hpp"
 
 #include <algorithm>
@@ -11,6 +13,8 @@
 namespace proofline::transformation::deploy::detail {
 namespace {
 using graph_fusion::DeviceSite;
+namespace deferred_receiver = graph_fusion::deferred_receiver;
+using graph_fusion::guarded_hit;
 using graph_fusion::join;
 
 struct Installed {
@@ -19,15 +23,42 @@ struct Installed {
     Alternative* owner;
     TextEdit* edit; // Null for a call already composed inside a captured operand.
     bool phased{};
+
+    [[nodiscard]] bool
+    editable() const {
+        // The binder already isolated observable expressions. Ordinary
+        // input ports now name locals, captures, or guarded state slots.
+        return edit && !site->captured;
+    }
 };
 
 using Sites = std::span<const Installed>;
+
+// A preceding hook can replace a later receiver. Read it on the hot path
+// only after preceding calls have proved unobservable. On a miss, the
+// reference must perform any skipped read at its original statement.
+std::string
+reference(const DeviceSite& site, const DeviceSite& first) {
+    if (&site == &first || !site.deferred)
+        return site.reference;
+    const auto& [name, value] = site.bindings.front();
+    const auto read = deferred_receiver::reference(site, name, value);
+    return "((" + name + " := " + read + "), " + site.reference + ")[1]";
+}
 
 const Node*
 statement(const Context& ctx, const Node* value) {
     while (value && value->kind == "Tuple")
         value = ctx.parent(value);
-    return value && (value->kind == "Assign" || value->kind == "Return") ? value : nullptr;
+    return value && (value->kind == "Return" || syntax::assigned(value)) ? value : nullptr;
+}
+
+std::string
+assignment_target(const Context& ctx, const Node& assignment, const Node& target) {
+    std::string lhs(ctx.text(target.location));
+    if (const Node* annotation = assignment.child("annotation"))
+        lhs += ": " + syntax::expression(ctx, annotation);
+    return lhs;
 }
 
 const Node*
@@ -52,13 +83,13 @@ struct Statement {
     bool tuple{};
 
     [[nodiscard]] std::string
-    render(std::string_view results, std::size_t offset) const {
+    render(std::string_view results, std::size_t offset, const DeviceSite& initial) const {
         std::vector<std::string> values;
         for (const auto& item : sites) {
             const DeviceSite& site = *item.site;
             values.push_back(
                 results.empty()
-                    ? site.original()
+                    ? site.assignment + reference(site, initial)
                     : site.fast(std::string(results) + "[" + std::to_string(offset++) + "]")
             );
         }
@@ -67,28 +98,10 @@ struct Statement {
     }
 };
 
-bool
-plain(const Installed& item) {
-    // A dotted read may invoke a descriptor. It can participate in a
-    // standalone launch, but is never lifted over another operation.
-    return item.edit
-           && !item.site->captured
-           && !item.site->dynamic_epsilon
-           && std::ranges::all_of(item.site->arguments, [](std::string_view value) {
-                  return !value.empty() && std::ranges::all_of(value, [](unsigned char ch) {
-                      return ch == '_'
-                             || ch >= 128
-                             || (ch >= 'a' && ch <= 'z')
-                             || (ch >= 'A' && ch <= 'Z')
-                             || (ch >= '0' && ch <= '9');
-                  });
-              });
-}
-
 std::optional<Statement>
 read_statement(const Context& ctx, Sites rest) {
     const Installed& item = rest.front();
-    if (!plain(item))
+    if (!item.editable())
         return {};
     const DeviceSite& site = *item.site;
     if (!site.assignment.empty()) {
@@ -115,7 +128,7 @@ read_statement(const Context& ctx, Sites rest) {
     if (!stmt)
         return {};
     Statement out{stmt, stmt, rest.first(1), "return "};
-    if (stmt->kind == "Assign") {
+    if (stmt->kind != "Return") {
         const Node* target = syntax::assigned(stmt);
         if (!target || (target->kind != "Name" && target->kind != "Tuple"))
             return {};
@@ -124,7 +137,7 @@ read_statement(const Context& ctx, Sites rest) {
                    return !n || n->kind != "Name";
                }))
             return {};
-        out.lhs = std::string(ctx.text(target->location)) + " = ";
+        out.lhs = assignment_target(ctx, *stmt, *target) + " = ";
     }
     const Node* value = stmt->child("value");
     if (value == expr)
@@ -136,8 +149,8 @@ read_statement(const Context& ctx, Sites rest) {
         return {};
     for (std::size_t n = 0; n < elements.size(); ++n) {
         const Installed& peer = rest[n];
-        if (!plain(peer)
-            || (n && !peer.site->bindings.empty())
+        if (!peer.editable()
+            || (n && !peer.site->bindings.empty() && !peer.site->deferred)
             || *peer.symbol != *item.symbol
             || peer.site->span != elements[n]->location)
             return {};
@@ -148,41 +161,115 @@ read_statement(const Context& ctx, Sites rest) {
 }
 
 struct Schedule {
+    enum class Role { Tensor, Scalar, Result };
+
+    struct Binding {
+        std::string name;
+        Role role;
+    };
+
     Region region;
-    std::map<std::string, std::string, std::less<>> environment;
+    std::map<std::string, Binding, std::less<>> environment;
+    std::unordered_map<Id, std::string> internal;
+
+    static Schedule
+    chain(SequenceSites sites) {
+        Schedule schedule;
+        schedule.region.terminal_only = true;
+        schedule.region.boundary.location = sites.front()->span;
+        for (const auto& site : sites)
+            schedule.append(*site);
+        return schedule;
+    }
+
+    [[nodiscard]] std::string
+    expression() const {
+        const auto& first = *region.schedule.front().site;
+        std::string args = join(region.boundary.inputs);
+        for (const Control& control : region.controls)
+            args += ", " + control.expression;
+        return first.alias + ".region_" + first.key + "(" + args + ")";
+    }
 
     void
     append(const DeviceSite& site, bool share = true) {
         RegionLaunch launch{&site, {}};
-        for (const auto& expression : site.arguments) {
+        const auto control =
+            [&](const std::string& expr, const std::string& role, const std::string& annotation) {
+                if (expr.empty())
+                    return std::string{};
+                for (const Control& prior : region.controls)
+                    if (prior.expression == expr && prior.annotation == annotation)
+                        return prior.name;
+                const auto name = role + std::to_string(region.controls.size());
+                region.controls.push_back({expr, name, annotation});
+                return name;
+            };
+        launch.owner = control(site.owner, "owner", "object");
+        launch.suffix = control(site.live_suffix, "suffix", "tuple[int, ...]");
+        auto& choices = region.boundary.choice_ids;
+        if (!site.choice_id.empty() && std::ranges::find(choices, site.choice_id) == choices.end())
+            choices.push_back(site.choice_id);
+        auto& performed = region.boundary.performed;
+        performed.insert(performed.end(), site.kernel.members.begin(), site.kernel.members.end());
+        for (std::size_t n = 0; n < site.arguments.size(); ++n) {
+            if (region.terminal_only && n < site.kernel.inputs.size()) {
+                const auto it = internal.find(site.kernel.inputs[n]);
+                if (it != internal.end()) {
+                    launch.operands.push_back(it->second);
+                    continue;
+                }
+            }
+            const auto& expression = site.arguments[n];
             auto& inputs = region.boundary.inputs;
             // Captures are expressions, not identifiers that can be CSE'd.
+            const bool scalar = site.kernel.dynamic_epsilon() && n + 1 == site.arguments.size();
             const auto prior = share ? environment.find(expression) : environment.end();
-            if (prior != environment.end()) {
-                launch.operands.push_back(prior->second);
+            if (prior != environment.end() && (prior->second.role == Role::Scalar) == scalar) {
+                launch.operands.push_back(prior->second.name);
             } else {
                 const std::string port = "x" + std::to_string(inputs.size());
                 inputs.push_back(expression);
                 launch.operands.push_back(port);
-                environment.emplace(expression, port);
+                environment.emplace(
+                    expression,
+                    Binding{port, scalar ? Role::Scalar : Role::Tensor}
+                );
             }
         }
+        if (region.terminal_only && site.result)
+            internal.emplace(*site.result, "v" + std::to_string(region.schedule.size()));
         region.schedule.push_back(std::move(launch));
     }
 
-    void
-    append(const Statement& stmt) {
+    [[nodiscard]] bool
+    append(const Statement& stmt, const PortFacts& facts, graph_fusion::OperandDomain& domain) {
+        // A live scalar is checked before any launch. A tensor computed
+        // by an earlier statement is unavailable at the region boundary.
+        for (const Installed& call : stmt.sites) {
+            if (call.site->kernel.dynamic_epsilon()) {
+                const auto it = environment.find(call.site->arguments.back());
+                if (it != environment.end() && it->second.role == Role::Result)
+                    return false;
+            }
+            // A region has a single device/format ABI. Keep independently
+            // launchable work on different accelerators in distinct regions.
+            const auto& inputs = call.site->kernel.inputs;
+            for (std::size_t n = 0; n < inputs.size(); ++n)
+                if (domain.accept(inputs[n], facts.inspect(*call.site, n).workload.type))
+                    return false;
+        }
         const auto start = region.schedule.size();
         for (const Installed& call : stmt.sites)
             append(*call.site);
         const auto& site = *stmt.sites.front().site;
         const auto result = [&](std::size_t index) { return "v" + std::to_string(start + index); };
         const auto bind = [&](const Node* target, std::string value) {
-            environment[std::string(target->text("id"))] = std::move(value);
+            environment[std::string(target->text("id"))] = {std::move(value), Role::Result};
         };
         const auto* target = syntax::assigned(stmt.first);
         if (!target)
-            return;
+            return true;
         if (stmt.first != stmt.last) {
             bind(target, result(0) + (site.reverse ? "[1]" : "[0]"));
             bind(syntax::assigned(stmt.last), result(0) + (site.reverse ? "[0]" : "[1]"));
@@ -197,6 +284,7 @@ struct Schedule {
                                : result(0) + "[" + std::to_string(site.reverse ? 1 - i : i) + "]"
                 );
         }
+        return true;
     }
 };
 
@@ -204,10 +292,15 @@ void
 publish(const Context& ctx, Plan& plan, const Installed& item, Region& region) {
     region.phased = item.phased;
     auto& boundary = region.boundary;
+    std::ranges::sort(boundary.performed);
+    boundary.performed.erase(
+        std::unique(boundary.performed.begin(), boundary.performed.end()),
+        boundary.performed.end()
+    );
     boundary.symbol = *item.symbol;
     boundary.entry =
         (ctx.settings.dispatch == Dispatch::Static ? "run_" : "region_") + item.site->key;
-    const bool direct = item.edit && !item.site->captured && item.site->bindings.empty();
+    const bool direct = item.editable() && item.site->bindings.empty();
     if (auto replacement = emit_region(ctx, region, direct, item.owner->helpers))
         item.edit->replacement = item.site->fast(*replacement);
     plan.device_regions.push_back(std::move(boundary));
@@ -240,16 +333,14 @@ release(const DeviceSite& site, const std::string& newline) {
 std::string
 early_return(
     const std::string& out,
-    const std::string& call,
+    const std::string& hit,
     const std::string& reference,
     const std::string& newline,
     bool reverse = false
 ) {
-    return "if ("
-           + out
-           + " := "
-           + call
-           + ") is not None:"
+    return "if "
+           + hit
+           + ":"
            + newline
            + "    return "
            + out
@@ -271,15 +362,12 @@ single(
     schedule.append(site, false);
     schedule.region.boundary.location = site.span;
     publish(ctx, plan, item, schedule.region);
-    if (!item.edit || site.captured || ctx.settings.dispatch == Dispatch::Static)
+    if (!item.editable() || ctx.settings.dispatch == Dispatch::Static)
         return;
 
     const Node* expr = ctx.node(site.span);
-    const Node* stmt = expr ? ctx.parent(expr) : nullptr;
-    if (!stmt
-        || (stmt->kind != "Return" && stmt->kind != "Assign")
-        || stmt->child("value") != expr
-        || !standalone(ctx, stmt->location))
+    const Node* stmt = expr ? statement(ctx, ctx.parent(expr)) : nullptr;
+    if (!stmt || stmt->child("value") != expr || !standalone(ctx, stmt->location))
         return;
     const auto span = stmt->location;
     for (const auto* edit : changes)
@@ -289,23 +377,22 @@ single(
             && edit->span.end > span.begin)
             return;
     const auto newline = "\n" + ctx.indent(span);
-    const auto call = site.alias + ".region_" + site.key + "(" + join(site.arguments) + ")";
+    const auto call = site.alias + ".region_" + site.key + "(" + site.entry_arguments() + ")";
     const auto result = ctx.prefix(span.file) + "result_" + std::to_string(span.begin);
+    const auto hit = guarded_hit(site.module_guards, result, call, newline);
     std::string code = bind(site, newline);
     if (stmt->kind == "Return") {
-        code += early_return(result, call, site.reference, newline, site.reverse);
+        code += early_return(result, hit, site.reference, newline, site.reverse);
     } else {
         const auto* target = syntax::assigned(stmt);
         if (!target || target->kind != "Name")
             return;
         // An assignment may rebind a live-in; the original operand must
         // still be in scope if the device schedule cannot serve this call.
-        const std::string lhs(ctx.text(target->location));
-        code += "if ("
-                + result
-                + " := "
-                + call
-                + ") is not None:"
+        const auto lhs = assignment_target(ctx, *stmt, *target);
+        code += "if "
+                + hit
+                + ":"
                 + newline
                 + "    "
                 + lhs
@@ -334,15 +421,23 @@ link(const Context& ctx, Plan& plan, Sites rest, const std::vector<TextEdit*>& c
     if (ctx.settings.dispatch == Dispatch::Static)
         return 0;
     std::vector<Statement> statements;
+    Schedule schedule;
     const Installed& first = rest.front();
     const auto& site = *first.site;
+    const PortFacts facts(ctx, *first.symbol);
+    const auto dtype = site.kernel.effective_dtype(ctx.settings.dtype);
+    graph_fusion::OperandDomain domain(dtype);
     std::size_t length = 0;
     while (length < rest.size() && *rest[length].symbol == *first.symbol) {
         auto stmt = read_statement(ctx, rest.subspan(length));
         if (!stmt
             || (!statements.empty()
-                && (!rest[length].site->bindings.empty()
+                && ((!rest[length].site->bindings.empty() && !rest[length].site->deferred)
                     || successor(ctx, statements.back().last) != stmt->first)))
+            break;
+        if (std::ranges::any_of(stmt->sites, [&](const Installed& call) {
+                return call.site->kernel.effective_dtype(ctx.settings.dtype) != dtype;
+            }))
             break;
         // A tuple bound to one name is a Python container, not a tensor port.
         const auto* target = syntax::assigned(stmt->first);
@@ -351,7 +446,7 @@ link(const Context& ctx, Plan& plan, Sites rest, const std::vector<TextEdit*>& c
             || (stmt->tuple && target->kind == "Name")
             || (target->kind == "Tuple"
                 && target->children("elts").size() != (stmt->tuple ? stmt->sites.size() : 2));
-        if (stop && target)
+        if ((stop && target) || !schedule.append(*stmt, facts, domain))
             break;
         length += stmt->sites.size();
         statements.push_back(std::move(*stmt));
@@ -383,49 +478,58 @@ link(const Context& ctx, Plan& plan, Sites rest, const std::vector<TextEdit*>& c
     if (!own_line && (!tuple || !site.bindings.empty()))
         return 0;
 
-    Schedule schedule;
-    for (const auto& stmt : statements)
-        schedule.append(stmt);
     auto& region = schedule.region;
     region.boundary.location = span;
-    const std::string call =
-        site.alias + ".region_" + site.key + "(" + join(region.boundary.inputs) + ")";
+    const std::string call = schedule.expression();
+    std::vector<std::string> guards;
+    std::vector<std::string> deferred;
+    std::unordered_set<std::string_view> seen;
+    for (const auto& item : items) {
+        if (item.site != &site && item.site->deferred) {
+            if (!own_line)
+                return 0;
+            const auto& [name, expression] = item.site->bindings.front();
+            deferred.push_back(name);
+            guards.push_back(deferred_receiver::guard(site, name, expression));
+        }
+        for (const auto& requirement : item.site->module_guards)
+            if (seen.insert(requirement).second)
+                guards.push_back(requirement);
+    }
     const std::string newline = "\n" + indent;
+    const auto hit = guarded_hit(guards, temp, call, newline);
     std::string replacement = bind(site, newline);
+    if (!deferred.empty())
+        replacement += deferred_receiver::initialize(site, *first.owner, deferred) + newline;
     if (tuple && own_line && statements.front().first->kind == "Return") {
         std::vector<std::string> references;
         for (const auto& item : items)
-            references.push_back(item.site->reference);
-        replacement += early_return(temp, call, "(" + join(references) + ")", newline);
+            references.push_back(reference(*item.site, site));
+        replacement += early_return(temp, hit, "(" + join(references) + ")", newline);
     } else if (tuple && !own_line) {
         span = statements.front().first->child("value")->location;
         std::vector<std::string> references;
         for (const auto& item : items)
             references.push_back(item.site->reference);
-        replacement = "("
-                      + temp
-                      + " if ("
-                      + temp
-                      + " := "
-                      + call
-                      + ") is not None else ("
-                      + join(references)
-                      + "))";
+        replacement = "(" + temp + " if " + hit + " else (" + join(references) + "))";
     } else {
         const std::string line = "\n" + indent + "    ";
-        replacement += "if (" + temp + " := " + call + ") is not None:";
+        replacement += "if " + hit + ":";
         std::size_t index = 0;
         for (const auto& stmt : statements) {
-            replacement += line + stmt.render(temp, index);
+            replacement += line + stmt.render(temp, index, site);
             index += stmt.sites.size();
         }
         if (statements.back().last->kind != "Return")
             replacement += line + "del " + temp;
         replacement += "\n" + indent + "else:";
         for (const auto& stmt : statements)
-            replacement += line + stmt.render({}, 0);
-        if (statements.back().last->kind != "Return")
+            replacement += line + stmt.render({}, 0, site);
+        if (statements.back().last->kind != "Return") {
             replacement += release(site, newline);
+            if (!deferred.empty())
+                replacement += newline + "del " + join(deferred);
+        }
     }
     out = {span, std::move(replacement)};
     for (const auto& item : items.subspan(1))
@@ -434,6 +538,25 @@ link(const Context& ctx, Plan& plan, Sites rest, const std::vector<TextEdit*>& c
     return length;
 }
 } // namespace
+
+std::string
+sequence_expression(SequenceSites sites) {
+    return Schedule::chain(sites).expression();
+}
+
+std::string
+sequence_call(
+    const Context& ctx,
+    const std::string& symbol,
+    SequenceSites sites,
+    Alternative& owner,
+    Plan& plan
+) {
+    auto schedule = Schedule::chain(sites);
+    const std::string call = schedule.expression();
+    publish(ctx, plan, {&symbol, sites.front().get(), &owner, nullptr}, schedule.region);
+    return call;
+}
 
 void
 route(const Context& ctx, Families& families, Plan& plan) {
@@ -451,11 +574,28 @@ route(const Context& ctx, Families& families, Plan& plan) {
             phased.insert(family.symbol);
         for (auto& edit : choice.edits)
             changes.push_back(&edit);
-        for (const auto& device : choice.devices) {
+        SequenceSites devices = choice.devices;
+        while (!devices.empty()) {
+            const auto& device = devices.front();
+            if (!device->chain.empty()) {
+                std::size_t count = 1;
+                while (count < devices.size() && devices[count]->chain == device->chain)
+                    ++count;
+                auto schedule = Schedule::chain(devices.first(count));
+                publish(
+                    ctx,
+                    plan,
+                    {&family.symbol, device.get(), &choice, nullptr},
+                    schedule.region
+                );
+                devices = devices.subspan(count);
+                continue;
+            }
             const auto it = std::ranges::find(choice.edits, device->span, &TextEdit::span);
             installed.push_back(
                 {&family.symbol, device.get(), &choice, it == choice.edits.end() ? nullptr : &*it}
             );
+            devices = devices.subspan(1);
         }
     }
     // Linked shapes predate the winning rewrites. A cached token step or
@@ -474,6 +614,7 @@ route(const Context& ctx, Families& families, Plan& plan) {
         const auto where = item.site->span;
         return std::tuple{where.file, where.begin, where.end};
     });
+    const bool contains_sequences = !plan.device_regions.empty();
     Sites rest{installed};
     while (!rest.empty()) {
         if (const auto n = link(ctx, plan, rest, changes)) {
@@ -483,5 +624,12 @@ route(const Context& ctx, Families& families, Plan& plan) {
             rest = rest.subspan(1);
         }
     }
+    // Outlined containers are already linked before ordinary statements.
+    // Keep reports in source order without reordering runs at a shared call.
+    if (contains_sequences)
+        std::ranges::stable_sort(plan.device_regions, {}, [](const DeviceRegion& region) {
+            const auto where = region.location;
+            return std::tuple{where.file, where.begin, where.end};
+        });
 }
 } // namespace proofline::transformation::deploy::detail

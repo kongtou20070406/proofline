@@ -462,12 +462,16 @@ class _DAGTraceMeter(TorchDispatchMode):
             if p_nid is not None and cg_out and p_nid not in seen_diff_out_nids:
                 seen_diff_out_nids.add(p_nid)
                 diff_out_nids.append(p_nid)
+            view: tuple[Any, ...] | None = self._tensor_view_sig.get(tid)
             model_outs.append(
                 {
                     "node_id": p_nid,
                     "root_id": root_id,
                     "bytes": int(nb),
                     "shape": tuple(int(s) for s in t.shape),
+                    "strides": view[2] if view is not None else None,
+                    "storage_offset": view[0] if view is not None else None,
+                    "dtype": str(t.dtype).removeprefix("torch."),
                     "is_model_input": bool(is_min),
                     "carries_grad": cg_out,
                 }
@@ -974,7 +978,7 @@ class _DAGTraceMeter(TorchDispatchMode):
             node_attrs["is_complex"] = True
 
         call: Packet = Packet(short, args, kwargs, in_tensors, out_tensors, in_infos, op_meta, eff_grad_active)
-        annotate(self, call, node_attrs)
+        annotate(self, call, node_attrs, func)
         out_mprov, out_cfill = mask_origin(self, call, node_attrs)
         gqa_emitted_src: tuple[int, int] | None = grouped_heads(self, call, node_attrs)
 

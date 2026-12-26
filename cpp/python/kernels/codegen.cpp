@@ -19,21 +19,24 @@ bind_codegen(py::module_& module) {
                 std::string,
                 std::string,
                 std::vector<std::string>,
-                std::vector<double>
+                std::vector<double>,
+                std::vector<std::size_t>
             >(),
             py::arg("family"),
             py::arg("backend"),
             py::arg("dtype"),
             py::arg("semantics"),
             py::arg("ops"),
-            py::arg("constants") = std::vector<double>{}
+            py::arg("constants") = std::vector<double>{},
+            py::arg("normalized_shape") = std::vector<std::size_t>{}
         )
         .def_readonly("family", &KernelSpec::family)
         .def_readonly("backend", &KernelSpec::backend)
         .def_readonly("dtype", &KernelSpec::dtype)
         .def_readonly("semantics", &KernelSpec::semantics)
         .def_readonly("ops", &KernelSpec::ops)
-        .def_readonly("constants", &KernelSpec::constants);
+        .def_readonly("constants", &KernelSpec::constants)
+        .def_readonly("normalized_shape", &KernelSpec::normalized_shape);
     py::class_<Guard>(module, "Guard")
         .def_readonly("supported", &Guard::supported)
         .def_readonly("reason", &Guard::reason)

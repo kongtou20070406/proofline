@@ -1,8 +1,9 @@
 #include "dispatch_specialization.hpp"
+#include "../kernels/emit_library.hpp"
 #include "dispatch_regions.hpp"
+#include "machine_extent.hpp"
 
 #include <algorithm>
-#include <charconv>
 
 namespace proofline::transformation::deploy::detail {
 using graph_fusion::DeviceSite;
@@ -12,22 +13,37 @@ using semantics::RefinedType;
 using Number = std::optional<std::int64_t>;
 
 static Number
-extent(std::string_view text) {
-    std::int64_t value{};
-    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
-    if (error == std::errc{} && end == text.data() + text.size() && value > 0)
-        return value;
+trailing_axis(const RefinedType& facts, std::size_t offset) {
+    const auto& shape = facts.type.shape;
+    if (shape && shape->size() >= offset)
+        return machine::axis_extent((*shape)[shape->size() - offset]);
+    if (const auto it = facts.axes.find(-static_cast<std::int64_t>(offset)); it != facts.axes.end())
+        return machine::axis_extent(it->second);
     return {};
 }
 
 Number
 width(const RefinedType& facts) {
-    const auto& shape = facts.type.shape;
-    if (shape && !shape->empty())
-        return extent(shape->back());
-    if (const auto it = facts.axes.find(-1); it != facts.axes.end())
-        return extent(it->second);
-    return {};
+    return trailing_axis(facts, 1);
+}
+
+ShapeMatch
+row_shape(const RefinedType& facts, std::span<const std::size_t> normalized, bool affine) {
+    if (normalized.empty())
+        return ShapeMatch::Unknown;
+    std::optional<std::size_t> rank = facts.rank;
+    if (!rank && facts.type.shape)
+        rank = facts.type.shape->size();
+    if (rank && (*rank < normalized.size() || (affine && *rank != normalized.size())))
+        return ShapeMatch::Incompatible;
+    bool proven = rank.has_value();
+    for (std::size_t i = 0; i < normalized.size(); ++i) {
+        const Number actual = trailing_axis(facts, normalized.size() - i);
+        if (actual && *actual != static_cast<std::int64_t>(normalized[i]))
+            return ShapeMatch::Incompatible;
+        proven &= actual.has_value();
+    }
+    return proven ? ShapeMatch::Proven : ShapeMatch::Unknown;
 }
 
 Number
@@ -35,11 +51,13 @@ elements(const RefinedType& facts, bool rows) {
     if (!facts.type.shape)
         return {};
     const auto& shape = *facts.type.shape;
-    if (rows && shape.size() < 2)
+    // Product rows are the product of every leading axis. The empty
+    // prefix of a vector denotes one row, just as in Linear and matmul.
+    if (rows && shape.empty())
         return {};
     std::int64_t value = 1;
     for (std::size_t n = 0; n < shape.size() - rows; ++n) {
-        const auto size = extent(shape[n]);
+        const auto size = machine::axis_extent(shape[n]);
         if (!size || *size > kernels::Guard::max_elements / value)
             return {};
         value *= *size;
@@ -47,86 +65,136 @@ elements(const RefinedType& facts, bool rows) {
     return value;
 }
 
-namespace {
+PortFacts::PortFacts(const Analysis& analysis, std::string_view symbol)
+    : summary(analysis.summary(symbol)) {
+    if (const auto* function = analysis.tensor_function(symbol))
+        computation = &function->computation;
+}
+
 Evidence
-inspect(const semantics::FunctionFacts* summary, const DeviceSite& site, std::size_t port) {
+PortFacts::inspect(const graph_fusion::Kernel& kernel, std::size_t port) const {
     Evidence out;
-    if (!summary || port >= site.kernel.inputs.size())
+    if (port >= kernel.inputs.size())
         return out;
-    const auto input = site.kernel.inputs[port];
+    const auto input = kernel.inputs[port];
     const auto read = [&](const semantics::Refinements& facts) {
-        for (const Id user : site.kernel.members) {
-            if (const auto it = facts.uses.find({user, input}); it != facts.uses.end())
+        for (const Id user : kernel.members) {
+            const Id use = computation ? computation->origin(user) : user;
+            if (const auto it = facts.uses.find({use, input}); it != facts.uses.end())
                 return it->second;
         }
         const auto* value = facts.value(input);
         return value ? *value : RefinedType{};
     };
-    out.invariant = read(summary->invariants);
-    out.workload = read(summary->refinements);
-    if (site.linear) {
-        // The extra Linear ports are virtual weights, not SSA names.
-        const auto left = site.packed || !site.prelude ? 1 : site.prelude->input_count;
-        if (port >= left)
-            return {};
-        if (site.packed) {
-            // Adjacent projections multiply the pitch but preserve the number
-            // of rows. The logical panel's other facts do not describe the pack.
-            out.packed_rows = elements(out.invariant, true);
-            out.invariant = {};
-            out.invariant.contiguous = true;
-            out.workload.contiguous = true;
-            out.workload.dense_input_strides.reset();
+    if (summary) {
+        out.invariant = read(summary->invariants);
+        out.workload = read(summary->refinements);
+    }
+    if (computation) {
+        const auto* state = computation->state(input);
+        const auto* step = computation->step(input);
+        const auto* type = state ? &state->type : step ? &step->type : nullptr;
+        if (type) {
+            // A replaceable parameter's shape is part of the selected
+            // workload, not an unconditional fact about future calls.
+            auto& value = out.workload;
+            if (!value.type.shape)
+                value.type.shape = type->shape;
+            if (value.type.dtype.empty())
+                value.type.dtype = type->dtype;
+            if (value.type.device.empty())
+                value.type.device = type->device;
+            if (value.type.layout.empty())
+                value.type.layout = type->layout;
+            if (!value.rank && value.type.shape)
+                value.rank = value.type.shape->size();
         }
     }
     return out;
 }
 
+Evidence
+PortFacts::inspect(const DeviceSite& site, std::size_t port) const {
+    Evidence out = inspect(site.kernel, port);
+    if (site.packed && port == 0) {
+        // Adjacent projections multiply the pitch but preserve the number
+        // of rows. The logical panel's other facts do not describe the pack.
+        out.packed_rows = elements(out.invariant, true);
+        out.invariant = {};
+        out.invariant.contiguous = true;
+        out.workload.contiguous = true;
+        out.workload.dense_input_strides.reset();
+    }
+    return out;
+}
+
+namespace {
 bool
-reachable(const Context& ctx, const semantics::FunctionFacts& summary, const DeviceSite& site) {
+reachable(const Context& ctx, const PortFacts& ports, const DeviceSite& site) {
     const bool direct = ctx.settings.dispatch == Dispatch::Static;
     const auto& kernel = site.kernel;
     const auto& program = kernel.program;
-    const auto& scope = direct ? summary.refinements : summary.invariants;
-    if (!scope.unreachable_blocks.empty()) {
-        const auto* fn = ctx.function(summary.symbol);
-        if (fn && std::ranges::any_of(fn->terms, [&](const semantics::Term& t) {
-                return scope.unreachable_blocks.contains(t.block)
-                       && std::ranges::find(kernel.members, t.id) != kernel.members.end();
-            }))
-            return false;
+    auto reject = [&](std::string reason) {
+        ctx.unplaced(site.choice_id, std::move(reason));
+        return false;
+    };
+    if (ports.summary) {
+        const auto& scope = direct ? ports.summary->refinements : ports.summary->invariants;
+        if (!scope.unreachable_blocks.empty()) {
+            const auto* fn = ctx.function(ports.summary->symbol);
+            if (fn && std::ranges::any_of(fn->terms, [&](const semantics::Term& t) {
+                    return scope.unreachable_blocks.contains(t.block)
+                           && std::ranges::any_of(kernel.members, [&](Id id) {
+                                  return (ports.computation ? ports.computation->origin(id) : id)
+                                         == t.id;
+                              });
+                }))
+                return reject("Source predicates make this region unreachable");
+        }
     }
-    const auto dtype = semantics::element_name(ctx.settings.dtype);
+    graph_fusion::OperandDomain domain(kernel.effective_dtype(ctx.settings.dtype));
     for (std::size_t n = 0; n < kernel.inputs.size(); ++n) {
-        const auto facts = inspect(&summary, site, n);
+        const auto facts = ports.inspect(site, n);
         const auto& value = direct ? facts.workload : facts.invariant;
+        const auto& placement =
+            direct || ctx.settings.backend == Backend::Auto ? facts.workload.type : value.type;
+        if (const auto issue = domain.accept(kernel.inputs[n], placement))
+            return reject(issue->reason());
+        const auto excluded = [&](std::string reason) {
+            return reject("Operand %" + std::to_string(kernel.inputs[n]) + " " + reason);
+        };
         if (value.cuda == false || value.none == true || value.tensor == false)
-            return false;
-        if (!value.type.dtype.empty() && semantics::element_name(value.type.dtype) != dtype)
-            return false;
-        if (!direct && value.contiguous == false && program.family != KernelFamily::Pointwise)
-            return false;
+            return excluded("is outside the device tensor domain");
+        if (!direct
+            && value.contiguous == false
+            && program.family != KernelFamily::Pointwise
+            && kernel.prepared_weight != kernel.inputs[n])
+            return excluded("has a layout unsupported by the launch");
         if (value.type.shape
             && std::ranges::find(*value.type.shape, "0") != value.type.shape->end())
-            return false; // An empty grid has no device work to install.
+            return excluded("induces an empty launch grid");
+        if (!program.normalized_shape.empty()
+            && (n == 0 || n >= program.input_count - program.affine_inputs())
+            && row_shape(value, program.normalized_shape, n != 0) == ShapeMatch::Incompatible)
+            return excluded("has axes incompatible with the normalized shape");
         if (n == 0) {
             if (value.rank && kernel.rank && value.rank != kernel.rank)
-                return false;
-            if (site.guard.max_width) {
+                return excluded("has a different rank than the launch domain");
+            if (site.guard.max_width && program.normalized_shape.empty()) {
                 if (value.rank == 0)
-                    return false;
+                    return excluded("is scalar and requires no row reduction");
                 // One-block reductions require the whole row. A static
                 // program with a free trailing axis keeps the library's
                 // general reduction instead of truncating a wide input.
                 if (direct && !kernel.width && !width(value) && !width(facts.invariant))
-                    return false;
+                    return excluded("requires a row width for static rendering");
                 if (const auto w = width(value);
                     w
                     && (*w > site.guard.max_width || (kernel.width && *w != Number(*kernel.width))))
-                    return false;
+                    return excluded("has a row width outside the launch domain");
             }
-            if (program.family == KernelFamily::Gemm && value.rank && *value.rank < 2)
-                return false;
+            if (program.family == KernelFamily::Gemm && value.rank == 0)
+                return excluded("is missing the contraction axis");
         }
     }
     return true;
@@ -140,6 +208,8 @@ select_tile(const DeviceSite& site, const Evidence& first, const Runtime& runtim
             return elements(facts);
         if (family == KernelFamily::Gemm)
             return elements(facts, true);
+        if (const auto flattened = site.kernel.program.width())
+            return Number(*flattened);
         return site.kernel.width ? Number(*site.kernel.width) : width(facts);
     };
 
@@ -171,7 +241,7 @@ concrete(const RefinedType& value) {
         return {};
     Dims dims;
     for (const auto& axis : *value.type.shape)
-        dims.push_back(*extent(axis));
+        dims.push_back(*machine::axis_extent(axis));
     return dims;
 }
 
@@ -223,6 +293,8 @@ layout(KernelCall& call) {
     const bool product = program.family == KernelFamily::Gemm;
     const auto full = concrete(call.facts.front().workload);
     for (std::size_t n = 0; n < call.count(); ++n) {
+        if (call.prepares(n))
+            continue; // Preparation supplies the contiguous matrix consumed by the launcher.
         const auto& facts = call.facts[n].workload;
         const auto dims = concrete(facts);
         const auto& strides = facts.dense_input_strides;
@@ -257,12 +329,12 @@ layout(KernelCall& call) {
     }
 }
 
-std::optional<graph_fusion::RotaryAxes>
+std::optional<kernels::emission::RotaryAxes>
 rotary_axes(std::span<const Evidence> facts) {
     const auto& full = facts.front().workload.type.shape;
     if (!full || full->empty())
         return {};
-    graph_fusion::RotaryAxes axes{full->size()};
+    kernels::emission::RotaryAxes axes{full->size()};
     for (std::size_t n = 0; n < axes.inputs.size(); ++n) {
         const auto& shape = facts[n].workload.type.shape;
         if (!shape || shape->size() > axes.rank)
@@ -282,23 +354,21 @@ rotary_axes(std::span<const Evidence> facts) {
 
 } // namespace
 
-KernelCall::KernelCall(
-    const RegionLaunch& source,
-    const semantics::FunctionFacts* summary,
-    const Runtime& runtime
-)
+KernelCall::KernelCall(const RegionLaunch& source, const PortFacts& ports, const Runtime& runtime)
     : launch(source),
       program(source.site->kernel.program) {
+    const auto* summary = ports.summary;
     for (std::size_t i = 0; i < count(); ++i) {
-        auto fact = inspect(summary, site(), i);
+        auto fact = ports.inspect(site(), i);
         facts.push_back(std::move(fact));
     }
-    tile = select_tile(site(), facts.front(), runtime);
     const auto type = [&](std::size_t i) -> const RefinedType& {
         return runtime.direct ? facts[i].workload : facts[i].invariant;
     };
     if (site().guard.max_width) {
-        fixed_width = site().kernel.width;
+        fixed_width = program.width();
+        if (!fixed_width)
+            fixed_width = site().kernel.width;
         if (!fixed_width)
             fixed_width = width(facts.front().invariant);
         if (!fixed_width && runtime.direct)
@@ -308,12 +378,11 @@ KernelCall::KernelCall(
         // The first SSA input denotes one logical panel even if several
         // panels share the packed activation at the actual device boundary.
         product.k = width(type(0));
-        const auto right = site().prelude && !site().packed ? site().prelude->input_count : 1;
-        const auto& weight = type(right).type.shape;
+        const auto& weight = type(right()).type.shape;
         if (weight && weight->size() == 2) {
             if (!product.k)
-                product.k = extent((*weight)[program.transpose_b ? 1 : 0]);
-            product.n = extent((*weight)[program.transpose_b ? 0 : 1]);
+                product.k = machine::axis_extent((*weight)[raw_transpose() ? 1 : 0]);
+            product.n = machine::axis_extent((*weight)[raw_transpose() ? 0 : 1]);
         }
         if (!product.n && summary && site().result) {
             const auto& scope = runtime.direct ? summary->refinements : summary->invariants;
@@ -321,6 +390,9 @@ KernelCall::KernelCall(
                 product.n = width(*result);
         }
     }
+    if (library())
+        return; // Torch accepts the factor shapes directly and owns layout adaptation.
+    tile = select_tile(site(), facts.front(), runtime);
     if (!site().rotary && elements(type(0))) {
         std::erase_if(program.broadcast_inputs, [&](std::size_t n) {
             return type(0).type.shape == type(n).type.shape;
@@ -350,11 +422,25 @@ KernelCall::KernelCall(
 }
 
 std::string
-KernelCall::launcher(kernels::Backend backend, const std::string& key, bool direct) const {
+KernelCall::launcher(
+    kernels::Backend backend,
+    const std::string& key,
+    const Runtime& runtime
+) const {
+    const bool direct = runtime.direct;
     const auto& source = site();
     using kernels::emission::TritonForm;
+    if (library()) {
+        using kernels::emission::LibraryMode;
+        const auto mode = direct              ? LibraryMode::Direct
+                          : runtime.generated ? LibraryMode::Prepared
+                                              : LibraryMode::Admitted;
+        const auto& shape = (direct ? facts.front().workload : facts.front().invariant).type.shape;
+        const std::optional<std::size_t> rank = shape ? std::optional{shape->size()} : std::nullopt;
+        return kernels::emission::library_epilogue(program, key, mode, rank, product);
+    }
     if (source.rotary)
-        return graph_fusion::rotary_launcher(key, backend, direct, rotary);
+        return kernels::emission::rotary_launcher(program, key, backend, direct, rotary);
     if (backend == kernels::Backend::Cuda)
         return kernels::emission::cuda_graph_launcher(
             program,
@@ -363,10 +449,11 @@ KernelCall::launcher(kernels::Backend backend, const std::string& key, bool dire
             fixed_width,
             maps,
             output,
-            product
+            product,
+            source.kernel.dynamic_epsilon()
         );
     const auto form = source.packed                                   ? TritonForm::PackedGemm
-                      : source.dynamic_epsilon                        ? TritonForm::DynamicNorm
+                      : source.kernel.dynamic_epsilon()               ? TritonForm::DynamicNorm
                       : program.family == kernels::KernelFamily::Gemm ? TritonForm::TiledGemm
                                                                       : TritonForm::Standard;
     return kernels::emission::triton_graph_launcher(
@@ -395,19 +482,15 @@ KernelCall::broadcast() const {
 
 void
 specialize(const Context& ctx, Families& families) {
-    const auto& summaries = ctx.linked.functions;
     std::erase_if(families, [&](Family& family) {
         if (std::ranges::none_of(family.alternatives, [](const Alternative& a) {
                 return !a.devices.empty();
             }))
             return false;
-        const auto it =
-            std::ranges::find(summaries, family.symbol, &semantics::FunctionFacts::symbol);
-        if (it == summaries.end())
-            return false;
+        const PortFacts ports(ctx, family.symbol);
         std::erase_if(family.alternatives, [&](const Alternative& variant) {
             return std::ranges::any_of(variant.devices, [&](const auto& device) {
-                return !reachable(ctx, *it, *device);
+                return !reachable(ctx, ports, *device);
             });
         });
         return family.alternatives.empty();

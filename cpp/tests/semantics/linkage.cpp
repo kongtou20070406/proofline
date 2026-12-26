@@ -1,4 +1,5 @@
 #include "proofline/semantics/linkage.hpp"
+#include "proofline/semantics/value_kind.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -295,6 +296,13 @@ check_sequential_slots() {
     assert(steps[0].type.shape == Shape({"B", "16"}));
     assert(steps[1].type.shape == Shape({"B", "8"}));
     assert(summary.facts.at(2).type == steps.back().type);
+
+    const ValueType partial{std::nullopt, "fp16", "cuda:2"};
+    const auto unranked = link_program(program, {"Model", {{"x", partial}}});
+    const auto& body = unranked.program.functions.back();
+    assert(body.sequence_types.at(2) == std::vector<ValueType>({partial, partial}));
+    assert(unranked.functions.back().slots.at(2).empty());
+    assert(unranked.functions.back().facts.at(2).type == partial);
 }
 
 void
@@ -328,6 +336,37 @@ check_state_names() {
     }
 }
 
+void
+check_host_demand() {
+    Program program;
+    program.functions.push_back(
+        {.symbol = "math.rounded",
+         .parameters = {"x", "block"},
+         .terms =
+             {arg(0, "x"),
+              arg(1, "block"),
+              {.id = 2, .op = "div", .inputs = {0, 1}},
+              {.id = 3, .op = "call", .inputs = {2}, .target = "numpy.ceil"},
+              {.id = 4, .op = "mul", .inputs = {3, 1}},
+              {.id = 5, .op = "call", .inputs = {4}, .target = "builtins.int"}},
+         .outputs = {5}}
+    );
+    const Linkage host = link_program(program);
+    const auto& arithmetic = host.program.functions.front().terms;
+    assert(host_only(arithmetic.at(2)) && host_only(arithmetic.at(4)));
+    assert(is_tensor_operand(arithmetic.at(2)));
+    assert(value_kind(arithmetic.at(5)) == ValueKind::Scalar);
+
+    // A scalar tensor or an independent tensor return still needs the
+    // ordinary computation. Demand does not alter the original image.
+    const Linkage ranked = link_program(program, {"math.rounded", {{"x", {Shape{}}}}});
+    assert(!host_only(ranked.program.functions.front().terms.at(2)));
+    program.functions.front().outputs.push_back(2);
+    const Linkage shared = link_program(program);
+    assert(!host_only(shared.program.functions.front().terms.at(2)));
+    assert(!host_only(program.functions.front().terms.at(2)));
+}
+
 } // namespace
 
 int
@@ -339,6 +378,7 @@ main() {
     check_inherited_entry();
     check_workload();
     check_state_names();
+    check_host_demand();
     check_sequential_slots();
     check_container_axes();
     auto& calls = program.functions.back().terms;

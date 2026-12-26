@@ -1,26 +1,127 @@
 #include "proofline/transformation/graph_fusion.hpp"
 
-#include "../kernels/emission_internal.hpp"
-#include "deployment_cost.hpp"
-#include "deployment_profile.hpp"
-#include "graph_fusion_kernels.hpp"
-#include "graph_fusion_linear.hpp"
-#include "graph_fusion_rotary.hpp"
-#include "graph_fusion_runtime.hpp"
-#include "graph_fusion_source.hpp"
-#include "machine_tiles.hpp"
-#include "standard_ops.hpp"
+#include "graph_fusion_composition.hpp"
+#include "graph_fusion_cost.hpp"
+#include "graph_fusion_patterns.hpp"
+#include "projection_cost.hpp"
+#include "proofline/foundation/contraction.hpp"
+#include "proofline/semantics/operators.hpp"
+#include "proofline/semantics/placement.hpp"
+#include "proofline/semantics/projection.hpp"
+#include "proofline/semantics/value_kind.hpp"
+#include "structural_gain.hpp"
 
 #include <algorithm>
-#include <array>
-#include <charconv>
 #include <cmath>
 #include <map>
 #include <ranges>
 #include <set>
+#include <stdexcept>
 #include <unordered_set>
 
 namespace proofline::transformation::graph_fusion {
+
+Options
+Options::for_dtype(std::string_view format) const {
+    Options result = *this;
+    if (!explicit_dtype && !format.empty()) {
+        result.dtype = semantics::element_name(format);
+        if (result.dtype != semantics::element_name(dtype))
+            result.target = formats ? formats->resolve(result.dtype) : nullptr;
+    }
+    return result;
+}
+
+namespace {
+
+// An observed result is stronger than an input hint: e.g. a promoted
+// result and an ancillary integer mask do not define the same ABI.
+template <typename Inputs>
+std::string
+infer_dtype(const Options& options, const semantics::ValueType& result, Inputs&& inputs) {
+    const auto arithmetic = [](const semantics::ValueType& type) -> std::string_view {
+        const auto format = semantics::element_name(type.dtype);
+        return std::ranges::contains(machine::accelerator_formats, format) ? format
+                                                                           : std::string_view{};
+    };
+    if (!options.explicit_dtype) {
+        if (const auto format = arithmetic(result); !format.empty())
+            return std::string(format);
+        for (const auto* input : inputs)
+            if (input)
+                if (const auto format = arithmetic(*input); !format.empty())
+                    return std::string(format);
+    }
+    return std::string(semantics::element_name(options.dtype));
+}
+
+} // namespace
+
+std::string
+arithmetic_dtype(
+    const Options& options,
+    const semantics::ValueType& result,
+    std::span<const semantics::ValueType* const> inputs
+) {
+    return infer_dtype(options, result, inputs);
+}
+
+std::string
+arithmetic_dtype(
+    const Terms& terms,
+    const Options& options,
+    Id result,
+    std::span<const Id> inputs
+) {
+    const auto type = [&](Id input) -> const semantics::ValueType* {
+        const auto it = terms.find(input);
+        return it == terms.end() ? nullptr : &it->second->type;
+    };
+    return infer_dtype(options, terms.at(result)->type, inputs | std::views::transform(type));
+}
+
+std::string
+PortIssue::reason() const {
+    return "Operand %" + std::to_string(operand) + " " + detail;
+}
+
+std::optional<PortIssue>
+OperandDomain::accept(Id id, const semantics::ValueType& type) {
+    using Kind = PortIssue::Kind;
+    const auto place = semantics::placement(type.device);
+    if (place == semantics::Placement::Cpu || place == semantics::Placement::Other)
+        return PortIssue{id, Kind::NonCuda, "is placed on " + type.device};
+    if (place == semantics::Placement::Cuda) {
+        const auto joined = semantics::common_device(device_, type.device);
+        if (!joined)
+            return PortIssue{
+                id,
+                Kind::MixedDevices,
+                "is on " + type.device + " rather than " + device_
+            };
+        if (*joined != device_)
+            device_ = *joined;
+    }
+    const std::string_view dtype = semantics::element_name(type.dtype);
+    if (!dtype.empty() && dtype != "?" && dtype != "*" && dtype != "unknown" && dtype != dtype_)
+        return PortIssue{id, Kind::Dtype, "uses " + type.dtype + " rather than " + dtype_};
+    if (type.layout.contains("sparse") || type.layout.contains("mkldnn"))
+        return PortIssue{id, Kind::Layout, "has unsupported layout " + type.layout};
+    return {};
+}
+
+std::string_view
+contract(rewrites::Numerics policy) {
+    switch (policy) {
+    case rewrites::Numerics::Exact:
+        return "exact";
+    case rewrites::Numerics::Algebraic:
+        return "algebraic";
+    case rewrites::Numerics::Numerical:
+        return "numerical";
+    }
+    throw std::invalid_argument("Unknown graph fusion numerics");
+}
 
 std::string_view
 name(Strategy strategy) {
@@ -37,6 +138,18 @@ name(Strategy strategy) {
         return "library_gemm";
     case Strategy::LibraryConsumers:
         return "library_consumers";
+    case Strategy::PackTileRecompute:
+        return "pack_tile_recompute";
+    case Strategy::LibraryEpilogue:
+        return "library_epilogue";
+    case Strategy::NamedLibrary:
+        return "named_library";
+    case Strategy::PrepackEpilogue:
+        return "prepack_epilogue";
+    case Strategy::PrepackTile:
+        return "prepack_tile";
+    case Strategy::PrepackJoint:
+        return "prepack_joint";
     }
     throw std::invalid_argument("Unknown graph fusion strategy");
 }
@@ -44,520 +157,70 @@ name(Strategy strategy) {
 namespace {
 using kernels::KernelFamily;
 using kernels::KernelProgram;
-using machine::Cost;
 using semantics::Term;
 using Ids = std::vector<Id>;
 using Set = std::unordered_set<Id>;
-using Shape = kernels::LaunchShape;
+
+std::optional<PortIssue>
+workload_mismatch(
+    const Terms& terms,
+    const Options& options,
+    const Choice& choice,
+    const Candidate& candidate
+) {
+    if (candidate.strategy == Strategy::NamedLibrary)
+        return {};
+    if (!candidate.launches.empty() && std::ranges::all_of(choice.outputs, [&](Id id) {
+            return semantics::host_only(*terms.at(id));
+        }))
+        return PortIssue{
+            choice.root,
+            PortIssue::Kind::HostValue,
+            "is consumed solely by host arithmetic"
+        };
+    for (const Launch& launch : candidate.launches) {
+        OperandDomain domain(launch.kernel.effective_dtype(options.dtype));
+        const auto inspect = [&](Id id) -> std::optional<PortIssue> {
+            const auto term = terms.find(id);
+            if (term == terms.end())
+                return {};
+            if (!semantics::is_tensor_operand(*term->second))
+                return PortIssue{id, PortIssue::Kind::HostValue, "is a non-tensor value"};
+            return domain.accept(id, term->second->type);
+        };
+        for (const Id input : launch.kernel.inputs)
+            if (auto issue = inspect(input))
+                return issue;
+        // A trace can observe the output's device or dtype without any
+        // corresponding input metadata. Internal comparisons are predicate
+        // slots, not output tensors, so only check actual launch exits.
+        if (auto issue = inspect(launch.root))
+            return issue;
+        if (choice.pattern && choice.outputs.size() > 1)
+            for (const Id output : choice.outputs)
+                if (auto issue = inspect(output))
+                    return issue;
+    }
+    return {};
+}
 
 enum class Kind { Boundary, Pointwise, Row, Product };
 
 Kind
 kind(const Term& term) {
-    const auto value = term.attributes.find("value_kind");
-    if (term.effect != semantics::Effect::Pure
-        || term.alias
-        || !term.writes.empty()
-        || !term.dependencies.empty()
-        || (value != term.attributes.end()
-            && (value->second == "scalar" || value->second == "dimensions")))
+    if (!term.dependencies.empty())
         return Kind::Boundary;
-    if (term.op == "matmul" || term.op == "mm" || term.op == "linear" || term.op == "addmm")
+    switch (tensor_ir::classify(term)) {
+    case tensor_ir::Operator::Product:
         return Kind::Product;
-    if (term.op == "softmax" || term.op == "rms_norm")
+    case tensor_ir::Operator::Reduction:
         return Kind::Row;
-    if (tensor_ir::classify(term.op) == tensor_ir::Operator::Pointwise)
+    case tensor_ir::Operator::Pointwise:
         return Kind::Pointwise;
-    return Kind::Boundary;
+    default:
+        return Kind::Boundary;
+    }
 }
-
-std::optional<Shape>
-shape(const Term& term) {
-    if (!term.type.shape)
-        return {};
-    Shape result;
-    for (const auto& dimension : *term.type.shape) {
-        std::int64_t extent{};
-        const auto end = dimension.data() + dimension.size();
-        const auto [pos, ec] = std::from_chars(dimension.data(), end, extent);
-        if (ec != std::errc{} || pos != end || extent <= 0)
-            return {};
-        result.push_back(extent);
-    }
-    return result;
-}
-
-double
-elements(std::span<const std::int64_t> shape) {
-    double size = 1.;
-    for (auto extent : shape)
-        size *= static_cast<double>(extent);
-    return size;
-}
-
-// Count scalar instructions in the mathematical expression. In particular
-// a sigmoid is not a cheap copy. This is a work proxy, not SFU throughput.
-double
-scalar_ops(const Term& term) {
-    if (term.op == "silu" || term.op == "softmax" || term.op == "rms_norm")
-        return 5;
-    if (term.op == "sigmoid")
-        return 4;
-    if (term.op == "gelu")
-        return 6;
-    return kind(term) == Kind::Boundary ? 0 : 1;
-}
-
-// Price the original region and emitted programs against identical tensor
-// extents. Symbolic extents still permit masked kernels but supply no timing.
-class Pricing {
-    const Terms& terms_;
-    const Options& options_;
-    const LocalBindings* locals_;
-    machine::Target nominal_;
-
-    const machine::Target&
-    target() const {
-        return options_.target ? *options_.target : nominal_;
-    }
-
-    struct Stage {
-        Id result;
-        std::span<const Id> inputs;
-        double workspace{};
-    };
-
-    // At a launch the last-use inputs still coexist with its newly allocated
-    // destination. Count each allocation once, even for repeated operands.
-    // A result without any internal use is a common output of this cut;
-    // a value without a local definition was already live on entry.
-    std::optional<double>
-    peak(const std::vector<Stage>& schedule) const {
-        struct Allocation {
-            std::size_t uses{};
-            double bytes{};
-        };
-
-        std::unordered_map<Id, Allocation> buffers;
-        std::unordered_map<std::string_view, Id> local_values;
-        for (const Stage& stage : schedule)
-            buffers.try_emplace(stage.result);
-        for (const Stage& stage : schedule)
-            for (Id input : stage.inputs)
-                if (auto slot = buffers.find(input); slot != buffers.end())
-                    ++slot->second.uses;
-        double live{}, high{};
-        for (const Stage& stage : schedule) {
-            Allocation& out = buffers.at(stage.result);
-            if (out.uses) {
-                const auto count = size(stage.result);
-                if (!count)
-                    return {};
-                const auto& op = terms_.at(stage.result)->op;
-                const bool predicate = op == "gt"
-                                       || op == "ge"
-                                       || op == "lt"
-                                       || op == "le"
-                                       || op == "eq"
-                                       || op == "ne";
-                out.bytes = *count * (predicate ? 1 : target().element_bytes);
-                live += out.bytes;
-            }
-            high = std::max(high, live + stage.workspace);
-            for (Id input : stage.inputs)
-                if (auto slot = buffers.find(input); slot != buffers.end() && !--slot->second.uses)
-                    live -= slot->second.bytes;
-            // CPython keeps an assigned value after its last tensor use.
-            // Rebinding decrefs the prior value only *after* RHS evaluation.
-            // Pure SSA and device-local fragments have no such owner.
-            if (locals_) {
-                const auto binding = locals_->find(stage.result);
-                if (binding == locals_->end())
-                    continue;
-                auto [it, fresh] = local_values.try_emplace(binding->second, stage.result);
-                if (!fresh) {
-                    Allocation& previous = buffers.at(it->second);
-                    if (!--previous.uses)
-                        live -= previous.bytes;
-                    it->second = stage.result;
-                }
-                ++out.uses;
-            }
-        }
-        return high;
-    }
-
-    std::optional<double>
-    size(Id id) const {
-        const auto dimensions = shape(*terms_.at(id));
-        if (!dimensions)
-            return {};
-        return elements(*dimensions);
-    }
-
-    std::optional<Cost>
-    product(
-        const Term& term,
-        const kernels::Guard* guard = nullptr,
-        bool has_prelude = false
-    ) const {
-        if (term.inputs.size() < 2)
-            return {};
-        const auto lhs = shape(*terms_.at(term.inputs[term.op == "addmm" ? 1 : 0]));
-        const auto output = shape(term);
-        if (!lhs || lhs->size() < 2 || !output || output->empty())
-            return {};
-        const double rows = elements(*lhs) / static_cast<double>(lhs->back());
-        if (rows > kernels::Guard::max_elements)
-            return {};
-        const auto m = static_cast<std::size_t>(rows);
-        const auto k = static_cast<std::size_t>(lhs->back());
-        const auto n = static_cast<std::size_t>(output->back());
-        if (!guard)
-            return machine::gemm(target(), m, k, n);
-        const bool scalar = options_.backend == kernels::Backend::Cuda;
-        return machine::tiled_gemm(
-            target(),
-            m,
-            k,
-            n,
-            guard->block,
-            scalar ? guard->block * guard->block / 32 : guard->warps,
-            scalar ? 1 : kernels::emission::triton_gemm_stages(has_prelude),
-            scalar || options_.dtype == "fp32"
-        );
-    }
-
-public:
-    Pricing(const Terms& terms, const Options& options, const LocalBindings* locals = nullptr)
-        : terms_(terms),
-          options_(options),
-          locals_(locals) {
-        nominal_.element_bytes = options.dtype == "fp32" ? 4 : 2;
-    }
-
-    std::optional<double>
-    local_peak(std::span<const Id> members) const {
-        std::vector<Stage> schedule;
-        for (const Id id : members) {
-            const Term& term = *terms_.at(id);
-            if (kind(term) == Kind::Boundary)
-                continue;
-            double workspace{};
-            if (kind(term) == Kind::Product) {
-                const auto cost = product(term);
-                if (!cost)
-                    return {};
-                workspace = cost->peak_bytes.value_or(0.);
-            }
-            schedule.push_back({id, term.inputs, workspace});
-        }
-        // Instructions of the cut live in one contiguous SSA block. A
-        // launch's internal DFS order may differ from Python source order.
-        std::ranges::sort(schedule, {}, [&](const Stage& stage) {
-            return terms_.at(stage.result);
-        });
-        return peak(schedule);
-    }
-
-    std::optional<Cost>
-    original(std::span<const Id> members) const {
-        const auto& hardware = target();
-        Cost total;
-        std::vector<Stage> schedule;
-        for (const Id id : members) {
-            const Term& term = *terms_.at(id);
-            if (kind(term) == Kind::Product) {
-                const auto matrix = product(term);
-                if (!matrix)
-                    return {};
-                schedule.push_back({id, term.inputs, matrix->peak_bytes.value_or(0.)});
-                total = machine::sequence(total, *matrix);
-                continue;
-            }
-            if (kind(term) == Kind::Boundary)
-                continue;
-            schedule.push_back({id, term.inputs});
-            const auto writes = size(id);
-            if (!writes)
-                return {};
-            double traffic = *writes;
-            Set read;
-            for (const Id arg : term.inputs) {
-                const Term& operand = *terms_.at(arg);
-                if (operand.op == "constant"
-                    || operand.op == "tuple"
-                    || operand.op == "list"
-                    || operand.attributes.contains("value_kind")
-                    || !read.insert(arg).second)
-                    continue;
-                const auto count = size(arg);
-                if (!count)
-                    return {};
-                traffic += *count;
-            }
-            total = machine::sequence(
-                total,
-                machine::estimate(
-                    hardware,
-                    {.work = scalar_ops(term) * *writes,
-                     .bytes = traffic * hardware.element_bytes,
-                     .launches = 1}
-                )
-            );
-        }
-        total.peak_bytes = peak(schedule);
-        return total;
-    }
-
-    std::optional<Cost>
-    emitted(const Launch& launch) const {
-        const auto& hardware = target();
-        const Kernel& kernel = launch.kernel;
-        const auto writes = size(launch.root);
-        const auto lhs = shape(*terms_.at(kernel.inputs.front()));
-        if (!writes || !lhs)
-            return {};
-        const auto guard = kernels::plan_kernel(
-            kernels::kernel_spec(
-                kernel.program,
-                options_.backend,
-                options_.dtype,
-                contract(options_.numerics)
-            ),
-            *lhs
-        );
-        if (!guard.supported)
-            return {};
-        const Term* matrix{};
-        double work{}, prefix_work{};
-        for (const Id id : kernel.members) {
-            const Term& term = *terms_.at(id);
-            if (kind(term) == Kind::Product) {
-                matrix = &term;
-                continue;
-            }
-            if (kind(term) == Kind::Boundary)
-                continue;
-            const auto count = size(id);
-            if (!count)
-                return {};
-            const double instructions = scalar_ops(term) * *count;
-            work += instructions;
-            if (!matrix && launch.prelude)
-                prefix_work += instructions;
-        }
-        double traffic = *writes;
-        Set read;
-        for (const Id id : kernel.inputs) {
-            if (!read.insert(id).second)
-                continue;
-            const auto count = size(id);
-            if (!count)
-                return {};
-            traffic += *count;
-        }
-        Cost cost{
-            .work = work,
-            .bytes = traffic * hardware.element_bytes,
-            .launches = 1,
-            .peak_bytes = 0.
-        };
-        if (!matrix) {
-            if (kernel.program.family != KernelFamily::Pointwise)
-                cost.scratch = guard.block * sizeof(float);
-            cost = machine::estimate(hardware, cost);
-            if (machine::uses_ktier(hardware)
-                && hardware.eager
-                && options_.backend == kernels::Backend::Triton
-                && hardware.triton_wrapper_us > 0.
-                && cost.demand
-                && !cost.demand->steps.empty()) {
-                cost.demand->steps.front().triton_wrapper_us += hardware.triton_wrapper_us;
-                cost.demand->steps.front().regime = calibration::LaunchRegime::EagerTritonPython;
-                const auto pred =
-                    calibration::predict(machine::resolved_calibration(hardware), *cost.demand);
-                cost.us = pred.us;
-                cost.log_sigma = pred.log_sigma;
-            }
-            return cost;
-        }
-        const auto matrix_cost = product(*matrix, &guard, launch.prelude.has_value());
-        if (!matrix_cost)
-            return {};
-        if (machine::uses_ktier(hardware)
-            && matrix_cost->demand
-            && !matrix_cost->demand->steps.empty()) {
-            const auto hierarchy = machine::resolved_hierarchy(hardware);
-            const auto cal = machine::resolved_calibration(hardware);
-            const auto regime = hardware.eager ? calibration::LaunchRegime::EagerHost
-                                               : calibration::LaunchRegime::GraphReplay;
-            const double scalar_rate =
-                hardware.scalar_flops > 0 ? hardware.scalar_flops : hardware.peak_flops;
-            double prelude_req = cost.bytes;
-            double prelude_ws = cost.bytes;
-            double prelude_dram_scale = 1.;
-            if (launch.prelude) {
-                const double m = elements(*lhs) / static_cast<double>(lhs->back());
-                const double n = *writes / m;
-                const double extra = std::ceil(n / guard.block) - 1.;
-                if (hardware.sms)
-                    cost.occupancy =
-                        std::min(1., std::ceil(m / guard.block) * (1. + extra) / hardware.sms);
-                cost.work += prefix_work * extra;
-                const double prefix_bytes =
-                    elements(*lhs) * launch.prelude->input_count * hardware.element_bytes;
-                // Compulsory first read of prelude inputs has working set `prefix_bytes`,
-                // while sibling N-tile CTAs sharing the same M-row reuse a 2*block row panel
-                // in L2 instead of spilling the full matrix on every extra N tile.
-                const double row_panel = std::min(
-                    prefix_bytes,
-                    2. * guard.block * lhs->back() * launch.prelude->input_count
-                        * hardware.element_bytes
-                );
-                const double h_row =
-                    (hardware.cache_regime == resources::CacheRegime::Warm
-                     && hardware.cache_bytes > 0.
-                     && row_panel > 0.)
-                        ? 1. / (1. + std::pow(row_panel / hardware.cache_bytes, 4.))
-                        : 0.;
-                if (row_panel > hardware.cache_bytes)
-                    cost.bytes += prefix_bytes * extra;
-                prelude_req = std::max(cost.bytes, prefix_bytes * (extra + 1.));
-                prelude_ws = std::max(cost.bytes, prefix_bytes);
-                if (extra > 0.)
-                    prelude_dram_scale = (1. + extra * (1. - h_row)) / (1. + extra);
-            }
-            const double active =
-                std::clamp(cost.occupancy, std::numeric_limits<double>::min(), 1.);
-            const double scalar_comp_us =
-                scalar_rate > 0. ? 1e6 * (cost.work / (scalar_rate * active)) : 0.;
-            const double active_units =
-                active * static_cast<double>(std::max<std::size_t>(1, hardware.sms));
-            calibration::StepDemand scalar_step = calibration::step_from_hierarchy(
-                hierarchy,
-                scalar_comp_us,
-                prelude_req,
-                prelude_ws,
-                prelude_ws,
-                active_units,
-                1.,
-                hardware.launch_us,
-                0.,
-                1.,
-                1.,
-                0.,
-                0.,
-                0.,
-                regime,
-                hardware.cache_regime
-            );
-            scalar_step.tier_t_us[2] *= prelude_dram_scale;
-            calibration::ProgramDemand fused = *matrix_cost->demand;
-            auto& step = fused.steps.front();
-            step.t_compute_us = std::max(step.t_compute_us, scalar_step.t_compute_us);
-            for (std::size_t i = 0; i < step.tier_t_us.size(); ++i)
-                step.tier_t_us[i] = std::max(step.tier_t_us[i], scalar_step.tier_t_us[i]);
-            if (hardware.eager
-                && options_.backend == kernels::Backend::Triton
-                && hardware.triton_wrapper_us > 0.
-                && step.triton_wrapper_us <= 0.) {
-                step.triton_wrapper_us = hardware.triton_wrapper_us;
-                step.regime = calibration::LaunchRegime::EagerTritonPython;
-            }
-            const calibration::Prediction pred = calibration::predict(cal, fused);
-            cost.scratch = matrix_cost->scratch;
-            cost.bytes = std::max(cost.bytes, matrix_cost->bytes);
-            cost.work += matrix_cost->work;
-            cost.occupancy = std::min(cost.occupancy, matrix_cost->occupancy);
-            cost.us = pred.us;
-            cost.log_sigma = pred.log_sigma;
-            cost.demand = std::move(fused);
-            return cost;
-        }
-        double cache_us{};
-        if (launch.prelude) {
-            // A different CTA owns each N tile. Its LHS scalar work repeats
-            // even if the corresponding HBM lines are retained in L2.
-            const double m = elements(*lhs) / static_cast<double>(lhs->back());
-            const double n = *writes / m;
-            const double extra = std::ceil(n / guard.block) - 1.;
-            // The prelude inherits the matrix grid. A narrow projection
-            // cannot drive all SMs as a flat elementwise launch would.
-            if (hardware.sms)
-                cost.occupancy =
-                    std::min(1., std::ceil(m / guard.block) * (1. + extra) / hardware.sms);
-            cost.work += prefix_work * extra;
-            const double prefix_bytes =
-                elements(*lhs) * launch.prelude->input_count * hardware.element_bytes;
-            if (prefix_bytes > hardware.cache_bytes)
-                cost.bytes += prefix_bytes * extra;
-            if (hardware.cache_bandwidth > 0)
-                cache_us = hardware.launch_us
-                           + 1e6 * prefix_bytes * (extra + 1.) / hardware.cache_bandwidth;
-        }
-        cost.scratch = matrix_cost->scratch;
-        // Matrix engine and scalar paths are separate resources. Compare
-        // their walls, charging only one launch for the fused tile.
-        cost.bytes = std::max(cost.bytes, matrix_cost->bytes);
-        cost = machine::estimate(hardware, cost);
-        cost.us = std::max({cost.us, matrix_cost->us, cache_us});
-        cost.work += matrix_cost->work;
-        cost.occupancy = std::min(cost.occupancy, matrix_cost->occupancy);
-        return cost;
-    }
-
-    std::optional<Cost>
-    sequence(
-        const std::vector<Launch>& launches,
-        std::span<const Id> before = {},
-        std::span<const Id> after = {}
-    ) const {
-        Cost result;
-        std::vector<Stage> schedule;
-        bool known = true;
-        const auto library = [&](std::span<const Id> members) {
-            for (const Id id : members) {
-                const Term& term = *terms_.at(id);
-                if (kind(term) == Kind::Boundary)
-                    continue;
-                const auto operation = original(std::span<const Id>(&id, 1));
-                if (operation)
-                    result = machine::sequence(result, *operation);
-                else
-                    known = false;
-                schedule.push_back(
-                    {id, term.inputs, operation ? operation->peak_bytes.value_or(0.) : 0.}
-                );
-            }
-        };
-        library(before);
-        for (const auto& launch : launches) {
-            schedule.push_back({launch.root, launch.kernel.inputs});
-            const auto cost = emitted(launch);
-            if (!cost)
-                known = false;
-            else
-                result = machine::sequence(result, *cost);
-        }
-        library(after);
-        if (!known)
-            result = Cost{.launches = schedule.size()};
-        result.peak_bytes = peak(schedule);
-        return result;
-    }
-
-    std::optional<Cost>
-    mixed(Id root, const Candidate& candidate) const {
-        const std::span<const Id> library(candidate.library);
-        const std::size_t prefix = candidate.strategy == Strategy::LibraryConsumers
-                                           && !library.empty()
-                                           && library.front() == root
-                                       ? 1
-                                       : 0;
-        return sequence(candidate.launches, library.first(prefix), library.subspan(prefix));
-    }
-};
 
 struct Vertex {
     Kind kind{};
@@ -565,40 +228,132 @@ struct Vertex {
     Id group{};
     Ids users{};
     bool exposed{};
+    std::size_t position{};
 };
+
+bool
+separate_bias(const Kernel& kernel, const Terms& terms) {
+    return kernel.program.family == KernelFamily::Gemm
+           && kernel.program.bias
+           && std::ranges::any_of(kernel.members, [&](Id id) { return terms.at(id)->op == "add"; });
+}
+
+// For untimed cuts, compare the panel traffic of the actual schedule
+// against the intermediate it removes. These are requests by thread
+// blocks, not predictions of DRAM misses or elapsed time. Only an observed
+// or modeled target can price cache reuse and occupancy.
+bool
+retain_product(const Terms& terms, const Options& options, const Launch& launch) {
+    const Kernel& kernel = launch.kernel;
+    const KernelProgram& program = kernel.program;
+    if (program.family != KernelFamily::Gemm || kernel.implementation != Implementation::Generated)
+        return false;
+    const std::size_t activations =
+        std::ranges::count_if(
+            program.program,
+            [](const auto& step) { return step.op != kernels::Op::Constant; }
+        )
+        + separate_bias(kernel, terms);
+    if (!activations && !launch.prelude)
+        return true;
+    const auto& lhs = operand_type(terms, kernel.inputs.front());
+    const auto left = machine::projection_matrix(lhs);
+    const auto result = machine::projection_matrix(terms.at(launch.root)->type);
+    if (!left || !result)
+        return kernel.prepared_weight.has_value();
+    const double m = left->rows, k = left->cols, n = result->cols;
+    const auto shape = static_shape(lhs);
+    if (!shape)
+        return false;
+    const auto guard = kernels::plan_kernel(
+        program,
+        options.backend,
+        kernel.dtype,
+        contract(options.numerics),
+        *shape
+    );
+    if (!guard.supported || !guard.block)
+        return false;
+    const double rows = guard.block, columns = program.matrix.tile_n(guard.block);
+    if (kernel.prepared_weight) {
+        // A frozen transpose replaces strided gathers with coalesced loads.
+        // Charge its read and write against the lifetime of the removed
+        // intermediate. Unknown reuse receives credit for one invocation.
+        const double reuse = options.target ? std::max<std::size_t>(1, options.target->reuse) : 1;
+        const double saved = m * (activations * n + (launch.prelude ? k : 0.));
+        return m < rows || saved * reuse < k * n;
+    }
+    // A dense, coalesced dot has no gather/predication disadvantage.
+    // A scalar IEEE transpose, a partial output tile, or a rematerialized
+    // left operand must recover its extra panel requests through fusion.
+    if (!launch.prelude && !(kernel.dtype == "fp32" && program.transpose_b) && n >= columns)
+        return false;
+    const double inputs = launch.prelude ? launch.prelude->input_count : 1;
+    const double rereads =
+        (std::ceil(n / columns) - 1.) * m * k * inputs + (std::ceil(m / rows) - 1.) * k * n;
+    const double saved = 2. * m * (activations * n + (launch.prelude ? k : 0.));
+    return rereads >= saved;
+}
 
 // Partition a straight-line island in reverse dataflow order. Users of a
 // diamond may agree on one launch, even when the producer has several uses.
 // Only disagreement creates a materialization boundary worth reconsidering.
 class Partition {
+    // A mathematical program can have either or both providers. In
+    // particular, framework projections do not inherit device codegen's
+    // precision table, index width or workgroup geometry.
+    struct Program {
+        Kernel body;
+        bool generated;
+        std::optional<Strategy> library;
+    };
+
     const Terms& terms_;
+    const semantics::Computation& computation_;
     const Options& options_;
-    Pricing pricing_;
     std::unordered_map<Id, Vertex> vertices_;
     std::map<Id, Ids> groups_;
-    std::map<Id, Kernel> programs_;
+    std::map<Id, Program> programs_;
+    std::unordered_map<Id, Ids> metadata_;
+    std::optional<fusion::Graph> dependencies_;
 
     bool
-    valid(const KernelProgram& program, Id first) const {
-        const auto dims = shape(*terms_.at(first));
-        return kernels::plan_kernel(
-                   kernels::kernel_spec(
-                       program,
-                       options_.backend,
-                       options_.dtype,
-                       contract(options_.numerics)
-                   ),
-                   dims ? std::span<const std::int64_t>(*dims) : std::span<const std::int64_t>{}
-        )
-            .supported;
+    valid(const KernelProgram& program, Id first, std::string_view dtype) const {
+        const auto dims = kernel_shape(operand_type(terms_, first), program);
+        return dims
+               && kernels::plan_kernel(
+                      program,
+                      options_.backend,
+                      dtype,
+                      contract(options_.numerics),
+                      *dims
+               )
+                      .supported;
     }
 
-    std::optional<Kernel>
-    compile(Id root, const Ids& members) const {
+    std::optional<Program>
+    compile(Id root, std::span<const Id> members) const {
         auto program = lower(terms_, root, members);
-        if (!program || !valid(program->program, program->inputs.front()))
+        if (!program)
             return {};
-        return program;
+        program->dtype = arithmetic_dtype(terms_, options_, root, program->inputs);
+        const bool generated = valid(program->program, program->inputs.front(), program->dtype);
+        std::optional<Strategy> library;
+        if (program->program.family == KernelFamily::Gemm) {
+            if (options_.numerics != rewrites::Numerics::Exact
+                && program->program.program.empty()
+                && separate_bias(*program, terms_))
+                library = Strategy::NamedLibrary;
+            else if (library_epilogue(*program))
+                library = Strategy::LibraryEpilogue;
+        }
+        if (!generated && !library)
+            return {};
+        if (generated && program->program.family == KernelFamily::Gemm)
+            schedule_product(*program, terms_, options_.for_dtype(program->dtype));
+        if (const auto it = metadata_.find(root); it != metadata_.end())
+            program->metadata = it->second;
+        return Program{std::move(*program), generated, library};
     }
 
     static bool
@@ -607,21 +362,70 @@ class Partition {
                                        : from == Kind::Product && to == Kind::Pointwise;
     }
 
+    // A row's own bound axis is consumed by lowering. Remove a metadata
+    // use of its data operand only if *all* uses of that metadata stay
+    // within the same query. A returned shape or another reader still
+    // requires the original tensor at the point where its shape is read.
     void
-    partition(const tensor_ir::Block& block, const Set& rewritten) {
-        Set scheduled;
-        for (const auto& launch : block.launches)
-            scheduled.insert(launch.members.begin(), launch.members.end());
+    fold_axes(const Term& row) {
+        const auto axis =
+            semantics::option_slot(row, row.op == "softmax" ? "dim" : "normalized_shape");
+        if (!axis || row.inputs.empty())
+            return;
+        const Id data = row.inputs[semantics::data_slot(row)];
+        const auto producer = vertices_.find(data);
+        if (producer == vertices_.end() || producer->second.users.size() < 2)
+            return;
+        Ids pending{row.inputs[*axis]};
+        Set private_reads;
+        while (!pending.empty()) {
+            const Id id = pending.back();
+            pending.pop_back();
+            if (id == data || private_reads.contains(id) || !vertices_.contains(id))
+                continue;
+            const Term& term = *terms_.at(id);
+            const auto value = semantics::value_kind(term);
+            if (term.inputs.empty()
+                || (value != semantics::ValueKind::Scalar
+                    && value != semantics::ValueKind::Dimensions)
+                || term.effect != semantics::Effect::Pure
+                || !term.dependencies.empty()
+                || !term.writes.empty())
+                continue;
+            private_reads.insert(id);
+            pending.insert(pending.end(), term.inputs.begin(), term.inputs.end());
+        }
+        if (private_reads.empty())
+            return;
+        for (const Id id : private_reads) {
+            const auto& v = vertices_.at(id);
+            if (v.exposed || std::ranges::any_of(v.users, [&](Id user) {
+                    return user != row.id && !private_reads.contains(user);
+                }))
+                return;
+        }
+        const auto folded = std::erase_if(producer->second.users, [&](Id user) {
+            return private_reads.contains(user);
+        });
+        if (folded) {
+            Ids& metadata = metadata_[row.id];
+            metadata.assign(private_reads.begin(), private_reads.end());
+            std::ranges::sort(metadata, {}, [&](Id id) { return vertices_.at(id).position; });
+        }
+    }
+
+    void
+    partition(const tensor_ir::Block& block) {
+        vertices_.reserve(block.instructions.size());
         std::size_t epoch = 0;
         for (const auto& instruction : block.instructions) {
             const Term& term = instruction.term;
             const Id id = term.id;
             if (term.effect != semantics::Effect::Pure || !term.dependencies.empty())
                 ++epoch;
-            Kind role = kind(term);
-            if (rewritten.contains(id) || !scheduled.contains(id))
-                role = Kind::Boundary;
-            vertices_.emplace(id, Vertex{role, epoch, id});
+            Vertex& value = vertices_.try_emplace(id).first->second;
+            value.epoch = epoch;
+            value.position = vertices_.size() - 1;
             for (const Id input : term.inputs) {
                 auto parent = vertices_.find(input);
                 if (parent == vertices_.end())
@@ -634,6 +438,14 @@ class Partition {
         for (const Id output : block.outputs)
             if (auto vertex = vertices_.find(output); vertex != vertices_.end())
                 vertex->second.exposed = true;
+        for (const auto& launch : block.launches)
+            for (const Id id : launch.members) {
+                const Term& term = *terms_.at(id);
+                Vertex& vertex = vertices_.at(id);
+                vertex.kind = kind(term);
+                if (vertex.kind == Kind::Row)
+                    fold_axes(term);
+            }
         group(block);
         // A non-last-axis reduction or an unsupported scalar mode is a
         // boundary, not a reason to discard the whole surrounding island.
@@ -643,13 +455,58 @@ class Partition {
             if (programs_.contains(root) || members.size() < 2)
                 continue;
             for (const Id id : members)
-                if (!compile(id, {id})) {
+                if (!compile(id, std::span(&id, 1))) {
                     vertices_.at(id).kind = Kind::Boundary;
                     split = true;
                 }
         }
         if (split)
             group(block);
+    }
+
+    // A many-input pointwise join may be a legal kernel on its own but
+    // cannot always run inside a GEMM accumulator. Preserve each independent
+    // matrix arm up to that join, including any locally feasible epilogue.
+    // This also exposes the matrix to prelude fusion on the opposite edge.
+    void
+    product_arm(Id matrix, Id group) {
+        Ids path{matrix};
+        for (;;) {
+            const Vertex& vertex = vertices_.at(path.back());
+            if (vertex.exposed || vertex.users.size() != 1)
+                break;
+            const Id use = vertex.users.front();
+            const Vertex& consumer = vertices_.at(use);
+            if (consumer.group != group || consumer.kind != Kind::Pointwise)
+                break;
+            const Term& term = *terms_.at(use);
+            const bool joins = std::ranges::any_of(term.inputs, [&](Id operand) {
+                const auto input = terms_.find(operand);
+                return operand != path.back()
+                       && (input == terms_.end() || input->second->op != "constant");
+            });
+            // A column bias can still be absorbed by the matrix load.
+            if (joins && (path.size() > 1 || term.op != "add"))
+                break;
+            path.push_back(use);
+            if (joins)
+                break;
+        }
+        std::optional<Program> best;
+        // An unsupported epilogue need not suppress the preceding operations.
+        // Query the backend once for a complete arm, then bisect failures.
+        std::size_t accepted = 0, rejected = path.size() + 1, n = path.size();
+        while (rejected > accepted + 1) {
+            auto candidate = compile(path[n - 1], std::span(path).first(n));
+            if (candidate) {
+                best = std::move(candidate);
+                accepted = n;
+            } else
+                rejected = n;
+            n = accepted + (rejected - accepted) / 2;
+        }
+        if (best)
+            programs_.try_emplace(path[accepted - 1], std::move(*best));
     }
 
     void
@@ -676,12 +533,15 @@ class Partition {
         }
         for (const auto& [root, members] : groups_) {
             auto program = compile(root, members);
-            if (!program && vertices_.at(root).kind == Kind::Pointwise) {
+            if (!program && members.size() > 1) {
                 Ids suffix;
-                for (Id id : members)
-                    if (vertices_.at(id).kind == Kind::Pointwise)
+                for (Id id : members) {
+                    if (vertices_.at(id).kind == Kind::Product)
+                        product_arm(id, root);
+                    else
                         suffix.push_back(id);
-                if (suffix.size() < members.size())
+                }
+                if (!suffix.empty() && suffix.size() < members.size())
                     program = compile(root, suffix);
             }
             if (program)
@@ -699,19 +559,84 @@ class Partition {
     }
 
     void
-    add(Choice& choice, Strategy strategy, std::vector<Launch> launches) const {
+    add(Choice& choice,
+        Strategy strategy,
+        std::vector<Launch> launches,
+        Ids library = {},
+        std::size_t prefix = 0) const {
         if (launches.empty())
             return;
-        auto cost = pricing_.sequence(launches);
+        Candidate candidate{strategy, std::move(launches), {}, std::move(library)};
+        candidate.library_prefix = prefix;
+        if (choice.dtype.empty())
+            choice.dtype = candidate.launches.front().kernel.dtype;
+        const Options local = options_.for_dtype(choice.dtype);
+        const Pricing pricing(terms_, local);
+        if (choice.alternatives.empty())
+            choice.original = pricing.original(choice.members);
+        candidate.cost = pricing.mixed(candidate);
         // The fixed tile can exceed a profile's workgroup resources even
         // while the same matrix has a feasible library implementation.
-        if (cost && !std::isfinite(cost->us))
+        if (candidate.cost && !std::isfinite(candidate.cost->us))
             return;
-        choice.alternatives.push_back({strategy, std::move(launches), cost});
+        choice.alternatives.push_back(std::move(candidate));
+    }
+
+    // A view can reverse the address map, but only a prepared state tensor
+    // changes the contiguous dimension. Keep the logical weight port for
+    // invalidation and reference execution. A fresh schedule describes the
+    // new physical order, including its register and shared-panel footprint.
+    void
+    add_prepared(Choice& choice, const Launch& source) const {
+        const Kernel& program = source.kernel;
+        if (!options_.frozen
+            || options_.training
+            || options_.backend != kernels::Backend::Triton
+            || program.program.family != KernelFamily::Gemm
+            || !program.program.transpose_b
+            || program.dtype != "fp32")
+            return;
+        const Id weight = program.inputs[program.inputs.size() - 1 - program.program.bias];
+        const auto* state = computation_.state(weight);
+        if (!state || state->absent)
+            return;
+        Launch prepared = source;
+        Kernel& kernel = prepared.kernel;
+        kernel.prepared_weight = weight;
+        kernel.program.transpose_b = false;
+        schedule_product(
+            kernel,
+            terms_,
+            options_.for_dtype(kernel.dtype),
+            source.prelude.has_value()
+        );
+        add(choice,
+            source.prelude ? Strategy::PrepackTile : Strategy::PrepackEpilogue,
+            {std::move(prepared)});
+    }
+
+    // A jointly scheduled region cannot import one of its own results
+    // through an external path. Build this index once, only for blocks
+    // with an actual fanout. SSA IDs may differ from execution order.
+    const fusion::Graph&
+    dependencies(const tensor_ir::Block& block) {
+        if (!dependencies_) {
+            Ids order;
+            std::vector<Ids> parents;
+            order.reserve(block.instructions.size());
+            parents.reserve(block.instructions.size());
+            for (const auto& item : block.instructions) {
+                order.push_back(item.term.id);
+                auto& edges = parents.emplace_back(item.term.inputs);
+                edges.insert(edges.end(), item.fences.begin(), item.fences.end());
+            }
+            dependencies_.emplace(order, parents);
+        }
+        return *dependencies_;
     }
 
     std::optional<Choice>
-    fanout(Id root, const Kernel& producer) const {
+    fanout(const tensor_ir::Block& block, Id root, const Kernel& producer) {
         const Vertex& vertex = vertices_.at(root);
         if (producer.program.family != KernelFamily::Pointwise
             || vertex.exposed
@@ -727,27 +652,38 @@ class Partition {
         if (sinks.size() < 2)
             return {};
         Choice choice{root, producer.members};
+        choice.topology = Topology::Fanout;
+        choice.outputs.assign(sinks.begin(), sinks.end());
+        std::ranges::sort(choice.outputs, {}, [&](Id id) { return vertices_.at(id).position; });
         std::vector<Launch> material, recomputed;
         material.push_back({root, producer});
-        for (const Id sink : sinks) {
+        Ids closure;
+        for (const Id sink : choice.outputs) {
             const auto match = programs_.find(sink);
-            if (match == programs_.end())
+            if (match == programs_.end() || !match->second.generated)
                 return {};
-            const Kernel& consumer = match->second;
+            const Kernel& consumer = match->second.body;
             if (consumer.program.family == KernelFamily::Gemm
                 || std::ranges::find(consumer.inputs, root) == consumer.inputs.end())
                 return {};
             Ids joined = producer.members;
             joined.insert(joined.end(), consumer.members.begin(), consumer.members.end());
             auto combined = compile(sink, joined);
-            if (!combined)
+            if (!combined || !combined->generated)
                 return {};
+            closure.insert(
+                closure.end(),
+                combined->body.metadata.begin(),
+                combined->body.metadata.end()
+            );
             choice.members
                 .insert(choice.members.end(), consumer.members.begin(), consumer.members.end());
             material.push_back({sink, consumer});
-            recomputed.push_back({sink, std::move(*combined)});
+            recomputed.push_back({sink, std::move(combined->body)});
         }
-        choice.original = pricing_.original(choice.members);
+        closure.insert(closure.end(), choice.members.begin(), choice.members.end());
+        if (!dependencies(block).convex(closure))
+            return {};
         if (choice.members.size() > material.size()) {
             // Compare against ordinary local fusion on exactly the same
             // live boundary. Pricing those launches as disjoint regions
@@ -759,13 +695,144 @@ class Partition {
                 else
                     mixed.library.push_back(launch.root);
             }
+            mixed.library_prefix = !mixed.library.empty() && mixed.library.front() == root;
             add(choice, Strategy::Materialize, std::move(material));
-            if (!mixed.library.empty()) {
-                mixed.cost = pricing_.mixed(root, mixed);
-                choice.alternatives.push_back(std::move(mixed));
-            }
+            if (!mixed.library.empty())
+                add(choice,
+                    mixed.strategy,
+                    std::move(mixed.launches),
+                    std::move(mixed.library),
+                    mixed.library_prefix);
         }
         add(choice, Strategy::Recompute, std::move(recomputed));
+        if (choice.alternatives.empty())
+            return {};
+        return choice;
+    }
+
+    // A tile may read the entire channel pack directly in register order.
+    // Every projection must be internal to this schedule; an escaping value
+    // or a competing user needs a separate materialization decision.
+    std::optional<ProjectionPack>
+    projection_pack(const Kernel& producer) const {
+        if (!options_.frozen || producer.inputs.size() < 2)
+            return {};
+        if (options_.policy) {
+            if (!rewrites::pack(producer.inputs.size(), *options_.policy).apply)
+                return {};
+        } else {
+            const rewrites::RewritePolicy policy{.numerics = options_.numerics};
+            if (!rewrites::pack(producer.inputs.size(), policy).apply)
+                return {};
+        }
+        ProjectionPack pack{};
+        const Set internal(producer.members.begin(), producer.members.end());
+        const Vertex& sink = vertices_.at(producer.members.back());
+        for (const Id id : producer.inputs) {
+            const auto v = vertices_.find(id);
+            if (v == vertices_.end()
+                || v->second.kind != Kind::Product
+                || v->second.epoch != sink.epoch
+                || v->second.exposed
+                || !std::ranges::all_of(v->second.users, [&](Id user) {
+                       return internal.contains(user);
+                   }))
+                return {};
+            const auto projection =
+                semantics::state_projection(*terms_.at(id), computation_, terms_);
+            if (!projection)
+                return {};
+            if (pack.projections.empty())
+                pack.input = projection->input;
+            else if (projection->input != pack.input)
+                return {};
+            pack.projections.push_back(id);
+            pack.bias |= projection->bias.has_value();
+        }
+        return pack;
+    }
+
+    void
+    compose_pack(Choice& choice, const ProjectionPack& pack) const {
+        const std::size_t ordinary = choice.alternatives.size();
+        choice.alternatives.reserve(ordinary + 2);
+        for (std::size_t i = 0; i < ordinary; ++i) {
+            Candidate& candidate = choice.alternatives[i];
+            if (candidate.strategy == Strategy::TileRecompute
+                || candidate.strategy == Strategy::PrepackTile) {
+                Candidate& combined = choice.alternatives.emplace_back(candidate);
+                combined.strategy = candidate.strategy == Strategy::TileRecompute
+                                        ? Strategy::PackTileRecompute
+                                        : Strategy::PrepackJoint;
+                combined.pack = pack;
+            }
+            candidate.library.insert(
+                candidate.library.begin(),
+                pack.projections.begin(),
+                pack.projections.end()
+            );
+            candidate.library_prefix += pack.projections.size();
+        }
+        choice.members
+            .insert(choice.members.begin(), pack.projections.begin(), pack.projections.end());
+        price_projection_pack(terms_, options_.for_dtype(choice.dtype), pack, choice);
+    }
+
+    std::optional<Launch>
+    with_prelude(Id root, const Kernel& product, const Kernel& producer) const {
+        const auto& shape0 = operand_type(terms_, producer.inputs.front()).shape;
+        if (shape0 && shape0->empty())
+            return {};
+        Kernel fused = product;
+        fused.inputs.erase(fused.inputs.begin());
+        fused.inputs.insert(fused.inputs.begin(), producer.inputs.begin(), producer.inputs.end());
+        fused.members
+            .insert(fused.members.begin(), producer.members.begin(), producer.members.end());
+        KernelProgram prefix = producer.program;
+        for (const Id input : producer.inputs) {
+            const auto& shape1 = operand_type(terms_, input).shape;
+            if (shape0 && shape1 && *shape0 != *shape1)
+                return {};
+        }
+        // Known equal extents and unknown dynamic extents share one kernel:
+        // the launcher flattens equal leading dimensions before dispatch.
+        prefix.broadcast_inputs.clear();
+        schedule_product(fused, terms_, options_.for_dtype(fused.dtype), true);
+        return Launch{root, std::move(fused), std::move(prefix)};
+    }
+
+    // Two products share the activation between them. The producer's
+    // epilogue and the consumer's tiled prelude are alternative homes for
+    // that same computation. Compare them on the full live boundary.
+    std::optional<Choice>
+    pipeline(Id root, const Kernel& product, const Kernel& producer) const {
+        const auto matrix = std::ranges::find_if(producer.members, [&](Id id) {
+            return kind(*terms_.at(id)) == Kind::Product;
+        });
+        if (matrix == producer.members.end() || matrix + 1 == producer.members.end())
+            return {};
+        const Id left = product.inputs.front();
+        const auto elementwise = compile(left, Ids(matrix + 1, producer.members.end()));
+        if (!elementwise
+            || !elementwise->generated
+            || elementwise->body.program.family != KernelFamily::Pointwise
+            || elementwise->body.inputs.size() != 1
+            || elementwise->body.inputs.front() != *matrix)
+            return {};
+        auto fused = with_prelude(root, product, elementwise->body);
+        if (!fused)
+            return {};
+        Choice choice{root, producer.members};
+        choice.topology = Topology::Pipeline;
+        choice.members.insert(choice.members.end(), product.members.begin(), product.members.end());
+        if (count(product) > 1)
+            add(choice, Strategy::Materialize, {{left, producer}, {root, product}});
+        add(choice, Strategy::LibraryGemm, {{left, producer}}, product.members);
+        Ids prior(producer.members.begin(), matrix + 1);
+        const std::size_t before = prior.size();
+        add(choice, Strategy::TileRecompute, {std::move(*fused)}, std::move(prior), before);
+        if (choice.alternatives.empty())
+            return {};
         return choice;
     }
 
@@ -776,67 +843,94 @@ class Partition {
             return {};
         const Id left = product.inputs.front();
         const auto found = programs_.find(left);
-        if (found == programs_.end() || found->second.program.family != KernelFamily::Pointwise)
+        if (found == programs_.end() || !found->second.generated)
             return {};
         const Vertex& edge = vertices_.at(left);
         if (edge.exposed || edge.epoch != vertices_.at(root).epoch || edge.users.size() != 1)
             return {};
-        const Kernel& producer = found->second;
-        const auto& shape0 = terms_.at(producer.inputs.front())->type.shape;
-        if (shape0 && shape0->size() < 2)
+        const Kernel& producer = found->second.body;
+        if (producer.program.family == KernelFamily::Gemm)
+            return pipeline(root, product, producer);
+        if (producer.program.family != KernelFamily::Pointwise)
             return {};
-        Kernel fused = product;
-        fused.inputs.erase(fused.inputs.begin());
-        fused.inputs.insert(fused.inputs.begin(), producer.inputs.begin(), producer.inputs.end());
-        fused.members
-            .insert(fused.members.begin(), producer.members.begin(), producer.members.end());
-        KernelProgram prefix = producer.program;
-        for (auto index : prefix.broadcast_inputs) {
-            const auto& shape1 = terms_.at(producer.inputs[index])->type.shape;
-            if (shape0 && shape1 && *shape0 != *shape1)
-                return {};
-        }
-        // Known equal extents and unknown dynamic extents share one kernel:
-        // the launcher flattens equal leading dimensions before dispatch.
-        prefix.broadcast_inputs.clear();
-        Choice choice{root, fused.members, pricing_.original(fused.members)};
+        auto fused = with_prelude(root, product, producer);
+        if (!fused)
+            return {};
+        Choice choice{root, fused->kernel.members};
+        choice.topology = Topology::Tile;
         if (count(producer) > 1 || count(product) > 1)
             add(choice, Strategy::Materialize, {{left, producer}, {root, product}});
-        if (producer.members.size() > 1) {
-            std::vector<Launch> launch{{left, producer}};
-            const auto cost = pricing_.sequence(launch, {}, product.members);
-            choice.alternatives.push_back(
-                {Strategy::LibraryGemm, std::move(launch), cost, product.members}
-            );
-        }
-        add(choice, Strategy::TileRecompute, {{root, std::move(fused), std::move(prefix)}});
+        if (producer.members.size() > 1)
+            add(choice, Strategy::LibraryGemm, {{left, producer}}, product.members);
+        const auto partial = choice.alternatives.size();
+        add(choice, Strategy::TileRecompute, {*fused});
+        add_prepared(choice, *fused);
         if (choice.alternatives.empty())
             return {};
+        if (choice.alternatives.size() > partial)
+            if (const auto pack = projection_pack(producer))
+                compose_pack(choice, *pack);
         return choice;
     }
 
+    bool
+    library_epilogue(const Kernel& kernel) const {
+        if (options_.training
+            || options_.numerics != rewrites::Numerics::Numerical
+            || kernel.inputs.size() != 3
+            || !kernels::supports_library_epilogue(kernel.program, kernel.dtype))
+            return false;
+        // The vendor entry receives two matrix factors and a vector bias.
+        // K=0 bypasses the epilogue and unit extents use a separate launch.
+        // Symbolic axes are resolved by the same invocation contract at bind time.
+        const auto& weight = operand_type(terms_, kernel.inputs[1]).shape;
+        const auto& bias = operand_type(terms_, kernel.inputs[2]).shape;
+        if (bias && bias->size() != 1)
+            return false;
+        return !weight
+               || (weight->size() == 2 && std::ranges::none_of(*weight, [](const auto& axis) {
+                       return axis == "0" || axis == "1";
+                   }));
+    }
+
 public:
-    Partition(const Terms& terms, const Options& options)
+    Partition(const Terms& terms, const semantics::Computation& computation, const Options& options)
         : terms_(terms),
-          options_(options),
-          pricing_(terms, options) {}
+          computation_(computation),
+          options_(options) {}
 
     void
-    collect(const tensor_ir::Block& block, const Set& rewritten, std::vector<Choice>& result) {
+    collect(const tensor_ir::Block& block, std::vector<Choice>& result) {
         if (block.launches.empty())
             return;
-        partition(block, rewritten);
-        for (const auto& [root, program] : programs_) {
-            if (auto choice = fanout(root, program))
-                result.push_back(std::move(*choice));
-            if (auto choice = tile(root, program))
-                result.push_back(std::move(*choice));
-            if (count(program) > 1
-                || (program.program.family == KernelFamily::Gemm
-                    && program.program.bias
-                    && program.members.size() > 1)) {
-                Choice choice{root, program.members, pricing_.original(program.members)};
-                add(choice, Strategy::Fuse, {{root, program}});
+        partition(block);
+        for (const auto& [root, providers] : programs_) {
+            const Kernel& program = providers.body;
+            if (providers.generated) {
+                if (auto choice = fanout(block, root, program))
+                    result.push_back(std::move(*choice));
+                if (auto choice = tile(root, program))
+                    result.push_back(std::move(*choice));
+            }
+            if (providers.library
+                || count(program) > 1
+                || program.program.family == KernelFamily::LayerNorm
+                || program.program.family == KernelFamily::RmsNorm) {
+                Choice choice{root, program.members};
+                const bool projection = providers.library == Strategy::NamedLibrary;
+                if (providers.generated) {
+                    add(choice, Strategy::Fuse, {{root, program}});
+                    if (!projection && program.program.family == KernelFamily::Gemm)
+                        add_prepared(choice, {root, program});
+                }
+                if (providers.library) {
+                    Kernel library = program;
+                    library.implementation =
+                        projection ? Implementation::Framework : Implementation::LibraryEpilogue;
+                    if (projection)
+                        choice.pattern = Pattern{Pattern::Kind::Projection, "linear"};
+                    add(choice, *providers.library, {{root, std::move(library)}});
+                }
                 if (!choice.alternatives.empty())
                     result.push_back(std::move(choice));
             }
@@ -846,28 +940,84 @@ public:
 
 } // namespace
 
-std::pair<std::optional<machine::Cost>, std::optional<machine::Cost>>
-price(const Terms& terms, const Options& options, const Launch& launch) {
-    const Pricing pricing(terms, options);
-    return {pricing.original(launch.kernel.members), pricing.emitted(launch)};
-}
-
 std::vector<Choice>
-plan(const tensor_ir::Function& function, const Options& options) {
+plan(const tensor_ir::Function& function, const Options& query) {
+    Options options = query;
+    std::optional<machine::FormatTargets> formats;
+    if (!options.formats && !options.explicit_dtype && options.target)
+        options.formats = &formats.emplace(options.target, options.dtype);
     std::vector<Choice> choices;
     Terms terms;
-    Set rewritten;
-    // Intermediate products have no printable boundary. The last product
-    // retains its identity and can still absorb an epilogue.
-    for (const tensor_ir::Edit& edit : function.edits)
-        if (edit.action == tensor_ir::Action::Reassociate && !edit.after.empty())
-            rewritten.insert(edit.after.begin(), edit.after.end() - 1);
-    for (const auto& block : function.blocks) {
+    std::size_t count = 0;
+    for (const auto& block : function.compute_blocks())
+        count += block.instructions.size();
+    terms.reserve(count);
+    for (const auto& block : function.compute_blocks()) {
         for (const auto& instruction : block.instructions)
             terms.emplace(instruction.term.id, &instruction.term);
-        Partition(terms, options).collect(block, rewritten, choices);
+        Partition(terms, function.computation, options).collect(block, choices);
+    }
+    append_patterns(function, terms, options, choices);
+    for (Choice& choice : choices) {
+        if (choice.outputs.empty())
+            choice.outputs.push_back(choice.root);
+        if (choice.dtype.empty())
+            choice.dtype = arithmetic_dtype(terms, options, choice.root);
+        choice.prefer_generated = options.prefer_generated;
+        for (Candidate& candidate : choice.alternatives) {
+            if (candidate.strategy == Strategy::LibraryEpilogue
+                || (candidate.strategy == Strategy::NamedLibrary && !candidate.launches.empty()))
+                candidate.library_call = true;
+            candidate.port_issue = workload_mismatch(terms, options, choice, candidate);
+            // In an untimed tie, an explicit backend is also a request to
+            // emit its supported singleton. Time and storage evidence still
+            // compare the actual alternatives on their common boundary.
+            if (options.prefer_generated
+                && choice.members.size() == 1
+                && candidate.strategy == Strategy::Fuse)
+                candidate.structural_adjustment = 0.5;
+        }
+        const bool projection = choice.pattern && choice.pattern->kind == Pattern::Kind::Projection;
+        if (!options.visits.empty()
+            && (!choice.pattern || choice.pattern->kind != Pattern::Kind::Standard))
+            price_bound_shapes(terms, options.for_dtype(choice.dtype), choice);
+        if (!options.prefer_generated)
+            for (Candidate& candidate : choice.alternatives)
+                if ((!candidate.cost || !candidate.cost->us)
+                    && std::ranges::any_of(candidate.launches, [&](const Launch& launch) {
+                           return retain_product(terms, options, launch);
+                       }))
+                    candidate.structural_adjustment =
+                        -std::max(0., structural_gain(choice, candidate));
+        choice.id = function.symbol + ":gpu:" + std::to_string(choice.root) + ":";
+        if (choice.pattern && !projection) {
+            choice.id += choice.pattern->op;
+            // Output order is observable for a tuple. Two algebraic pairs
+            // may have the same last result while their other exits differ.
+            if (choice.outputs.size() > 1)
+                for (Id output : choice.outputs)
+                    choice.id += ":" + std::to_string(output);
+        } else if (choice.topology == Topology::Pipeline)
+            choice.id += "pipeline";
+        else if (choice.topology == Topology::Tile)
+            choice.id += name(Strategy::TileRecompute);
+        else if (choice.topology == Topology::Fanout)
+            choice.id += name(Strategy::Recompute);
+        else
+            choice.id += name(Strategy::Fuse);
     }
     return choices;
+}
+
+double
+structural_gain(const Choice& choice, const Candidate& candidate) {
+    return candidate.structural_adjustment
+           + machine::structural_gain(
+               choice.members.size(),
+               candidate.launches.size() + candidate.library.size() + candidate.pack.has_value(),
+               choice.original,
+               candidate.cost
+           );
 }
 
 machine::Decision
@@ -879,513 +1029,16 @@ assess(const Choice& choice, const machine::Target& target, std::string site) {
         variant.modeled = cost && cost->us > 0.;
     };
     append("original", choice.original);
-    for (const auto& candidate : choice.alternatives)
+    for (const auto& candidate : choice.alternatives) {
         append(std::string(name(candidate.strategy)), candidate.cost);
+        variants.back().structural_gain = structural_gain(choice, candidate);
+        variants.back().set_library(candidate.library_call, !choice.prefer_generated);
+        if (candidate.port_issue) {
+            variants.back().legal = false;
+            variants.back().reason = candidate.port_issue->reason();
+        }
+    }
     return machine::choose(target, std::move(site), std::move(variants));
 }
 
 } // namespace proofline::transformation::graph_fusion
-
-namespace proofline::transformation::deploy {
-namespace {
-namespace gpu = proofline::transformation::graph_fusion;
-using kernels::KernelFamily;
-
-std::string
-device(const Context& context) {
-    return context.settings.backend == Backend::Cuda ? "cuda" : "triton";
-}
-
-std::string
-description(gpu::Strategy strategy) {
-    switch (strategy) {
-    case gpu::Strategy::Fuse:
-        return "Fuse the tensor subgraph into one GPU launch";
-    case gpu::Strategy::Materialize:
-        return "Materialize a shared tensor between fused consumers";
-    case gpu::Strategy::Recompute:
-        return "Rematerialize a pure producer in each consumer instead of storing its output";
-    case gpu::Strategy::TileRecompute:
-        return "Recompute pointwise values inside each output-column tile of the matrix product";
-    case gpu::Strategy::LibraryGemm:
-        return "Fuse the pointwise producer and retain the library matrix product";
-    case gpu::Strategy::LibraryConsumers:
-        return "Keep singleton operators in the framework and fuse only multi-operation branches";
-    }
-    throw std::invalid_argument("Unknown GPU implementation");
-}
-
-// Each atom in a bundle needs a unique binding. The runtime shares identical
-// launch code even when those bindings have different shapes and counters.
-std::optional<Alternative>
-render(
-    const Context& context,
-    const gpu::Source& source,
-    const gpu::Choice& choice,
-    const gpu::Candidate& candidate,
-    SourceSpan anchor,
-    const Family* tree = nullptr
-) {
-    const std::string strategy =
-        tree ? "reassociate_fuse" : std::string(gpu::name(candidate.strategy));
-    const std::string key = strategy + "_" + std::to_string(anchor.begin);
-    Alternative result;
-    result.name = device(context) + "." + strategy;
-    result.cost = candidate.cost;
-    result.reason = description(candidate.strategy);
-    result.gain = static_cast<double>(choice.members.size())
-                  - candidate.launches.size()
-                  - candidate.library.size();
-    std::vector<gpu::Invocation> calls;
-    for (const auto& launch : candidate.launches) {
-        const auto& kernel = launch.kernel;
-        auto site = gpu::emit_site(
-            context,
-            anchor.file,
-            kernel,
-            key + "_" + std::to_string(launch.root),
-            launch.prelude ? &*launch.prelude : nullptr
-        );
-        if (!site)
-            return {};
-        site->result = launch.root;
-        calls.emplace_back(launch.root, kernel.members, kernel.inputs, site);
-        if (tree)
-            calls.back().product = tree->product;
-        result.devices.push_back(std::move(site));
-    }
-    auto edits = source.render(calls, result.absorbed_calls);
-    if (!edits)
-        return {};
-    result.edits = std::move(*edits);
-    if (tree) {
-        const auto& order = tree->alternatives.front();
-        result.absorbed_calls.insert(
-            result.absorbed_calls.end(),
-            order.absorbed_calls.begin(),
-            order.absorbed_calls.end()
-        );
-        result.reason = order.reason + "; fuse the final product and its epilogue";
-        result.gain += order.gain;
-        result.saving_us = order.saving_us;
-        for (const auto& edit : order.edits)
-            if (edit.span != tree->anchor)
-                result.edits.push_back(edit);
-        result.helpers.insert(result.helpers.end(), order.helpers.begin(), order.helpers.end());
-    }
-    return result;
-}
-
-// The standalone variant and the fused one must include the same
-// epilogue. Its output is common; its input is private to the library arm.
-void
-compare_ordered(Family& family, const Family& tree, machine::Cost library, machine::Cost device) {
-    auto& fused = family.alternatives.front();
-    fused.cost = device;
-    fused.saving_us.reset();
-    auto plain = tree.alternatives.front();
-    plain.cost = library;
-    plain.saving_us.reset();
-    family.alternatives.insert(family.alternatives.begin(), std::move(plain));
-    family.product = tree.product;
-}
-
-// Price the complete pre-rewrite tree against the *new* inner products
-// plus one fused launch. Charging the original outer GEMM here would lose
-// the arithmetic and temporary-space benefit that drove reassociation.
-void
-price_tree(
-    Family& family,
-    const Family& tree,
-    const gpu::Candidate& candidate,
-    const gpu::Options& options,
-    const gpu::LocalBindings& locals,
-    const semantics::Function& original,
-    const tensor_ir::Function& optimized,
-    const tensor_ir::Edit& edit
-) {
-    gpu::Terms before, after;
-    std::vector<Id> ordered;
-    const std::unordered_set<Id> members(family.origins.begin(), family.origins.end());
-    for (const auto& term : original.terms) {
-        before.emplace(term.id, &term);
-        if (members.contains(term.id))
-            ordered.push_back(term.id);
-    }
-    if (ordered.size() != members.size())
-        return;
-    for (const auto& block : optimized.blocks)
-        for (const auto& inst : block.instructions)
-            after.emplace(inst.term.id, &inst.term);
-    const auto products = std::span<const Id>(edit.after).first(edit.after.size() - 1);
-    family.original = gpu::Pricing(before, options, &locals).original(ordered);
-    const gpu::Pricing updated(after, options);
-    const auto fused = updated.sequence(candidate.launches, products);
-    family.alternatives.front().cost = fused;
-    if (tree.alternatives.size() == 1 && candidate.launches.size() == 1 && fused) {
-        const auto plain =
-            updated.sequence({}, products, candidate.launches.front().kernel.members);
-        if (plain && plain->work && fused->work)
-            compare_ordered(family, tree, *plain, *fused);
-    }
-}
-
-// Two differently sized calls can both choose the same alternate triple
-// even though the joined definition has symbolic extents. Quote the library
-// epilogue and the generated kernel on the same live outputs. The ordinary
-// matrix saving alone says nothing about the profitability of fusing it.
-bool
-price_shared_tree(
-    const Context& context,
-    const tensor_ir::Function& function,
-    const Family& tree,
-    const gpu::Candidate& candidate,
-    const gpu::Options& options,
-    const gpu::LocalBindings& locals,
-    Family& family
-) {
-    using semantics::Term;
-    const auto visits = context.invocations(function.symbol);
-    if (visits.empty()
-        || tree.origins.size() != 2
-        || tree.alternatives.size() != 1
-        || candidate.launches.size() != 1
-        || candidate.launches.front().kernel.inputs.size() != 2)
-        return false;
-    const Id root = tree.origins[0], inner = tree.origins[1];
-    std::unordered_set<Id> needed(family.origins.begin(), family.origins.end());
-    std::vector<Id> ordered;
-    for (const auto& block : function.blocks)
-        for (const auto& instruction : block.instructions) {
-            const auto& term = instruction.term;
-            if (std::ranges::find(family.origins, term.id) != family.origins.end()) {
-                ordered.push_back(term.id);
-                needed.insert(term.inputs.begin(), term.inputs.end());
-            }
-        }
-    // Only the priced cut and its immediate ports have a local shape view.
-    // There is still a single SSA definition and a single emitted function.
-    std::unordered_map<Id, Term> ports;
-    gpu::Terms before;
-    for (const auto& block : function.blocks)
-        for (const auto& instruction : block.instructions) {
-            const auto& term = instruction.term;
-            if (needed.contains(term.id))
-                before.emplace(term.id, &ports.emplace(term.id, term).first->second);
-        }
-    if (ports.size() != needed.size() || !ports.contains(root) || !ports.contains(inner))
-        return false;
-    const auto& outer_args = ports.at(root).inputs;
-    const auto& inner_args = ports.at(inner).inputs;
-    if (outer_args.size() != 2 || inner_args.size() != 2)
-        return false;
-    Term first = ports.at(inner), last = ports.at(root);
-    if (outer_args[0] == inner) {
-        first.inputs = {inner_args[1], outer_args[1]};
-        last.inputs = {inner_args[0], inner};
-    } else if (outer_args[1] == inner) {
-        first.inputs = {outer_args[0], inner_args[0]};
-        last.inputs = {inner, inner_args[1]};
-    } else
-        return false;
-    // The source planner has already resolved any two-argument helper to
-    // a pure product. Give its ports the ordinary matrix price here too.
-    first.op = last.op = ports.at(inner).op = ports.at(root).op = "matmul";
-    gpu::Terms after = before;
-    after[inner] = &first;
-    after[root] = &last;
-    auto launches = candidate.launches;
-    launches.front().kernel.inputs = last.inputs;
-    InvocationPrice reference, library, device;
-    for (const auto& site : visits) {
-        const auto facts = semantics::edge_types(*site.summary, *site.edge);
-        for (auto& [id, term] : ports)
-            if (const auto it = facts.find(id); it != facts.end())
-                term.type = it->second;
-        const auto& a = ports.at(first.inputs[0]).type;
-        const auto& b = ports.at(first.inputs[1]).type;
-        const std::array<semantics::TensorFacts, 2> operands{{{a}, {b}}};
-        first.type = {};
-        first.type = semantics::infer_tensor(first, operands).type;
-        last.type = ports.at(root).type;
-        const auto& rhs = after.at(last.inputs[1])->type;
-        if (!rhs.shape || rhs.shape->size() != 2)
-            return false;
-        const auto base = gpu::Pricing(before, options, &locals).original(ordered);
-        const gpu::Pricing updated(after, options);
-        const auto plain = updated.original(ordered);
-        const auto fused = updated.sequence(launches, std::span<const Id>(&inner, 1));
-        if (!base || !plain || !fused || !fused->work || !std::isfinite(fused->us))
-            return false;
-        reference.add(*base, site.count);
-        library.add(*plain, site.count);
-        device.add(*fused, site.count);
-    }
-    family.original = reference.mean();
-    compare_ordered(family, tree, library.mean(), device.mean());
-    return true;
-}
-
-// Standard operators already own the Python cut (including all deletions).
-// Bind an optional device implementation at that very same cut so measured
-// variants can choose the library, a generated kernel, or the original.
-std::optional<Family>
-bind_standard(const Context& context, const StandardOp& op) {
-    if (op.requires_module_dispatch
-        || op.operands.empty()
-        || (op.fp32_only && semantics::element_name(context.settings.dtype) != "fp32"))
-        return {};
-    if (std::ranges::any_of(op.operands, [](const auto& operand) {
-            return operand.find_first_of("([") != std::string::npos;
-        }))
-        return {};
-    gpu::Kernel kernel{{KernelFamily::Pointwise, op.operands.size(), {}}, op.inputs, op.members};
-    bool dynamic = false;
-    if (op.op == "rms_norm") {
-        kernel.program.family = KernelFamily::RmsNorm;
-        kernel.program.bias = op.operands.size() == 2;
-        kernel.program.epsilon = op.epsilon;
-        dynamic = !op.epsilon && !op.epsilon_expression.empty();
-    } else if (op.op == "softmax") {
-        kernel.program.family = KernelFamily::Softmax;
-    } else if (op.op == "hardswish" || op.op == "hardsigmoid" || op.op == "silu") {
-        semantics::Term normalized;
-        normalized.id = op.root;
-        normalized.op = op.op;
-        normalized.inputs = op.inputs;
-        auto lowered = gpu::lower({{op.root, &normalized}}, op.root, op.members);
-        if (!lowered)
-            return {};
-        kernel.program = std::move(lowered->program);
-    } else {
-        return {};
-    }
-    auto family = library_family(context, op, &kernel);
-    if (family.alternatives.empty())
-        return {};
-    auto& variant = family.alternatives.front();
-    variant.name = device(context) + "." + op.op;
-    if (!detail::offer_device(context, family, variant))
-        return {};
-    if (context.settings.backend != Backend::Auto) {
-        // Break structural ties in favor of a user-requested backend only.
-        variant.gain += .25;
-    }
-    auto site = gpu::emit_site(
-        context,
-        op.location.file,
-        kernel,
-        op.op + "_" + std::to_string(op.location.begin),
-        nullptr,
-        dynamic
-    );
-    if (!site)
-        return {};
-    variant.reason = "Bind " + op.op + " to a generated inference kernel";
-    site->span = op.location;
-    site->result = op.root;
-    site->arguments = op.operands;
-    // A reference to the author's expression is both smaller and a better
-    // downstream graph than another library-version dispatch on a miss.
-    site->reference = "(" + op.reference + ")";
-    if (dynamic)
-        site->arguments.push_back(op.epsilon_expression);
-    variant.edits.front().replacement = site->expression(context);
-    variant.devices.push_back(std::move(site));
-    return family;
-}
-
-} // namespace
-
-Families
-graph_fusion(const Context& context, std::span<const Family> ssa) {
-    Families result;
-    const auto& settings = context.settings;
-    const bool automatic = settings.backend == Backend::Auto;
-    if (settings.training
-        || settings.backend == Backend::Torch
-        || settings.backend == Backend::Inductor
-        || (!settings.vendor.empty() && settings.vendor != "nvidia")
-        || (automatic
-            && ((!settings.inference && !settings.frozen)
-                || !context.target
-                || settings.vendor != "nvidia")))
-        return result;
-    const gpu::Options options{
-        settings.backend == Backend::Cuda ? kernels::Backend::Cuda : kernels::Backend::Triton,
-        context.policy.numerics,
-        std::string(semantics::element_name(settings.dtype)),
-        context.target
-    };
-    std::map<std::string, std::unordered_set<Id>> named;
-    std::map<std::string, std::unordered_map<Id, const Family*>> trees;
-    for (const Family& family : ssa)
-        if (family.product)
-            trees[family.symbol].emplace(family.product->root, &family);
-    for (const auto& op : recognize_standard(context)) {
-        named[op.symbol].insert(op.root);
-        if (auto alternative = bind_standard(context, op))
-            result.push_back(std::move(*alternative));
-    }
-    for (const auto& function : context.optimized.functions) {
-        const auto* original = context.function(function.symbol);
-        if (!original
-            || !original->location.known()
-            || function.symbol.ends_with(".__init__")
-            || original->attributes.contains("kernel"))
-            continue;
-        if ((automatic || settings.backend == Backend::Triton)
-            && (settings.inference || settings.frozen))
-            gpu::append_linear(context, *original, function, result);
-        gpu::append_rotary(context, *original, function, result);
-        std::vector<gpu::Choice> generated;
-        if (!context.graph_plans)
-            generated = gpu::plan(function, options);
-        const auto& choices =
-            context.graph_plans ? context.graph_plans->at(function.symbol) : generated;
-        if (choices.empty())
-            continue;
-        gpu::Source source(context, *original, function);
-        gpu::Terms definitions;
-        if (!source.locals().empty())
-            for (const auto& block : function.blocks)
-                for (const auto& instruction : block.instructions)
-                    definitions.emplace(instruction.term.id, &instruction.term);
-        const gpu::Pricing lexical(definitions, options, &source.locals());
-        const auto start = result.size();
-        std::unordered_set<Id> bundled;
-        const auto& products = trees[function.symbol];
-        std::unordered_map<Id, const tensor_ir::Edit*> reordered;
-        for (const auto& edit : function.edits)
-            if (edit.action == tensor_ir::Action::Reassociate && !edit.after.empty())
-                reordered.emplace(edit.after.back(), &edit);
-        std::unordered_map<Id, SourceSpan> locations;
-        for (const auto& term : original->terms)
-            locations.emplace(term.id, term.location);
-        for (const auto& choice : choices) {
-            auto where = locations.find(choice.root);
-            if (where == locations.end()
-                || !where->second.known()
-                || named[function.symbol].contains(choice.root))
-                continue;
-            const auto strategy = choice.alternatives.back().strategy;
-            const Family* tree = nullptr;
-            const tensor_ir::Edit* reorder = nullptr;
-            for (const Id member : choice.members) {
-                if (auto match = products.find(member); match != products.end())
-                    tree = match->second;
-                if (auto match = reordered.find(member); match != reordered.end())
-                    reorder = match->second;
-            }
-            if (tree || reorder) {
-                if (!tree || strategy != gpu::Strategy::Fuse)
-                    continue;
-                if (context.target) {
-                    // A calibration or a pin on the smaller cut keeps its
-                    // original measurement boundary and site name.
-                    const detail::SourceProfile profile(*context.target, *tree);
-                    if (profile.requested() || profile.calibrated())
-                        continue;
-                }
-                const auto& candidate = choice.alternatives.front();
-                const auto& kernel = candidate.launches.front().kernel;
-                if (kernel.program.family != KernelFamily::Gemm
-                    || kernel.program.transpose_b
-                    || kernel.inputs[0] == kernel.inputs[1])
-                    continue;
-                auto combined = render(context, source, choice, candidate, where->second, tree);
-                if (!combined)
-                    continue;
-                Family family{
-                    "gpu_product_tree",
-                    function.symbol,
-                    where->second,
-                    {std::move(*combined)},
-                    {},
-                    choice.members
-                };
-                for (Id id : tree->origins)
-                    if (std::ranges::find(family.origins, id) == family.origins.end())
-                        family.origins.push_back(id);
-                if (reorder) {
-                    const auto& linked = context.linked.program.functions;
-                    const auto body =
-                        std::ranges::find(linked, function.symbol, &semantics::Function::symbol);
-                    if (body != linked.end())
-                        price_tree(
-                            family,
-                            *tree,
-                            candidate,
-                            options,
-                            source.locals(),
-                            *body,
-                            function,
-                            *reorder
-                        );
-                } else
-                    price_shared_tree(
-                        context,
-                        function,
-                        *tree,
-                        candidate,
-                        options,
-                        source.locals(),
-                        family
-                    );
-                if (std::ranges::any_of(family.alternatives, [&](const Alternative& alt) {
-                        return detail::offer_device(context, family, alt);
-                    }))
-                    result.push_back(std::move(family));
-                continue;
-            }
-            const char* rule = strategy == gpu::Strategy::Recompute ? "gpu_fanout"
-                               : strategy == gpu::Strategy::Fuse    ? "gpu_fusion"
-                                                                    : "gpu_tile";
-            Family
-                family{rule, function.symbol, where->second, {}, choice.original, choice.members};
-            const bool local = std::ranges::any_of(choice.members, [&](Id id) {
-                return source.locals().contains(id);
-            });
-            if (local && family.original)
-                family.original->peak_bytes = lexical.local_peak(choice.members);
-            for (const auto& candidate : choice.alternatives) {
-                if (automatic
-                    && !detail::SourceProfile(*context.target, family)
-                            .compares(
-                                device(context) + "." + std::string(gpu::name(candidate.strategy)),
-                                family.original,
-                                candidate.cost
-                            ))
-                    continue;
-                if (auto alternative = render(context, source, choice, candidate, family.anchor)) {
-                    if (local && !candidate.library.empty())
-                        alternative->cost = lexical.mixed(choice.root, candidate);
-                    if (candidate.strategy == gpu::Strategy::LibraryGemm
-                        || candidate.strategy == gpu::Strategy::LibraryConsumers
-                        || candidate.strategy == gpu::Strategy::Materialize)
-                        for (const auto& launch : candidate.launches)
-                            bundled.insert(launch.root);
-                    family.alternatives.push_back(std::move(*alternative));
-                }
-            }
-            if (!family.alternatives.empty())
-                result.push_back(std::move(family));
-        }
-        // Independent local cuts would each omit their shared tensor and
-        // bypass pinned choices. The joint alternatives account for it once.
-        if (!bundled.empty()) {
-            auto duplicate = [&](const Family& family) {
-                return family.rule == "gpu_fusion"
-                       && !family.origins.empty()
-                       && bundled.contains(family.origins.back());
-            };
-            result.erase(
-                std::remove_if(result.begin() + start, result.end(), duplicate),
-                result.end()
-            );
-        }
-    }
-    return result;
-}
-
-} // namespace proofline::transformation::deploy

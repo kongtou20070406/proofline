@@ -24,6 +24,45 @@ _OPTS: Doc = {
 }
 
 
+def test_original_recipe_explains_every_unpublished_cut(tmp_path: Path) -> None:
+    path: Path = tmp_path / "branch.py"
+    original: str = """import torch
+class Branch(torch.nn.Module):
+    def forward(self, x, y):
+        return torch.relu(x + y)
+"""
+    path.write_text(original, encoding="utf-8")
+    profile: Doc = {
+        "programs": {
+            "original": {"us": 5.0},
+            "alternative": {
+                "us": 7.0,
+                "recipe": {"choices": {"gpu_fusion": "triton.fuse"}},
+            },
+        }
+    }
+    output: Path = tmp_path / "selected"
+    report: Doc = compile_files(
+        path,
+        entry="Branch",
+        inputs={"x": [7, 37], "y": [7, 37]},
+        stage="optimize",
+        profile=profile,
+        project_root=tmp_path,
+        emit_source=output,
+    )
+    (choice,) = report["optimization"]["functions"][0]["gpu_choices"]
+    deployment: Doc = report["deployment"]
+    (placement,) = deployment["placements"]
+    assert placement["choice_id"] == choice["id"]
+    assert placement["status"] == "disabled"
+    assert "original" in placement["reason"]
+    assert deployment["program"]["selected"] == "original"
+    assert deployment["device_regions"] == []
+    assert deployment["changes"] == []
+    assert (output / path.name).read_text(encoding="utf-8") == original
+
+
 def test_application_budget_selects_the_whole_artifact_not_a_mixture(
     tmp_path: Path,
 ) -> None:

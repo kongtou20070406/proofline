@@ -27,8 +27,9 @@ its model `cost`, optional measurements, and a `pareto` flag. The
 | `scratch` | bytes | Maximum per-block on-chip storage; limited by hardware |
 | `peak_bytes` | bytes | Maximum simultaneous extra device storage, including persistent additions |
 | `retained_bytes` | bytes | Persistent part of that peak, e.g. a prepared weight |
-| `us` | µs | Predicted kernel execution and launches |
+| `us` | µs | Raw demand-model accumulator; zero can also indicate missing rates. |
 | `score_us` | µs | Comparable end-to-end proposal price; absent when timing is unknown |
+| `structural_gain` | relative | Graph savings at this particular physical cut, independent of clock time |
 
 The temporary account excludes shared inputs, pre-existing model parameters
 and the common output. It includes a split reduction's device workspace even
@@ -42,11 +43,38 @@ The default criterion is latency. A paired reference/candidate observation
 replaces model time for that comparison. Add `setup_us / max(1, reuse)`,
 then charge `dispatch_us` on a replacement. A measured and a modeled time
 never compete directly. A positive `minimum_gain` is a fractional margin
-for modeled improvements over the original only. In the absence of timing
-data, a memory-aware query breaks ties by work, then bytes and launches.
-It does not invent a time unit for those costs.
+for modeled improvements over the original only.
 
-The [source rewriter](../cpp/src/transformation/ssa_source.cpp) passes
+An unpriced physical plan uses the [same graph ranking](../cpp/src/transformation/graph_fusion.cpp)
+for the IR and the source selector. A fused pair replaces two launches with
+one. Where both traffic estimates are available, the normalized reduction
+in transferred bytes breaks ties without reversing the launch-count order.
+The [shared ranking](../cpp/src/transformation/structural_gain.hpp)
+applies to frozen projections and generated launches alike. A projection
+pack competing with a fused matrix tile therefore gets credit for its
+actual launch reduction, and the [semantic claim index](../cpp/src/transformation/deployment_claims.cpp)
+prevents a second rewrite from charging the same producers again.
+The structural rank is local to the comparison; `score_us` and
+`latency_saving_us` remain null. Library or other non-device cuts may also
+use their own graph-coverage evidence. With a storage objective or budget,
+feasible peaks take precedence. Ordinary unpriced matrix choices use work,
+then bytes and launches for ties.
+
+### Price a region in its own arithmetic format
+
+The target's `dtype` describes the entry workload. For example, two
+FP32 tensors can be converted to FP16 before an add and ReLU. That fused
+launch transfers two FP16 inputs and one FP16 output: at shape `[32,64]`
+the payload is 12,288 bytes. The preceding casts have their own cost.
+Each kernel carries its local format, and the query's price book supplies
+the corresponding throughput, storage width and instruction shape.
+Bandwidth and calibration remain properties of the same machine.
+A sparse profile can describe a single format. A different format then
+retains structural work and traffic without borrowing the first format's
+throughput. An explicit `--dtype` requests a fixed arithmetic contract;
+inspect the launch applicability reason when an operand disagrees.
+
+The [product planner](../cpp/src/transformation/products.cpp) passes
 the signed difference between the paired scores into deployment selection.
 For a definition used on several edges, this difference is available only
 when all contributing edges are priced. Edge times add, while their
@@ -107,19 +135,32 @@ separate batch count. With heterogeneous, broadcastable prefixes, the
 number of matrices depends on the operand interval. The planner precomputes
 that table and prices each split with the correct local multiplicity.
 
-For a symbolic triple, [source selection](../cpp/src/transformation/ssa_source.cpp)
-first looks at operand facts at each use, including local shape guards and
-concrete shapes from direct callers. When all concrete calls agree, the
-export contains just the chosen expression. A single shared definition
-can also serve several prices:
+For symbolic chains, the [workload planner](../cpp/src/transformation/products.cpp)
+binds only the relevant tensor facts at each use, including local shape
+guards and concrete shapes from direct callers. It solves the complete tree
+once per distinct shape signature, using the same interval solver as static
+chains. Shape keys preserve every operand position and broadcast prefix:
+in `x @ w @ w @ d`, the two occurrences of `w` share a value ID but own
+distinct slots. The body and its SSA identities stay shared. A pure helper
+whose result is the product of its two arguments contributes the same
+ordered operands as a direct contraction.
+
+The resulting `optimization.product_choices` report is available for AST,
+saved IR, spec and trace inputs. Each schedule lists pairs of operand slots;
+step `i` produces slot `len(inputs) + i`. The [source rewriter](../cpp/src/transformation/ssa_source.cpp)
+places already chosen schedules, including any captures needed across
+statements. It does not rerun inference or the optimizer. When every
+concrete call agrees, the export contains just the chosen expression.
+A single shared definition can also serve several prices:
 
 | Dispatch | When the association remains shape dependent |
 |---|---|
 | `static` | Keep the original expression. |
-| `multiversion` (default) | For divergent linked calls, look up all three operand shapes once at chain entry. Only shapes choosing the other tree occupy the constant table. Every miss runs the source tree. |
+| `multiversion` (default) | For divergent linked calls, look up all operand shapes once at chain entry. The table groups shapes by winning schedule and stores only changes. Every miss runs the source tree. |
 | `adaptive` | For open shape domains, emit the device model and cache the most recent 256 hardware decisions. Generic chains in one file share a single hardware query. |
 
-With an unbound entry and `multiversion`, the [native planner](../cpp/src/transformation/machine_chain.cpp)
+An open domain uses three-factor rotations instead of a cubic solver in the
+generated program. With an unbound entry and `multiversion`, the [native planner](../cpp/src/transformation/machine_chain.cpp)
 prices shape-specific profile rows before publication. The generated
 predicate uses the same batch-specific precedence as a concrete query.
 An explicit association or paired generic observations can supply a
@@ -128,6 +169,11 @@ such evidence keeps the original association; choose `adaptive` for online
 machine modeling. Without a device model, the ordinary arithmetic
 comparison fits directly at chain entry. The [export tests](../tests/source/test_machine.py)
 exercise linked calls, unseen batch prefixes, and measured peak overrides.
+The [cross-frontend tests](../tests/source/test_symbolic_products.py) also
+exercise repeated operands, distinct winning schedules and detached archives.
+For related approaches to reifying only unresolved shape facts at runtime,
+see [MLIR shape inference](https://mlir.llvm.org/docs/ShapeInference/)
+and [DISC](https://arxiv.org/abs/2103.05288).
 
 The [GEMM model](../cpp/src/transformation/machine_gemm.cpp) specializes
 Proofline's schedule catalog and occupancy rules once per chain. A candidate

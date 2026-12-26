@@ -70,7 +70,8 @@ separates active K/V from graph-pool reservation.
 
 ## Read the decision
 
-Inspect `deployment.decisions` for `rule: decode_cache`. One decision
+Inspect `optimization.decode_choices` for the request plans and
+`deployment.decisions` for `rule: decode_cache` in a published program. One decision
 covers the entire source edit, including methods in other files.
 
 | Implementation | State | Execution |
@@ -99,24 +100,55 @@ programs, then republishes the winners from the original sources.
 
 ## Where the transformation applies
 
-The [loop matcher](../cpp/src/transformation/decode_loop.cpp) follows the
-loop-carried token value through an optional context crop to the decoder,
+A [request plan](../cpp/include/proofline/transformation/decode.hpp) binds
+local SSA values to their owning functions. Generation, the decoder,
+the repeated block, and attention each retain one definition. The plan
+identifies the loop and the caller's iteration space, the prediction call,
+query/key/value input edges, position producers and the eligible schedules.
+Each edge distinguishes the raw tensor, the consuming operation and operand,
+and the original projection that provides the head geometry. The
+`gathers` pairs record literal-list reads and the optional axis of a
+private single-row view. The binder shares index placement with ordinary
+forward replay; an observable gather retains its advanced-index layout.
+
+The [loop analysis](../cpp/src/transformation/decode_loop.cpp) follows
+the loop-carried token value through an optional context crop to the decoder,
 then follows the sampled result into an append along the token dimension.
-It uses source locations and IR dependencies rather than class names.
+Nested branches belong to the loop through their IR block ancestry.
 A prepended token or an overwrite of the carried prefix changes the
 problem. Only the final score row may be required: that selection can
 take place in the decoder or at its caller.
 
 The [prefix analysis](../cpp/src/transformation/decode_prefix.cpp) follows
-an embedding into a homogeneous module iteration. Each block consumes the
-current hidden rows and may use positional tables sliced along time. The
-attention path splits projected heads, may rotate the query and key as a
-pair, optionally replicates compact heads, and invokes causal PyTorch
+token and coordinate rows through joins, feature-local maps, and a block
+or homogeneous module iteration. The cursor gives absolute coordinates
+to both a growing range used for learned embeddings and positional table
+slices. A prefix-dependent reindexing such as a reversed range changes
+old labels. The attention path splits projected heads, may rotate the
+query and key as a [pair](../cpp/src/transformation/rotary_pattern.cpp),
+optionally replicates compact heads, and invokes causal PyTorch
 scaled dot-product attention without an external mask or evaluation-time
 dropout. Feature-local normalization, residual adds and feed-forward
 networks use the same row transfer rules as last-query narrowing.
 A cumulative sum, a reduction across tokens or a bidirectional attention
 requires a different state. Such reads keep the original generation path.
+
+The [source projection](../cpp/src/transformation/decode.cpp) consumes
+that plan. It binds a request to the actual iteration space, evaluating
+the range once, and inserts each history update on its **use** before head
+expansion or layout conversion. A named temporary, a chain of views and
+an inline operand retain the same order of evaluation, including calls
+that supply the value before the key by keyword. A shifted window discards
+both histories. In contrast, a true rolling attention window would require
+the model to give unchanged rows the same positions and attention context.
+
+The [source-free replay test](../tests/source/test_decode_semantic.py)
+reopens just the semantic image after removing the file and every term
+location. It obtains the same request plan, including nested feed-forward
+projection costs, on a host with no accelerator requirements. A CPU
+workload can use compact K/V directly. A portable target offers both
+compact and graph schedules, even with no latency profile. Only the
+selected execution path touches the target device.
 
 The reason a cache suffices is inductive. An earlier position's embedding
 and absolute rotary position stay fixed. If earlier hidden rows are
@@ -142,6 +174,8 @@ can share one module and still keep different histories. A private optional
 argument carries the request down the original calls; there is one IR
 definition per function. A nested call to `generate` receives its own
 state. Calls with gradients enabled or in training use the original path.
+An installed module hook can observe earlier rows; the request checks
+this at entry so the hook receives each entire prefix.
 The [deployment tests](../tests/source/test_decode_generation.py) exercise
 ties, nested requests, cross-file IR replay, weight reload, sampling, gradient
 parity and the transition at a sliding-window boundary.
@@ -252,10 +286,20 @@ compare grouped attention to expanded heads and exercise stream ownership,
 replay, cursor advancement, weight reload and context shifts.
 
 Related designs: [grouped-query attention](https://arxiv.org/abs/2305.13245),
-[Hugging Face cache strategies](https://huggingface.co/docs/transformers/kv_cache),
+[Hugging Face cache layouts](https://huggingface.co/docs/transformers/main/en/cache_explanation#cache-storage-implementation),
 [llama2.c's explicit per-layer cache](https://github.com/karpathy/llama2.c/blob/350e04fe35433e6d2941dce5a1f53308f87058eb/run.c)
 and [PyTorch CUDA graph constraints](https://docs.pytorch.org/docs/stable/notes/cuda.html#cuda-graphs).
 The decisions above were reproduced 2026-12-24 UTC on the working tree
 based on `feecac7`, CPython 3.13 and the RTX 3070 Ti Laptop profile.
 Source and saved-IR publication produced identical patches for the dynamic
 request, fixed-length latency and fixed-length memory configurations.
+
+On 2026-12-25 the shared-plan compiler based on `16073e8` reproduced the
+table above from the same five-layer model and profile with CPython 3.13
+in isolated mode (`-I -S`), site packages disabled, no visible CUDA
+devices, and neither PyTorch nor Triton installed on the compiler path.
+Direct and saved-IR requests agreed. The native contact point is
+`deploy::plan_workload(analysis).decode`; the source backend consumes
+that result without repeating discovery. The execution tests used PyTorch
+2.11 on CPU and CUDA on an RTX 3070 Ti Laptop, including nested generation,
+nondefault streams and overlapping cache owners.

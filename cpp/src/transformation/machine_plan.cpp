@@ -20,6 +20,95 @@ valid(double value) {
 
 } // namespace
 
+const Target&
+nominal(std::string_view dtype) {
+    const resources::FormatPolicy& catalog = resources::builtin_formats();
+    const std::string_view format = semantics::element_name(dtype);
+    const auto alias = catalog.aliases.find(format);
+    const auto entry = alias == catalog.aliases.end() ? catalog.formats.find(format)
+                                                      : catalog.formats.find(alias->second);
+    // Multiple aliases share a read-only target; the identifier, not the
+    // ordinal of the executable device, determines the logical byte width.
+    static const std::map<std::size_t, Target> widths = [] {
+        std::map<std::size_t, Target> result;
+        result.try_emplace(4);
+        for (const auto& [key, description] : resources::builtin_formats().formats) {
+            const auto bytes = static_cast<std::size_t>(std::ceil(description.storage_bytes));
+            result[bytes].element_bytes = bytes;
+        }
+        return result;
+    }();
+    return widths.at(
+        entry == catalog.formats.end()
+            ? 4
+            : static_cast<std::size_t>(std::ceil(entry->second.storage_bytes))
+    );
+}
+
+struct FormatTargets::Cache {
+    std::map<std::string_view, Target, std::less<>> quotes;
+
+    // Project the hardware model once per available arithmetic domain.
+    // Measured observations and pins stay on the original decision site.
+    explicit Cache(const Target& source, std::string_view primary) {
+        for (const auto& [format, rate] : source.formats) {
+            if (format == primary || !(rate.peak_flops > 0.))
+                continue;
+            quotes.emplace(
+                format,
+                Target{
+                    .peak_flops = rate.peak_flops,
+                    .bandwidth = source.bandwidth,
+                    .launch_us = source.launch_us,
+                    .cache_bytes = source.cache_bytes,
+                    .shared_bytes = source.shared_bytes,
+                    .scalar_flops = source.scalar_flops,
+                    .sms = source.sms,
+                    .element_bytes = rate.element_bytes,
+                    .reuse = source.reuse,
+                    .dispatch_us = source.dispatch_us,
+                    .cache_bandwidth = source.cache_bandwidth,
+                    .limits = source.limits,
+                    .atom = rate.atom,
+                    .dram_seconds = source.dram_seconds,
+                    .minimum_gain = source.minimum_gain,
+                    .objective = source.objective,
+                    .memory_budget = source.memory_budget,
+                    .host_launch_us = source.host_launch_us,
+                    .graph_capture_us = source.graph_capture_us,
+                    .memory_hierarchy = source.memory_hierarchy,
+                    .calibration = source.calibration,
+                    .ktier_model = source.ktier_model,
+                    .explicit_hierarchy = source.explicit_hierarchy,
+                    .cache_regime = source.cache_regime,
+                    .triton_wrapper_us = source.triton_wrapper_us,
+                    .uncertainty_z = source.uncertainty_z,
+                    .q_half_bytes = source.q_half_bytes,
+                    .eager = source.eager
+                }
+            );
+        }
+    }
+};
+
+FormatTargets::FormatTargets(const Target* target, std::string_view primary_dtype)
+    : target_(target),
+      primary_(semantics::element_name(primary_dtype)) {
+    if (target && !target->formats.empty())
+        cache_ = std::make_shared<Cache>(*target, primary_);
+}
+
+const Target*
+FormatTargets::resolve(std::string_view dtype) const {
+    const std::string_view format = semantics::element_name(dtype);
+    if (!target_ || format.empty() || format == primary_)
+        return target_;
+    if (!cache_)
+        return nullptr;
+    const auto entry = cache_->quotes.find(format);
+    return entry == cache_->quotes.end() ? nullptr : &entry->second;
+}
+
 Target
 from_profile(const resources::ResourceProfile& profile, std::string_view dtype, bool eager) {
     const auto& device = profile.device();
@@ -45,6 +134,20 @@ from_profile(const resources::ResourceProfile& profile, std::string_view dtype, 
     target.atom = arch.isa.lookup(format, canonical).atom;
     target.dram_seconds = arch.est_dram_latency_ns * 1e-9;
     target.memory_hierarchy = profile.memory_hierarchy(false);
+    target.formats.emplace(format, Rate{target.peak_flops, target.element_bytes, target.atom});
+    for (std::string_view other : accelerator_formats) {
+        if (other == format)
+            continue;
+        const std::string key(other);
+        target.formats.emplace(
+            key,
+            Rate{
+                profile.peak_flops(other),
+                static_cast<std::size_t>(std::ceil(profile.storage_bytes(other))),
+                arch.isa.lookup(key, key).atom
+            }
+        );
+    }
     target.q_half_bytes = std::max(0., device.q_half_bytes);
     target.eager = eager;
     return target;
@@ -77,9 +180,11 @@ resolved_hierarchy(const Target& target) {
             && tier.capacity_per_domain_bytes > 0.) {
             on_chip = std::max(on_chip, tier.capacity_per_domain_bytes);
             cluster_size = std::max(cluster_size, tier.peer_group_size);
-        } else if (tier.tier_class == resources::TierClass::MainMemory
-                   && std::isfinite(tier.capacity_per_domain_bytes)
-                   && tier.capacity_per_domain_bytes > 0.) {
+        } else if (
+            tier.tier_class == resources::TierClass::MainMemory
+            && std::isfinite(tier.capacity_per_domain_bytes)
+            && tier.capacity_per_domain_bytes > 0.
+        ) {
             hbm_bytes = tier.capacity_per_domain_bytes;
         }
     }
@@ -203,7 +308,9 @@ sequence(Cost first, const Cost& next) {
     first.launches += next.launches;
     if (first.demand && next.demand) {
         first.demand->steps.insert(
-            first.demand->steps.end(), next.demand->steps.begin(), next.demand->steps.end()
+            first.demand->steps.end(),
+            next.demand->steps.begin(),
+            next.demand->steps.end()
         );
         const double denom = first_us + next.us;
         first.log_sigma =
@@ -218,6 +325,24 @@ sequence(Cost first, const Cost& next) {
         first.log_sigma = 0.;
     }
     return first;
+}
+
+double
+required_gain(const Target& target, const Variant& reference, const Variant& replacement) {
+    if (reference.measured_us && replacement.measured_us)
+        return 0.;
+    const double uncertainty =
+        target.uncertainty_z > 0. ? replacement.effective_min_gain.value_or(0.) : 0.;
+    return std::max(target.minimum_gain, uncertainty);
+}
+
+bool
+has_paired_times(std::span<const Variant> variants) {
+    return !variants.empty()
+           && variants.front().measured_us
+           && std::ranges::any_of(variants.subspan(1), [](const auto& v) {
+                  return v.legal && v.measured_us.has_value();
+              });
 }
 
 Decision
@@ -260,10 +385,7 @@ choose(
             variant.reason = "workgroup scratch exceeds the target capacity";
         }
     }
-    const bool paired = variants.front().measured_us
-                        && std::any_of(variants.begin() + 1, variants.end(), [](const auto& v) {
-                               return v.legal && v.measured_us.has_value();
-                           });
+    const bool paired = has_paired_times(variants);
     const bool modeled = variants.front().modeled && variants.front().cost.us > 0.;
     for (std::size_t i = 0; i < variants.size(); ++i) {
         Variant& variant = variants[i];
@@ -282,9 +404,20 @@ choose(
             throw std::invalid_argument(site + ": invalid cost for " + variant.name);
         variant.score_us = score;
     }
-    // Arithmetic is a fallback ordering only. Never publish FLOPs as
-    // microseconds or compare a partial wall-clock sample to a prediction.
-    const auto latency = [](const Variant& v) {
+    // Use graph savings on cuts with no paired latency evidence. They are
+    // local ranks, not a conversion from launches or bytes to microseconds.
+    const bool structural =
+        !paired && !modeled && std::ranges::any_of(variants, [](const Variant& variant) {
+            return variant.legal && variant.structural_gain.has_value();
+        });
+    const auto latency = [structural](const Variant& v) {
+        if (structural) {
+            // A complete library implementation already eliminates the
+            // graph boundary. A tiny difference in internal traffic alone
+            // is not evidence that a replacement launch is worthwhile.
+            const double gain = v.structural_gain.value_or(0.);
+            return std::tuple{!(v.prefers_library() && gain > 0.), -gain, 0., std::size_t{}};
+        }
         return v.score_us ? std::tuple{false, *v.score_us, 0., std::size_t{}}
                           : std::tuple{true, v.cost.work, v.cost.bytes, v.cost.launches};
     };
@@ -304,6 +437,12 @@ choose(
             return weight(a) < weight(b);
         if (fits && a.feasible.value_or(false) != b.feasible.value_or(false))
             return a.feasible.value_or(false);
+        if (a.score_us
+            && a.score_us == b.score_us
+            && a.prefers_library() != b.prefers_library()
+            && &a != variants.data()
+            && &b != variants.data())
+            return a.prefers_library();
         return latency(a) < latency(b);
     };
     // Ordering within a price domain turns the 2-D frontier into a
@@ -348,8 +487,7 @@ choose(
                 || !v.cost.demand
                 || v.cost.demand->steps.empty())
                 continue;
-            const auto cmp =
-                calibration::compare(cal, *variants[0].cost.demand, *v.cost.demand, z);
+            const auto cmp = calibration::compare(cal, *variants[0].cost.demand, *v.cost.demand, z);
             const double ref_s = std::max(*variants[0].score_us, 1e-12);
             const double cand_s = std::max(*v.score_us, 1e-12);
             const double log_margin = std::log(ref_s / cand_s);
@@ -366,7 +504,7 @@ choose(
     }
 
     std::size_t selected = 0;
-    if (paired || modeled || memory || constrained)
+    if (paired || modeled || structural || memory || constrained)
         selected = std::min_element(variants.begin(), variants.end(), better) - variants.begin();
     if (!paired
         && selected
@@ -374,14 +512,12 @@ choose(
         && (!fits || variants[0].feasible.value_or(false))
         && variants[0].score_us
         && variants[selected].score_us) {
-        const double unc_gain =
-            target.uncertainty_z > 0. ? variants[selected].effective_min_gain.value_or(0.) : 0.;
-        const double required_gain = std::max(target.minimum_gain, unc_gain);
+        const double margin = required_gain(target, variants[0], variants[selected]);
         decision_action = variants[selected].action;
         decision_paired_sigma = variants[selected].paired_log_sigma;
         decision_eff_min_gain = variants[selected].effective_min_gain;
-        if (!(*variants[selected].score_us < *variants[0].score_us * (1. - required_gain))) {
-            if (unc_gain > target.minimum_gain) {
+        if (!(*variants[selected].score_us < *variants[0].score_us * (1. - margin))) {
+            if (margin > target.minimum_gain) {
                 variants[selected].reason =
                     "modeled savings within calibration uncertainty (probe recommended)";
                 decision_action = calibration::DecisionAction::ProbeRecommended;
@@ -434,7 +570,12 @@ choose(
     else if (!requested && memory)
         reason = "minimum peak storage";
     else if (!requested && constrained)
-        reason = "fastest within memory budget";
+        reason =
+            structural ? "structural choice within memory budget" : "fastest within memory budget";
+    else if (!requested && structural && variants[selected].prefers_library())
+        reason = "structural choice: one library call covers the unpriced region";
+    else if (!requested && structural)
+        reason = selected ? "structural gain at an unpriced cut" : "no positive structural gain";
     Decision out;
     out.site = std::move(site);
     out.variants = std::move(variants);

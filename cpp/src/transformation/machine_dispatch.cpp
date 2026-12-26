@@ -500,37 +500,31 @@ chain_has_profile(const Target* target, const std::string& site) {
            || applies(target->peak_measurements);
 }
 
-std::optional<std::string>
+std::optional<products::Predicate>
 chain_predicate(
     const Target* target,
     const std::string& site,
     const rewrites::RewritePolicy& policy,
     bool left
 ) {
+    using products::Predicate;
+    using products::Rule;
     const bool hardware = target && target->peak_flops > 0 && target->bandwidth > 0;
     if (!chain_has_profile(target, site)) {
         if (hardware)
-            return "";
+            return Predicate{Rule::Original};
         if (target && (target->objective == Objective::Memory || target->memory_budget))
             return std::nullopt;
-        // Batch multiplicity cancels for non-empty batches. Preserve the
-        // source on ties, including zero-sized batches.
-        return left ? "batch and m * n * (k + p) > k * p * (m + n)"
-                    : "batch and m * n * (k + p) < k * p * (m + n)";
+        return Predicate{Rule::Improve};
     }
 
-    // The interval solver takes the earliest split on ties. Whether that
-    // tree is the alternative is the only arithmetic needed for a work pin
-    // or a measured work-specific row.
-    const std::string work = left ? "not batch or m * n * (k + p) >= k * p * (m + n)"
-                                  : "batch and m * n * (k + p) < k * p * (m + n)";
-    std::string predicate;
+    Predicate predicate{Rule::Original};
     if (const auto pin = target->choices.find(site); pin != target->choices.end()) {
         const auto& request = pin->second;
         if (request == "work")
-            predicate = work;
+            predicate.fallback = Rule::Work;
         else if (request == "alternate" || request == "reassociate")
-            predicate = "True";
+            predicate.fallback = Rule::Alternate;
         else if (request == "memory" && !hardware)
             return std::nullopt;
         else
@@ -557,9 +551,9 @@ chain_predicate(
         const bool arithmetic = wins("work");
         const bool other = wins("alternate") && (!hardware || wins("tiled"));
         if (arithmetic && other)
-            predicate = "True";
+            predicate.fallback = Rule::Alternate;
         else if (arithmetic || other)
-            predicate = arithmetic ? work : "not (" + work + ")";
+            predicate.fallback = arithmetic ? Rule::Work : Rule::Other;
     }
     const std::string prefix = site + '@';
     std::set<std::string> keys;
@@ -572,16 +566,50 @@ chain_predicate(
     collect(target->choices);
     collect(target->measurements);
     collect(target->peak_measurements);
-    std::array<std::array<std::string, 2>, 2> rows;
     for (const auto& key : keys) {
         const auto shape = parse_shape(key);
         if (!shape)
             continue;
         const bool selected = price_profile_shape(*target, site, policy, left, shape->axes);
-        auto& row = rows[shape->batched][selected];
+        predicate.overrides.emplace(shape->axes, selected);
+    }
+    return predicate;
+}
+
+std::string
+render_chain_predicate(const products::Predicate& decision, bool left) {
+    using products::Rule;
+    // The interval solver takes the earliest split on ties. A work pin
+    // therefore differs from an ordinary strict improvement on a tie.
+    const std::string work = left ? "not batch or m * n * (k + p) >= k * p * (m + n)"
+                                  : "batch and m * n * (k + p) < k * p * (m + n)";
+    std::string predicate;
+    switch (decision.fallback) {
+    case Rule::Original:
+        break;
+    case Rule::Alternate:
+        predicate = "True";
+        break;
+    case Rule::Improve:
+        predicate = left ? "batch and m * n * (k + p) > k * p * (m + n)"
+                         : "batch and m * n * (k + p) < k * p * (m + n)";
+        break;
+    case Rule::Work:
+        predicate = work;
+        break;
+    case Rule::Other:
+        predicate = "not (" + work + ")";
+        break;
+    }
+    std::array<std::array<std::string, 2>, 2> rows;
+    for (const auto& [axes, selected] : decision.overrides) {
+        auto& row = rows[axes.size() == 5][selected];
         if (!row.empty())
             row += ", ";
-        row += shape->tuple;
+        row += "(";
+        for (std::size_t n = 0; n < axes.size(); ++n)
+            row += (n ? ", " : "") + std::to_string(axes[n]);
+        row += ")";
     }
     // Apply the less-specific key first, then let an explicit batch win.
     // Constant membership tests compile to a single frozen lookup table.

@@ -1,6 +1,11 @@
 #include "proofline/transformation/tensor_ir.hpp"
+#include "proofline/semantics/operators.hpp"
+#include "proofline/semantics/placement.hpp"
+#include "proofline/semantics/projection.hpp"
 #include "proofline/semantics/tensor_facts.hpp"
 #include "proofline/transformation/rewrites.hpp"
+#include "tensor_projection.hpp"
+#include "tensor_views.hpp"
 
 #include <algorithm>
 #include <array>
@@ -12,6 +17,36 @@
 #include <unordered_set>
 
 namespace proofline::transformation::tensor_ir {
+bool
+detail::product_types(
+    const semantics::ValueType& a,
+    const semantics::ValueType& b,
+    const semantics::ValueType& out
+) {
+    using semantics::ValueType;
+    // Reordering a cast, quantized product or sparse conversion is a
+    // different transformation from reassociation of dense real products.
+    const auto compatible = [](std::string_view x, std::string_view y) {
+        return x.empty() || y.empty() || x == y;
+    };
+    for (const ValueType* type : {&a, &b, &out}) {
+        const std::string_view dtype = semantics::element_name(type->dtype);
+        if ((!dtype.empty()
+             && !dtype.contains("float")
+             && dtype != "fp16"
+             && dtype != "fp32"
+             && dtype != "fp64"
+             && dtype != "bf16")
+            || type->layout.find("sparse") != std::string::npos
+            || !semantics::common_device(type->device, a.device)
+            || !semantics::common_device(type->device, b.device)
+            || !compatible(dtype, semantics::element_name(a.dtype))
+            || !compatible(dtype, semantics::element_name(b.dtype)))
+            return false;
+    }
+    return true;
+}
+
 namespace {
 using semantics::Effect;
 using semantics::Region;
@@ -19,6 +54,14 @@ using semantics::Term;
 using semantics::ValueType;
 using Ids = std::vector<Id>;
 using Index = std::unordered_map<Id, std::size_t>;
+
+bool
+inside_device(const Term& term) {
+    // Arithmetic in a kernel body is already on the device. A grid for the
+    // containing Python launch is a different scheduling problem.
+    return (term.op.starts_with("gpu.") && term.op != "gpu.launch")
+           || (term.op == "argument" && term.attributes.contains("kernel"));
+}
 
 struct Binding {
     const Term& term;
@@ -123,27 +166,64 @@ numberable(const Term& term) {
     return kind == Operator::Pointwise || kind == Operator::Product || kind == Operator::Reduction;
 }
 
-// Ordered inputs are handled by plan_rewrites. The remainder of the
-// expression key includes result type, attributes and target, but no source
-// location or SSA ID. Intern by structural equality, not a hash alone.
-struct ExpressionLess {
-    static auto
-    fields(const Term& term) {
+// A tensor method, operator and qualified function can denote the same
+// calculation. Keep source spellings on the term for publication; only the
+// value-numbering key treats those spellings as interchangeable. Some method
+// forms (where) give identical ordered arguments different formal roles.
+struct Expression {
+    const Term& term;
+    std::string_view target, receiver;
+
+    explicit Expression(const Term& value)
+        : term(value),
+          target(value.target),
+          receiver(value.receiver) {
+        if (target.empty() && receiver.empty())
+            return;
+        if (term.attributes.contains("starred") || term.attributes.contains("unbound_operands"))
+            return;
+        const auto formals = semantics::parameter_names(term.op);
+        if (formals.empty())
+            return;
+        if (!target.empty()) {
+            const auto operation = semantics::resolve_operator(target);
+            if (!operation || operation->name != term.op || !operation->overload.empty())
+                return;
+        }
+        const auto occurrence = semantics::parameter_names(term);
+        if (occurrence.data() != formals.data()) {
+            const std::string_view keywords = semantics::option(term, "keywords");
+            const std::size_t count = keywords.empty() ? 0 : std::ranges::count(keywords, ',') + 1;
+            if (count > term.inputs.size())
+                return;
+            const std::size_t positional = term.inputs.size() - count;
+            if (positional > std::min(formals.size(), occurrence.size())
+                || !std::ranges::equal(occurrence.first(positional), formals.first(positional)))
+                return;
+        }
+        target = {};
+        receiver = {};
+    }
+
+    // plan_rewrites compares ordered operands after substitutions. Include
+    // the whole scalar contract and output type, never a hash alone.
+    auto
+    fields() const {
         return std::tie(
             term.op,
             term.type.shape,
             term.type.dtype,
             term.type.device,
             term.type.layout,
-            term.target,
-            term.receiver,
+            target,
+            receiver,
             term.attributes
         );
     }
 
     bool
-    operator()(const Term* lhs, const Term* rhs) const {
-        return fields(*lhs) < fields(*rhs);
+    operator<(const Expression& other) const {
+        return fields() < other.fields();
     }
 };
 
@@ -162,9 +242,8 @@ product_shape(const semantics::Shape& left, const semantics::Shape& right) {
 
 bool
 product(const Term& term, const Region& region, const Definitions& definitions) {
-    if ((term.op != "matmul" && term.op != "mm" && term.op != "bmm")
-        || term.inputs.size() != 2
-        || term.alias)
+    const auto form = semantics::matrix_form(term);
+    if (!form || term.inputs.size() != 2 || term.alias)
         return false;
     const ValueType& a = definitions.at(term.inputs[0]).term.type;
     const ValueType& b = definitions.at(term.inputs[1]).term.type;
@@ -183,35 +262,13 @@ product(const Term& term, const Region& region, const Definitions& definitions) 
         if (out->size() != 2 || left->front() != out->front() || right->back() != out->back())
             return false;
     } else if (
-        term.target == "torch.mm"
-        || term.op == "mm"
-        || product_shape(*a.shape, *b.shape) != term.type.shape
+        *form == semantics::MatrixForm::Mm || product_shape(*a.shape, *b.shape) != term.type.shape
     )
         return false;
-    if ((term.target == "torch.bmm" || term.op == "bmm")
+    if (*form == semantics::MatrixForm::Bmm
         && (left->size() != 3 || right->size() != 3 || left->front() != right->front()))
         return false;
-    // Reordering a cast, quantized product or sparse conversion is a
-    // different transformation from reassociation of dense real products.
-    const auto compatible = [](std::string_view x, std::string_view y) {
-        return x.empty() || y.empty() || x == y;
-    };
-    for (const ValueType* type : {&a, &b, &term.type}) {
-        const std::string& dtype = type->dtype;
-        if ((!dtype.empty()
-             && dtype.find("float") == std::string::npos
-             && dtype != "fp16"
-             && dtype != "fp32"
-             && dtype != "fp64"
-             && dtype != "bf16")
-            || type->layout.find("sparse") != std::string::npos
-            || !compatible(type->device, a.device)
-            || !compatible(type->device, b.device)
-            || !compatible(semantics::element_name(dtype), semantics::element_name(a.dtype))
-            || !compatible(semantics::element_name(dtype), semantics::element_name(b.dtype)))
-            return false;
-    }
-    return true;
+    return detail::product_types(a, b, term.type);
 }
 
 rewrites::RewritePlan
@@ -224,7 +281,7 @@ plan(
 ) {
     const Region region = snapshot(block, definitions);
     std::vector<rewrites::Traits> traits(region.operations().size());
-    std::map<const Term*, std::size_t, ExpressionLess> signatures;
+    std::map<Expression, std::size_t> signatures;
     std::unordered_set<Id> exposed;
     for (const Instruction& op : block.instructions) {
         if (exposes_operands(op.term))
@@ -237,7 +294,8 @@ plan(
         if (!term.dependencies.empty())
             continue;
         if (numberable(term) && !exposed.contains(region.at(term.id).storage))
-            trait.signature = signatures.try_emplace(&term, signatures.size() + 1).first->second;
+            trait.signature =
+                signatures.try_emplace(Expression(term), signatures.size() + 1).first->second;
         if (product(term, region, definitions))
             trait.kind = rewrites::OperationKind::Product;
     }
@@ -405,6 +463,19 @@ optimize_function(
     const rewrites::RewritePolicy& policy,
     const machine::Target* target
 ) {
+    Function result = detail::lower(function, policy, target);
+    const semantics::Program empty;
+    detail::project(semantics::Modules(empty), function, result);
+    identify_patterns(function, policy, result);
+    return result;
+}
+
+Function
+detail::lower(
+    const semantics::Function& function,
+    const rewrites::RewritePolicy& policy,
+    const machine::Target* target
+) {
     Function result{function.symbol, function.blocks, {}, function.outputs};
     Definitions definitions;
     bool device_body = false;
@@ -417,11 +488,12 @@ optimize_function(
             );
         return found->second;
     };
+    const auto delayed = function.attributes.lower_bound("captured.");
+    const bool observes_locals =
+        function.attributes.contains("reflective")
+        || (delayed != function.attributes.end() && delayed->first.starts_with("captured."));
     for (const Term& term : function.terms) {
-        // A tl.load/add/tl.store sequence already executes inside a GPU
-        // kernel. Scheduling the add as a separate grid would nest launches.
-        device_body |= (term.op.starts_with("gpu.") && term.op != "gpu.launch")
-                       || (term.op == "argument" && term.attributes.contains("kernel"));
+        device_body |= inside_device(term);
         // A schedule hazard starts a new island. It is an ordering token,
         // not an extra tensor input to a contraction or a GPU kernel.
         if (result.blocks.empty()
@@ -430,9 +502,16 @@ optimize_function(
             result.blocks.push_back({term.block});
         operands(term, [&](Id id) { lookup(id); });
         const Id storage = term.alias ? lookup(*term.alias).storage : term.id;
-        const bool live =
-            term.effect != Effect::Pure || term.op == "argument" || !term.dependencies.empty();
-        const Binding binding{term, result.blocks.size() - 1, storage, live};
+        // A lexical escape is an observable value even when there is no
+        // ordinary use edge (e.g. a closure declared before the assignment).
+        const bool captured =
+            observes_locals
+            && semantics::local_captured(function, semantics::local_binding(function, term.id));
+        const bool live = captured
+                          || term.effect != Effect::Pure
+                          || term.op == "argument"
+                          || !term.dependencies.empty();
+        const Binding binding{term, result.blocks.size() - 1, storage, live, captured};
         if (!definitions.emplace(term.id, binding).second)
             throw std::invalid_argument(
                 function.symbol + ": duplicate SSA value " + std::to_string(term.id)
@@ -472,6 +551,7 @@ optimize_function(
         result.edits.push_back({Action::Erase, std::move(dead), {}});
     }
     std::vector<std::unordered_set<Id>> captures(result.blocks.size());
+    std::vector<const Term*> literals;
     for (const Term& term : function.terms) {
         const Binding& value = lookup(term.id);
         if (!value.live)
@@ -483,7 +563,18 @@ optimize_function(
         });
         if (value.exported)
             block.outputs.push_back(term.id);
-        block.instructions.push_back({term, {term.id}});
+        Instruction& instruction = block.instructions.emplace_back(term, Ids{term.id});
+        // Literal binding belongs before expression identification and
+        // shares this pass's definition index. Keep the operand occurrences
+        // for effect order, scalar uses and the eventual source projection.
+        if (std::ranges::any_of(term.inputs, [&](Id id) {
+                return lookup(id).term.op == "constant";
+            })) {
+            literals.clear();
+            for (const Id input : term.inputs)
+                literals.push_back(&lookup(input).term);
+            semantics::normalize_options(instruction.term, literals);
+        }
     }
     Materializer materializer(definitions, result.edits);
     for (Block& block : result.blocks) {
@@ -493,6 +584,99 @@ optimize_function(
         schedule(block, definitions, device_body);
     }
     return result;
+}
+
+void
+detail::project(
+    const semantics::Modules& modules,
+    const semantics::Function& source,
+    Function& result
+) {
+    // Reserve identities above the source *and* rewrite domains. Deleted IDs
+    // can still have facts, origin records and external references.
+    Id fresh{};
+    bool device_body = false;
+    for (const Term& term : source.terms) {
+        fresh = std::max(fresh, term.id + 1);
+        device_body |= inside_device(term);
+    }
+    // An imported helper may have introduced and then eliminated its
+    // highest-numbered temporary before this projection.
+    for (const Edit& edit : result.edits)
+        for (const Id id : edit.before)
+            fresh = std::max(fresh, id + 1);
+    std::vector<const Term*> operations;
+    operations.reserve(source.terms.size());
+    for (const Block& block : result.blocks)
+        for (const Instruction& instruction : block.instructions) {
+            const Term& term = instruction.term;
+            fresh = std::max(fresh, term.id + 1);
+            operations.push_back(&term);
+        }
+    const std::string_view owner = semantics::receiver_type(source);
+    auto& computation = result.computation;
+    computation = semantics::compute(modules, owner, operations, fresh, source.sequence_types);
+
+    // Most functions already are in computational form. Share the logical
+    // blocks in that case, and materialize an alternative only for actual
+    // substitutions. No per-call copies of the defining function are needed.
+    if (!computation.calls.empty() || !computation.states.empty()) {
+        for (std::size_t n = 0; n < result.blocks.size(); ++n) {
+            const Block& block = result.blocks[n];
+            std::vector<Instruction> instructions;
+            for (std::size_t i = 0; i < block.instructions.size(); ++i) {
+                const Instruction& instruction = block.instructions[i];
+                std::vector<Term> replacement = computation.expand(instruction.term);
+                if (replacement.empty()) {
+                    if (!instructions.empty())
+                        instructions.push_back(instruction);
+                    continue;
+                }
+                if (instructions.empty()) {
+                    instructions.reserve(block.instructions.size() + replacement.size());
+                    instructions.insert(
+                        instructions.end(),
+                        block.instructions.begin(),
+                        block.instructions.begin() + i
+                    );
+                }
+                for (Term& term : replacement)
+                    instructions.push_back({std::move(term), instruction.origins});
+            }
+            if (instructions.empty()) {
+                if (!result.expanded.empty())
+                    result.expanded.push_back(block);
+                continue;
+            }
+            if (result.expanded.empty()) {
+                result.expanded.reserve(result.blocks.size());
+                result.expanded.insert(
+                    result.expanded.end(),
+                    result.blocks.begin(),
+                    result.blocks.begin() + n
+                );
+            }
+            result.expanded.push_back(
+                {block.scope, block.arguments, block.outputs, std::move(instructions)}
+            );
+        }
+    }
+    project_views(result);
+    if (result.expanded.empty())
+        return;
+    Definitions definitions;
+    definitions.reserve(operations.size() + computation.states.size() + computation.steps.size());
+    for (std::size_t n = 0; n < result.expanded.size(); ++n) {
+        Block& block = result.expanded[n];
+        for (const Instruction& instruction : block.instructions) {
+            const Term& term = instruction.term;
+            const Id storage = term.alias ? definitions.at(*term.alias).storage : term.id;
+            definitions.emplace(term.id, Binding{term, n, storage, true});
+        }
+        block.launches.clear();
+        if (!block.instructions.empty())
+            schedule(block, definitions, device_body);
+    }
 }
 
 std::string_view

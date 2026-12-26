@@ -129,7 +129,7 @@ def _publish(
     folder: Path = root / "source"
     folder.mkdir()
     path: Path = folder / "network.py"
-    path.write_text(source)
+    path.write_bytes(source.encode("utf-8"))
     target: Path = root / "published"
     patch: Path = root / "deployed.patch"
     report: dict[str, Any] = compile_files(
@@ -144,7 +144,7 @@ def _publish(
         emit_patch=patch,
         **options,
     )
-    assert path.read_text() == source
+    assert path.read_bytes() == source.encode("utf-8")
     before: nn.Module = runpy.run_path(str(path))["Net"]().eval()
     after: nn.Module = runpy.run_path(str(target / path.name))["Net"]().eval()
     after.load_state_dict(before.state_dict(), strict=True)
@@ -723,3 +723,43 @@ def test_only_plan_reuse_for_a_growing_causal_prefix(
     assert torch.equal(torch.rand(3), following)
     torch.testing.assert_close(calls.scores, scores, atol=1e-5, rtol=1e-5)
     assert all(d["rule"] != "decode_cache" for d in decisions)
+
+
+def test_row_and_decode_arguments_share_source_delimiters(tmp_path: Path) -> None:
+    # Both transformations extend the same two callees independently.
+    # Preserve the user's positional-only boundary, parenthesized argument,
+    # trailing comma and comments, including source with CRLF endings.
+    source: str = (
+        _NET.replace(
+            "def forward(self, tokens, targets=None):",
+            "def forward(self, tokens, /, *, targets=None):",
+        )
+        .replace(
+            "def forward(self, x, cosine, sine):",
+            "def forward(self, x, cosine, sine, *args, **options):",
+            1,
+        )
+        .replace(
+            "def forward(self, x, cosine, sine):",
+            "def forward(\n        self, x, cosine, sine,  # phases\n    ):",
+        )
+        .replace(
+            "self.mix(self.norm(x), cosine, sine)",
+            "self.mix(\n            self.norm(x), cosine, ((sine)),  # last argument\n        )",
+        )
+        .replace("\n", "\r\n")
+    )
+    reference, exported, decisions = _publish(
+        tmp_path, source, inference=True, cuda_graphs=False
+    )
+    selected: dict[str, str] = {d["rule"]: d["selected"] for d in decisions}
+    assert selected["decode_cache"] == "compact_kv"
+    assert selected["row_demand"] == "attention_tail"
+    published: bytes = (tmp_path / "published" / "network.py").read_bytes()
+    assert b"# phases\r\n" in published and b"# last argument\r\n" in published
+    tokens: Tensor = torch.randint(0, 29, (2, 5))
+    with torch.inference_mode():
+        torch.testing.assert_close(
+            exported(tokens, targets=tokens), reference(tokens, targets=tokens)
+        )
+        assert torch.equal(exported.generate(tokens, 4), reference.generate(tokens, 4))

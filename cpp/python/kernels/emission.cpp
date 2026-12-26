@@ -18,7 +18,9 @@ make_program(
     std::optional<double> epsilon,
     bool transpose_b,
     bool bias,
-    std::vector<std::size_t> broadcast
+    std::vector<std::size_t> broadcast,
+    std::vector<std::size_t> normalized_shape,
+    bool weight
 ) {
     KernelProgram kernel{
         parse_family(family),
@@ -27,7 +29,9 @@ make_program(
         epsilon,
         transpose_b,
         bias,
-        std::move(broadcast)
+        std::move(broadcast),
+        std::move(normalized_shape),
+        weight
     };
     kernel.program.reserve(program.size());
     for (const auto& [name, inputs, literal] : program)
@@ -51,7 +55,9 @@ bind_emission(py::module_& module) {
             py::arg("epsilon") = py::none(),
             py::arg("transpose_b") = false,
             py::arg("bias") = false,
-            py::arg("broadcast_inputs") = std::vector<std::size_t>{}
+            py::arg("broadcast_inputs") = std::vector<std::size_t>{},
+            py::arg("normalized_shape") = std::vector<std::size_t>{},
+            py::arg("weight") = false
         )
         .def(
             "spec",

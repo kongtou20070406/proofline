@@ -1,7 +1,7 @@
 # GPU graph cuts: when to keep a tensor and when to recompute it
 
-Source optimizer design and initial observations, 2026-12-23, based on
-`27d329c` plus the native source deployment changes. See also
+Physical planning, 2026-12-25 (migration from `16073e8`). The original
+measurements below identify their own configurations. See also
 [source IR and linking](source-ir.md).
 
 ## Run a cut
@@ -25,14 +25,42 @@ proofline source optimize example/model.py --entry Branch \
   --emit-source build/branch --emit-patch build/branch.patch -o build/branch.json
 ```
 
-In the report, `optimization.functions[].gpu_choices` describes the physical
-alternatives in terms of SSA IDs. The native `graph_fusion::assess` entry
-compares these options for any normalized frontend, using the unqualified
-strategy names. `deployment.decisions` records which cut
-was actually selected after considering other edits to the same source.
-In particular, the presence of a GPU choice in the IR does not imply a
-change to the Python file. Inspect the selected site's `alternatives`,
-including the original.
+In the report, follow a computation through these records:
+
+| Record | What it establishes |
+|---|---|
+| `optimization.functions[].blocks` | Logical tensor SSA, including observable calls. |
+| `computation` on that function | Ordered steps, parameters and buffers mapped to their original calls. Use `computation.blocks` when expanded, otherwise the logical blocks. |
+| `gpu_choices` on that function | Physical cuts over computational SSA. Each `id` names a decision boundary. `root` identifies the anchor; `outputs` lists the actual exits in ABI order. |
+| `deployment.placements` | Outcome for each `choice_id`: disabled by policy, unplaced in source, offered for selection, or installed. |
+| `deployment.decisions` and `deployment.device_regions` | Follow `choice_ids` to the contributing cuts. One region can implement several cuts, several launches can implement a cut, and equal programs can share one kernel definition. |
+
+The [native planner](../cpp/include/proofline/transformation/graph_fusion.hpp)
+names a cut by function, result and topology or named operation. Additional
+exits distinguish overlapping multi-result patterns. Moving a file or
+introducing a local binding leaves this identity intact when SSA IDs stay
+the same. An arbitrary graph rewrite may create different SSA IDs. Source
+site names remain separate so existing measured profiles and pins continue
+to identify their original deployment boundaries.
+
+An alternative contains an ordered list of `launches`. Each launch
+identifies an implementation: generated code or a library entry with the
+same tensor ports. Named framework replacements can be expressed entirely
+in `library`. The first `library_prefix` entries of `library` execute before those launches;
+the rest consume their results. A `pack` names the common input and
+the projection results in channel order. A scalar `epsilon` use has its
+own ID outside the tensor arguments. A `port_issue` identifies an
+operand where the given workload conflicts with the generated ABI. This
+distinguishes a proposed implementation from a legal choice on those
+inputs, and from an actual edit to a Python file.
+
+The arithmetic `dtype` belongs to the cut. In
+`(x.half() + y.half()).relu()` a pair of FP32 function inputs feeds an
+FP16 add and ReLU. Their physical ports, storage costs, arithmetic rates,
+and launch specialization use FP16. A target with no applicable rate can
+still report launch counts, traffic and memory. An explicit format lock
+in the query instead reports the operand conflict. See the [mixed-format
+and output-only trace cases](../cpp/tests/transformation/graph_fusion.cpp).
 
 ```text
 Materialize: x,y ──► [add relu scale] ──┬──► [softmax]
@@ -58,11 +86,80 @@ replay one implementation, pass `--profile` a JSON file such as
 `{"choices":{"gpu_fanout":"triton.library_consumers"}}`; use the full
 deployment site string instead of the rule to select one occurrence.
 
+### Where should an activation run?
+
+For two matrix products sharing a pointwise step, cutting the graph on
+either side of the activation changes the lifetime of the hidden tensor.
+The `pipeline` topology compares these schedules on the same outputs:
+
+| Strategy | First product | Second product |
+|---|---|---|
+| `materialize` | Generate product + activation | Generate product + epilogue |
+| `library_gemm` | Generate product + activation | Retain framework operations |
+| `tile_recompute` | Retain framework product | Generate activation within each column tile + product + epilogue |
+
+For the [native example](../cpp/tests/transformation/graph_fusion.cpp),
+the input has 13 rows, the hidden width is 31 and the output width is 23.
+The original schedule keeps both pre- and post-activation values live
+while evaluating GELU: `2 × 13 × 31 × 4 = 3,224` temporary bytes. The
+tiled FP32 schedule keeps one `13 × 31` buffer (1,612 bytes), even though
+the second launch reads from a materialized matrix result. Counting only
+that second launch would incorrectly report zero bytes for the pipeline.
+Exposing the activation as an additional return value changes the cut.
+
+This design distinguishes the operation that shapes a launch from the
+operands crossing its boundary, as in the [XLA:GPU emitter architecture](https://openxla.org/xla/emitters).
+Pricing competing tile scopes rather than minimizing arithmetic alone
+also follows the traffic-centered question studied in
+[Welder, OSDI 2023](https://www.usenix.org/conference/osdi23/presentation/shi).
+The table describes Proofline's candidate set; costs and available
+variants depend on the supplied numerical and backend contracts.
+
+### A projection is a choice of implementation and layout
+
+The [planner](../cpp/src/transformation/graph_fusion.cpp) distinguishes
+the operation in the graph from the implementation of its accumulator:
+
+| Computation | Framework alternative | Additional generated choices |
+|---|---|---|
+| `x @ w + b`, vector bias | `named_library`: one linear call | One matrix product with a column bias |
+| Biased product + supported activation | `library_epilogue`: one ATen call | A generated epilogue, optionally with a prepared weight |
+| Gating + product | `library_gemm`: fuse the pointwise producer, retain the matrix library | Compute the gate inside the product, optionally pack the upstream projections or prepare the downstream weight |
+
+With comparable timing evidence the alternatives compete on their actual
+boundary. Otherwise automatic selection gives an equivalent single-call
+library implementation precedence. A generated matrix program may also
+remove intermediate writes and reads that the available library sequence
+requires. For an untimed, transposed IEEE FP32 product or a tiled prelude,
+the planner compares those saved elements with the extra panel requests
+from the selected grid. Panel requests express reuse across thread blocks;
+cache hits and elapsed time require a target. The memory objective can
+still favor a cut which uses less temporary storage.
+
+Frozen FP32 state adds a second physical orientation. A
+`prepack_epilogue`, `prepack_tile` or `prepack_joint` retains the source
+weight ID in the launch ABI. `prepared_weight` identifies that port and
+the physical product reads its contiguous `[K,N]` snapshot. The joint
+case also coalesces upstream projections. Snapshot storage, its read and
+write at setup, and the steady-state matrix schedule enter the same quote.
+For unpriced execution, count one use unless the query supplies reuse;
+prefer the prepared layout only when the removed intermediate traffic
+covers preparation and the row tile is populated. A user can still compare
+the implementations under another profile without re-extracting the model.
+
+The [native cases](../cpp/tests/transformation/graph_fusion.cpp) exercise
+selection with and without a library provider, independently selected row,
+column and reduction panels, and a gated product with both snapshots.
+
 ## Three levels of ownership
 
 1. [Tensor SSA](../cpp/src/transformation/tensor_ir.cpp) owns tensor
-   identity, effects, block boundaries and origins. It can select a new
-   matrix tree or expose a helper body before launch planning.
+   identity, effects, block boundaries and origins. The shared
+   [computation projection](../cpp/include/proofline/semantics/computation.hpp)
+   separates invoking a module from evaluating its tensor operations.
+   An indexed module and a functional application can expose the same
+   ordered tensor ports. The original invocation, container and parameter
+   identities remain available for the source adapter.
 2. [The cut planner](../cpp/src/transformation/graph_fusion.cpp) partitions
    a block backwards. A producer joins a compatible consumer group when
    all of its uses agree. If the uses lead to different groups, compare a
@@ -71,40 +168,200 @@ deployment site string instead of the rule to select one occurrence.
    An unsupported operation splits the island; its neighbors can still be
    lowered. The [kernel IR](../cpp/src/transformation/graph_fusion_kernels.cpp)
    binds tensor ports, scalar instructions, row reductions, matrix
-   accumulators and broadcasts. This stage accepts tensor SSA from any
-   normalized frontend.
+   accumulators and broadcasts. It accepts computed blocks from every
+   frontend. A failed join at a residual or branch leaves independently
+   executable product epilogues available. The [cost model](../cpp/src/transformation/graph_fusion_cost.cpp)
+   compares the lifetime and traffic of the actual schedules. Physical
+   discovery uses neither an AST nor source containment.
 3. [Source projection](../cpp/src/transformation/graph_fusion_source.cpp)
-   maps each chosen cut to its original AST operands. A [single slot
-   binding rule](../cpp/include/proofline/semantics/python/arguments.hpp)
-   orders both the frontend IDs and their source occurrences, so even
-   `torch.addmm(mat2=w, input=b, mat1=x)` binds the expected matrix ports.
-   The projection preserves
-   single evaluation of an external expression, rewrites internal uses
-   and removes private assignments as a group. A reassociated product
-   supplies its two new operand expressions directly to a fused epilogue.
+   maps physical choices to lexical operands and edits. The [slot binding
+   rule](../cpp/include/proofline/semantics/python/arguments.hpp) maps the
+   source occurrences in `torch.addmm(mat2=w, input=b, mat1=x)` to `b, x, w`
+   for the kernel, while captures run in [Python evaluation
+   order](https://docs.python.org/3/reference/expressions.html#evaluation-order).
+   A reassociated product supplies its two new expressions at this boundary.
+   One [binding](../cpp/src/transformation/graph_fusion_source.hpp) describes
+   the launch inputs, fallback expressions and private assignments to remove.
+   For example, in `p = layer(x); q = p; x = y; return relu(q)`, the old
+   `x` must be read before the rebind. A closure that observes `p` also
+   makes the original binding live. The [lexical
+   tests](../tests/source/test_region_bindings.py) exercise both cases.
+
+   [Module bindings](../cpp/src/transformation/graph_fusion_binding.cpp)
+   trace a normalized step back to its logical invocation. A sequence may
+   contain several disjoint selected slot ranges at one source location.
+   Execution carries the current tensor through the selected ranges and
+   the remaining framework layers in order. A multiversion entry checks
+   observable module calls, hooks and configuration before reading implicit
+   state. When two layers each project the same input, a hook on
+   `layers[0]` can replace `layers[1]`. Packed implementations check the
+   first receiver before fetching the second, even when the kernel uses
+   the second result first. The fallback reuses the receivers already read and evaluates
+   outstanding lookups at their original uses. If the packed projections
+   already ran before a device miss, it consumes their results instead of
+   repeating those calls.
+
    The [region linker](../cpp/src/transformation/dispatch_regions.cpp)
    works on the **selected** edits, with their ordered ports still attached.
    Source reachability runs first: an inner helper can remain callable from
    a Python fallback without bringing another GPU binding into the package.
-   Identical launch programs share a physical kernel in the sibling module.
-   Both the project and the patch carry that file; the deployed Python
-   imports neither Proofline nor FX.
+   Independent [keyword insertions](../cpp/src/transformation/source_syntax.cpp)
+   for row selection and request state can share a signature or call. They
+   claim argument names, leaving the preceding tensor expression available
+   for a separate rewrite. Identical launches share a kernel definition in
+   the sibling module. Both the project and the patch carry that file; the
+   deployed Python imports neither Proofline nor FX.
 
 Use the PyTorch/Inductor backends to leave kernel choice to the framework.
-Auto deployment considers generated kernels for priced NVIDIA inference.
+Auto deployment considers eligible kernels even on an offline build host;
+the [device policy](source-deployment.md#compile-offline-select-for-the-workload)
+separates workload placement from the availability of price evidence.
 The [execution contract](source-deployment.md#what-the-compiler-knows)
 controls which runtime decisions an explicit GPU export keeps.
 
+## Named computation boundaries
+
+The [standard computation projection](../cpp/src/transformation/standard_pattern.cpp)
+binds the observable result, tensor inputs, scalar options and ordered members
+of a recognized subgraph. For example, `e = x.exp(); y = e / e.sum(-1, True)`
+exposes a softmax in numerical mode. Both reads of `e` stay inside the cut.
+Returning `e` as a second result makes that materialization observable.
+Giving the denominator a local name changes how to edit the source, not the
+graph. An intervening write, another reduction axis or a rounded division
+changes the computation itself.
+
+Inspect `optimization.functions[].patterns` even with the framework backend.
+An RMSNorm decomposition records the normalized suffix and whether epsilon
+is a numeric constant, a live value, or a member read inside an absorbed
+helper. Shared [axis semantics](../cpp/include/proofline/semantics/normalization.hpp)
+also serve direct operators. A positive dimension denotes the last axis
+only for the rank used to infer it. The library projection and kernel launch
+carry that condition; transposed keys and attention scores may have distinct
+ranks under broadcasting. [Physical planning](../cpp/src/transformation/graph_fusion_patterns.cpp)
+can use those facts without a checkout, reusing the normal kernel ABI and
+keeping larger fusions in competition. The [cost model](../cpp/src/transformation/standard_cost.cpp)
+evaluates the reference graph and its replacement on the same boundary.
+Without a device profile the element type still determines storage and
+traffic. Repeated calls use per-edge means for work and time, and the
+maximum live temporary footprint. Unknown extents keep an unpriced
+alternative; a concrete row wider than the launch domain rules it out.
+Source bindings can extend the physical lifetime of an intermediate.
+Only [source placement](../cpp/src/transformation/standard_ops.cpp) consumes
+Python bindings. The library implementation and generated implementation
+share the lexical binder and preserve external reads and hook fallbacks.
+
+A framework operation appears as a `named_library` alternative with the
+same choice ID, a library output and zero generated launches. An unpriced
+automatic deployment prefers this one-call implementation. A fusion that
+also consumes a producer, a measured time or memory advantage, or an
+explicit backend choice can justify emitting device code instead. A
+framework-only implementation (for example a reduction wider than the
+available kernel) remains visible on the same boundary.
+
+The [matrix projection](../cpp/src/semantics/projection.cpp) has a second
+kind of library substitution. A GEMM with an independent column addition
+and an empty post-operation program can use one framework linear call.
+For a stored matrix of shape [K,N], the call receives its transpose view;
+an existing [N,K] weight needs no extra view. The binder consumes the same
+matrix and bias ports as the generated kernel. It also retains matrix-only
+input rank on mm, dispatch through an observed Linear module, and a
+separate bias addition when automatic mixed precision would change the
+output dtype. This is a library operator, not a generated GPU kernel; its
+physical record uses the projection's launch description to quote the
+matrix dimensions and orientation.
+
+This separation follows [operation DAG rewrites](https://mlir.llvm.org/docs/DeclarativeRewrites/)
+and [costed graph substitutions](https://theory.stanford.edu/~aiken/publications/papers/sosp19.pdf).
+The [source-erasure scenarios](../tests/source/test_standard_patterns.py)
+compare the candidate before and after removing its original Python file;
+[cost scenarios](../tests/source/test_standard_cost.py) cover model specs,
+runtime traces and symbolic extents.
+
 ## What survives a warm call
 
-The boundary is the largest consecutive group of supported pure assignments
-and tuple/return expressions whose input bindings can be read together. A
-branch, write, intervening Python statement or observable operand evaluation
-can create another boundary. In the example above a materialized producer
-and its two consumers can use one region, not three dispatchers. The launch
-order and physical kernel IDs in `deployment.device_regions` distinguish
-bundling from fusion. A packed Linear entry checks the owner and producers
-before computing the activation; a device miss uses the same activation.
+Multiversion and adaptive exports keep the Python reference callable on a
+CPU worker. Their companion registers the selected kernel definitions
+without importing Triton or probing CUDA. A cold dispatch resolves the
+backend only after checking the whole region, including whether its stream
+is being captured. The first eligible Triton dispatch imports the optional
+package and binds the real [inspectable JIT functions](https://github.com/triton-lang/triton/blob/v3.6.0/python/triton/runtime/jit.py)
+once under a module-local lock. CUDA dispatch instead loads the optional
+driver and NVRTC bindings. A missing backend keeps the reference path;
+the [standalone CPU test](../tests/source/test_optional_accelerators.py)
+also exercises this with a broken optional package. Static device exports
+keep their direct launch contract.
+
+On a CPU-only PyTorch **build** the default entry binds directly to the
+library path at import. A CUDA-enabled build may receive a CUDA tensor
+later, so the first CPU request never disables the device path.
+`TRITON_INTERPRET=1` selects the optional interpreter on CPU for FP32,
+FP16 and BF16 kernels, and
+instrumented exports retain the detailed reference decisions. For
+offline inspection with Triton installed, `_load_triton()` on a
+multiversion companion binds the JIT functions without launching them.
+
+The arithmetic format belongs to each launch. In a
+[mixed-precision forward](../tests/source/test_region_precision.py),
+`x.half()` changes the format of its consumers, even when the entry
+contract says `x` is FP32. The linker separates launches of different
+formats so the entry guard, schedule and actual arithmetic agree. An
+explicit `--dtype` restricts which cuts can run as kernels; other
+formats retain their original tensor operations.
+
+On 2026-12-25, importing a companion with three FP32 definitions (add and
+ReLU, RMSNorm, transposed GEMM with bias and tanh) took a median 53.57 ms
+at `16073e8` and 2.24 ms with deferred binding. This measures **import
+only**, with PyTorch already loaded, CUDA hidden and Triton installed:
+five fresh CPython 3.13 processes per build, bytecode writes disabled,
+PyTorch 2.11.0+cu128 and Triton 3.6.0. The cost of importing Triton
+shifts to first device use. All three programs also ran on an RTX 3070
+Ti Laptop, including three CUDA Graph replays with updated inputs.
+
+The [region linker](../cpp/src/transformation/dispatch_regions.cpp) groups
+adjacent assignments, tuples and returns whose inputs can be read together.
+In the example above a materialized producer and its two consumers can share
+one dispatch. In a container, disjoint selected slot intervals share the
+original call expression. Contiguous launches pass intermediate activations
+by their physical value IDs; a host-only layer ends the run. Only the last
+activation of each run leaves the region. A change of device ordinal or
+arithmetic format also separates runs. Inspect `choice_ids` and the aligned
+`launches`, `providers`, and `kernels` in `deployment.device_regions` to
+distinguish a shared dispatch from a fused kernel or a reused definition.
+
+A library-only schedule delegates launch geometry, streams and caching to
+PyTorch. Its companion includes the selected library call and omits the
+generated backend and prepared-kernel cache. A mixed schedule checks the
+availability of every implementation before running the first operation.
+For example, a launch with provider `torch` and symbol `torch._addmm_activation`
+can share an entry with a generated `triton` launch. A cache hit reuses the
+geometry and passes the current parameters to both implementations.
+
+The region signature distinguishes tensor ports, scalar launch operands
+and host controls. A live normalization suffix participates in cache
+admission but never reaches the device ABI. Likewise a model owner gives
+prepared weights their lifetime. For a prepared right factor, admission
+checks the original matrix's shape, then the adapter supplies a contiguous
+transpose to the launch. The reference keeps its original matrix, and a
+late failure elsewhere in the region skips preparation entirely.
+
+An implicit parameter read depends on the live module invocation.
+Multiversion and adaptive exports check those observations before loading
+the parameter, in the order that permits each access. For example, a layer
+can be replaced with an Identity after export. Its module type determines
+whether a weight access is meaningful. A hook on the last fused layer
+routes the entire run to Python before the first launch. A packed entry
+also checks its producers before computing the activation, and reuses that
+activation on a device miss. This keeps [module call behavior](https://docs.pytorch.org/docs/2.11/generated/torch.nn.Module.html)
+distinct from functional tensor operations. The
+[composition tests](../tests/source/test_region_composition.py) exercise
+both explicit bindings and nested containers, including a layout change
+that affects only the second launch. The same tests distinguish vector
+[matmul](https://docs.pytorch.org/docs/2.11/generated/torch.matmul.html)
+from [mm](https://docs.pytorch.org/docs/2.11/generated/torch.mm.html).
+For a shared matrix, a vector has one physical row and the output keeps
+its vector shape; an explicit matrix-only operation retains its rank
+contract. Independent launches on explicitly distinct CUDA devices get
+separate regions even when their Python statements are adjacent.
 
 [Native specialization](../cpp/src/transformation/dispatch_specialization.cpp)
 uses [source proofs and workload facts](source-refinement.md) to prune
@@ -114,6 +371,16 @@ substitutes the dimensions of intermediate results into the downstream
 requirements. A mismatch at the last consumer costs zero device launches.
 Only after the entire domain matches does the cold path launch each kernel
 once and retain the ordered executable schedule.
+
+For LayerNorm and RMSNorm the final normalized axes determine **one**
+logical reduction row. A suffix of `(2, 11)` selects a 22-value row,
+while the [input and affine shapes](https://github.com/pytorch/pytorch/blob/v2.11.0/aten/src/ATen/native/layer_norm.h)
+retain both axes. A new leading batch dimension can reuse this program;
+the same 22 values in an `(11, 2)` suffix describe another operation.
+The [source dispatch cases](../tests/source/test_normalization_dispatch.py)
+exercise scale, shift, modules, changing leading dimensions and live
+epsilon values. A live epsilon is a scalar argument at its original
+launch. It stays outside the tensor specialization key.
 
 * **Static** calls the target launcher directly. A fixed-width reduction
   and an affine view can pass literal geometry into the device program.
@@ -221,14 +488,25 @@ boundaries with smaller examples.
 
 ### Prefill and decode can share code without sharing geometry
 
-The [target table](../cpp/src/kernels/codegen.cpp) uses the product's row
-count M, independent of K, the packed pitch and the output width N. For
-Triton, the block edge and warp count are (16, 2) through M=16, (32, 4)
-through M=32 and (64, 4) above that. In Stories260K, M is 3,584 for a full
-8×448 prefill but 8 for the last prefill layer and every 8×1 decode step.
-The [paired request experiment](dispatch-ablation.md) found that 156 of
-160 launches used the small domain. An always-64 tile covers them, but
-most work is masked. Both sizes keep the single-stage prelude.
+The [source scheduler](../cpp/src/transformation/graph_fusion_kernels.cpp)
+binds a matrix program to three independent axes: a row tile BM, a
+column tile BN, and the reduction panel BK. Once the layout, prelude,
+width and arithmetic precision choose BN and BK, only M can change the
+row tile at entry. M is the product of the leading axes; a vector has
+one row. For example, a narrow packed projection can use BM=16 with two
+warps through M=16 and BM=32 with four warps for a larger prefill. The
+[paired request experiment](dispatch-ablation.md) found that 156 of
+160 launches used the small domain. In a region where all row counts
+have the same schedule the launcher carries one literal tile.
+
+On a contiguous [K,N] FP32 product with enough output tiles, the
+schedule can expose 32×64 outputs with BK=32. A transposed [N,K]
+operand changes the loads and register pressure: the corresponding
+32×64 tile uses BK=16. These are implementation choices; the mathematical
+weight keeps its original SSA identity when a frozen snapshot supplies
+a different physical orientation. The [standalone kernel
+API](../cpp/include/proofline/kernels/codegen.hpp) retains square tiles
+for programs with an empty matrix schedule.
 
 The [region linker](../cpp/src/transformation/dispatch_regions.cpp) propagates
 the selected row-changing rewrites down their existing call edges. A fixed
@@ -238,6 +516,16 @@ chooses the tile after a binding miss and retains the resulting grid and
 runner. RMSNorm instead depends on the trailing width, 64 in both phases.
 
 ### A fixed row width and a padded tile
+
+LayerNorm and RMSNorm flatten exactly the specified contiguous suffix.
+For a shape ending in (3, 257), one row has width 771 and needs a 1,024
+element tile, even with live leading axes. A scale, shift or live epsilon
+remains an independent port; the emitted LayerNorm computes the centered
+variance in FP32. Short Triton rows through 512 use a single warp to
+exchange partial reductions with shuffles. CUDA uses its own shared
+reduction tree. Run [the source benchmark](../benchmarks/normalization.py)
+to compare direct exports and CUDA Graph replay with eager PyTorch; its
+JSON records the actual selected rules, first calls, and warm samples.
 
 The logical width controls row addressing and the reduction. A launch tile
 only controls how much work a block can cover. For a known width of 37,
@@ -278,9 +566,26 @@ with the [operator inference](../cpp/src/semantics/refinement_strides.cpp).
 
 ### A two-output cut with real strides
 
-The [complex product matcher](../cpp/src/transformation/graph_fusion_rotary.cpp)
-binds `a*c - b*s` and `a*s + b*c` together by their SSA operands. Both
-outputs reuse four loads. A rotary embedding in a transformer often gets
+The [complex product matcher](../cpp/src/transformation/rotary_pattern.cpp)
+binds `a*c - b*s` and `a*s + b*c` by their SSA operands. It indexes the
+two possible cross pairings within each effect-free region. Materializing
+a local product, commuting multiplication, or interleaving independent
+rotations preserves the pattern. An intervening write or an additional
+observer of a private product changes the required computation. The
+[decoder prefix analysis](../cpp/src/transformation/decode_prefix.cpp)
+uses the same arithmetic to trace rotated values to their original query
+and key projections, including through a helper returning a pair.
+
+The [physical choice](../cpp/src/transformation/graph_fusion_rotary_plan.cpp)
+has two explicit outputs in real/imaginary order, one launch and six
+arithmetic operations. Its price charges both output writes. Multiple
+candidate pairs may share a result; the ordered exits distinguish them.
+The [source adapter](../cpp/src/transformation/graph_fusion_rotary.cpp)
+binds those outputs in lexical order and preserves the original reference
+expressions. Both [device emitters](../cpp/src/kernels/emit_rotary.cpp)
+lower the same typed instructions and share four loads.
+
+A [rotary embedding](https://arxiv.org/abs/2104.09864) in a transformer often gets
 `a` and `b` by unbinding interleaved components of a packed projection.
 Even the Q and K views can have different head counts at the same row
 stride. Copying these tensors to contiguous buffers would consume the
@@ -306,25 +611,28 @@ For `torch.relu(x + y) @ z`, shapes `[M,K], [M,K], [K,N]`, the planner can:
 | Original | library | 1 | up to two M×K tensors |
 | `triton.library_gemm` | library after fused prefix | 1 | one M×K |
 | `triton.materialize` | generated GEMM after fused prefix | 1 | one M×K |
-| `triton.tile_recompute` | prefix inside each K loop | ceil(N/B) | zero |
+| `triton.tile_recompute` | prefix inside each K loop | ceil(N/BN) | zero |
 
 The last row uses a [tile-local prelude](../cpp/src/kernels/emit_triton.cpp)
 on the left-hand tile before `tl.dot`. Masking after the prelude matters:
 a padded lane can become nonzero, or even infinite, before multiplication.
 The output epilogue consumes the register accumulator. The corresponding
-[Linear lowering](../cpp/src/transformation/graph_fusion_linear.cpp) also
-supports projections packed into one wider matrix whose lanes are addressed
+[physical planner](../cpp/src/transformation/graph_fusion.cpp) also
+compares packing projections into one wider matrix whose lanes are addressed
 directly. A typical gated feed-forward block uses `--frozen --backend triton
 --semantics numerical`.
 
-The actual emitted block edge B and warp count enter
-[fixed-tile pricing](../cpp/src/transformation/machine_gemm.cpp). A library
-product can pick a different tile or a split reduction. Treating both as
-the same GEMM hides the cost of the new schedule. In particular the prefix
-now has at most ceil(M/B) × ceil(N/B) independent workgroups. A narrow
-output can idle most of the machine. The planner accounts separately for
-repeated scalar work, cache requests, DRAM traffic and the matrix path.
-They are estimates, not device counters.
+The [matrix schedule](../cpp/include/proofline/kernels/codegen.hpp)
+supplies the output tile BM × BN, reduction panel BK, warp count and
+pipeline depth to the emitter and [fixed-tile pricing](../cpp/src/transformation/machine_gemm.cpp).
+There are ceil(M/BM) × ceil(N/BN) independent workgroups. A wider BN
+reduces repeated scalar work but also reduces parallelism. A deeper BK
+changes the number of panels and the storage each one needs. The planner
+estimates scalar work, cache requests, DRAM traffic and matrix time
+separately. A library product can choose its own tile or split the
+reduction. An integrated library activation belongs to its final step:
+it inherits that workspace and launch count, with neither a second tensor
+for the activation nor a generated-kernel wrapper.
 
 **Pipeline storage.** On 2026-12-24 UTC, the Stories260K prefill on an RTX
 3070 Ti Laptop (PyTorch 2.11.0+cu128, Triton 3.6.0) exposed a second
@@ -336,7 +644,8 @@ The [emitter and cost model](../cpp/src/kernels/emission_internal.hpp)
 use a single stage for tile-local preludes, so the scalar producer feeds
 the dot directly. The same tile required 32 KiB in FP32 and 16 KiB in
 FP16/BF16. FP32 preludes with one through four tensor inputs all used
-32 KiB. Plain products keep their three-stage schedule. The [resource
+32 KiB. A plain product defaults to three stages unless its matrix
+schedule specifies a different depth. The [resource
 boundary test](../cpp/tests/transformation/graph_fusion.cpp) checks
 eligibility at the two-panel capacity and one byte below it.
 
@@ -372,6 +681,44 @@ both remain live when the subtraction allocates its result. At 256×1024
 FP32 the original SSA peak is 2 MiB and the original source peak is 3 MiB.
 Reusing the name `h` for the scaled value releases the previous tensor
 after evaluation of the right-hand side and restores the 2 MiB peak.
+
+**Composition across cuts.** [Projection costs](../cpp/src/transformation/projection_cost.cpp)
+distinguish the packed activation from the frozen weight snapshot. When a
+tile reads that activation, it becomes private to the composed schedule.
+Charge the activation once and keep the snapshot resident. For separate
+projections, each activation instead dies at its own last use. The
+[composition model](../cpp/src/transformation/graph_fusion_composition.cpp)
+therefore evaluates a schedule rather than adding the peaks of two plans.
+The same principle applies to product reassociation: compare all orders
+through the final activation, so the unfused product remains a temporary.
+This live-range distinction also underlies the [XLA heap simulator](https://github.com/openxla/xla/blob/main/xla/service/heap_simulator/heap_simulator.h)
+and [OLLA](https://static.bsteiner.info/papers/olla.pdf). Here the estimate
+is for the proposed schedule, independent of allocator fragmentation.
+
+The [native examples](../cpp/tests/transformation/graph_fusion_composition.cpp)
+run without a device. For eight FP32 rows, two 16 → 32 projections (one
+biased), a SiLU gate and a 32 → 16 output, the reference needs 3,072
+temporary bytes. A tile consuming separate projections needs 2,048.
+Packing removes a launch, but adds a 4,352-byte snapshot. When one
+definition serves different row counts, [call-edge bindings](../cpp/src/transformation/bound_types.hpp) supply
+the dimensions of the same operations. Work is averaged over calls,
+temporary storage uses the high-water mark, and snapshots are counted
+per distinct receiver. A frozen output matrix can also be prepared as
+contiguous `[K,N]` instead of reading `[N,K]` with a transposed map.
+For K=32 and N=16 this costs 2,048 additional FP32 bytes per receiver,
+with one initial read and write. The activation, input projections and
+matrix still contribute the same useful work. This memory cost is added
+to the entire schedule, including its workspace peak, even if the
+prepared matrix is only consumed in its last launch. Regular launch
+counts exclude preparation, whose cost is amortized across visits.
+If only the row count is symbolic, the weight shapes can still determine
+the exact snapshot size; execution time and the activation peak remain open.
+
+Run `ctest --test-dir build/dev -R graph_fusion_composition`
+after building the native test. The [export example](../tests/source/test_projection_prices.py)
+also compares detached and source-backed plans, then checks the actual
+launcher path for all three calls. Correct fallback values alone can
+conceal a mismatched producer layout.
 
 Select `--objective memory` to minimize temporary peak, or
 `--memory-budget 512KiB` to bound it while optimizing latency. For the FP32
@@ -410,6 +757,79 @@ different workspace. Run
 `python -m benchmarks.community.hardware` to produce the plans, emitted
 sources, kernel inventories, paired calibration and held-out comparisons;
 allocator sampling is separate from replay timing.
+
+### Does the published kernel beat its library equivalent?
+
+On 2026-12-26 we published 27 inference regions offline, then loaded their
+actual Python exports on the RTX 3070 Ti Laptop (SM86, PyTorch 2.11.0+cu128,
+Triton 3.6.0, Python 3.13.15). Two integration builds from the same
+`16073e8` base are identified by native-extension SHA-256 prefixes: rel3a
+`2d498e4e1c2f` and rel5 `fe75fa622d1d`. The table shows median device
+µs per invocation. The earlier Triton column is historical context from
+a separate run; all other columns share the rel5 measurement rounds.
+Shapes are M×N×K; the gated network projects N→K→N.
+
+| Region | Earlier Triton | Triton | Auto | Matched library | Inductor |
+|---|---:|---:|---:|---:|---:|
+| FP32 biased tanh-GELU 512×512×128 | 42.93 | 29.92 | 19.97 | 19.97 | 20.55 |
+| FP16 biased tanh-GELU 512×512×128 | 8.04 | 6.08 | 6.08 | 8.34 | 8.72 |
+| FP32 biased erf-GELU 512×512×128 | 55.50 | 27.82 | 12.89 | 23.43 | 20.33 |
+| FP32 matmul + ReLU 2708×16×2708 | 155.74 | 87.45 | 87.45 | 94.14 | 94.94 |
+| FP16 matmul + ReLU 2708×16×2708 | 44.65 | 43.96 | 43.96 | 41.38 | 43.78 |
+| FP32 gated network 128×64×172 | 28.38 | 14.46 | 11.26 | 15.55 | 17.96 |
+| FP32 biased tanh-GELU 4096×4096×768 | 8676.35 | 5313.65 | 3244.90 | 3240.46 | 3266.34 |
+| FP16 biased tanh-GELU 4096×4096×768 | 937.60 | 788.33 | 788.33 | 1026.21 | 1016.72 |
+
+The first row illustrates two independent decisions. With the original
+transposed weight, changing the 64³ tile to 32×64×16 reduced registers
+per thread from 255 to 128, shared memory from 64 to 12 KiB, and the
+per-thread stack from 104 bytes to zero. The library still won, and auto
+called it. On the third row the library tanh approximation would change
+the expression. Auto instead reused a contiguous [K,N] weight snapshot
+and ran an erf epilogue with a 32×64×32 tile. In the large FP32 case,
+even a spill-free 64×64×16 kernel took 1.64× the time of the library.
+Across all 30 Triton binary observations in rel5 (27 distinct images),
+`cuobjdump` found zero local-load/store instructions. Register spills
+explain one bottleneck; layout and work distribution still matter.
+
+The library comparison uses ATen's `_addmm_activation` for biased FP32
+tanh-GELU or ReLU with a persistent zero bias, packed input projections
+and stock operators for gating, and ordinary eager expressions elsewhere.
+For FP16/BF16 GELU the eager expression rounds the projection before the
+activation. The fused library call can change that rounding point; its
+separate timings are diagnostic. The gated rows include every projection.
+Weights and prepared snapshots are warm. Each arm uses the same inputs
+and state, with TF32 and reduced-precision reductions disabled.
+
+CUPTI identified eight library-only auto routes, 16 single generated
+kernels, and three mixed schedules. Of the 16, 15 beat the matching
+library (geometric mean of per-case median paired speedups: 1.858×) and
+nine beat static full-graph `torch.compile` with Inductor (1.142×).
+Requesting Triton explicitly produced 23 single kernels: 15 beat the
+library (1.345×), nine beat Inductor (0.953×). Identical exports ran
+once and retained their aliases. Plain softmax was the original PyTorch
+operation in both modes. These are diagnostic regions, not a model or
+traffic-weighted service measurement.
+
+Reproduce with a fresh export and trial name from the repository root:
+
+```sh
+CUDA_VISIBLE_DEVICES="" python -m benchmarks.community.provider_exports current
+OMP_NUM_THREADS=1 TORCHINDUCTOR_COMPILE_THREADS=1 TORCHINDUCTOR_FX_GRAPH_CACHE=0 \
+  python -m benchmarks.community.provider_regions trial --versions current --rounds 16
+```
+
+[Export](../benchmarks/community/provider_exports.py) writes sources,
+hashes and selections under `build/provider-regions`. [Measurement](../benchmarks/community/provider_regions.py)
+alternates two resident input addresses, rotates the arm order in complete
+blocks and times an external CUDA graph of 2–32 calls using events. It
+also records warm direct API time by synchronizing at batch boundaries.
+For the first row the latter was 33.64 µs for auto, 29.55 µs for the
+raw library call and 39.90 µs for eager. The two clocks answer different
+questions. See `trial.json` for samples, observed launches, aliases, output
+errors and loaded binaries. To compare builds, export each under its own
+name and pass both to `--versions`; use `--tails` at export for the separate
+irregular/compact suite.
 
 ### Eager launcher calibration
 

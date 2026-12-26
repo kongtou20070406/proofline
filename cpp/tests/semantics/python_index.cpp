@@ -98,6 +98,12 @@ main() {
     assert(!index.classes[1].model);
     assert(index.classes[2].model);
     assert(index.classes[3].status == "dynamic_base");
+    // A module-level helper captures the binding at use time, even if a
+    // different name was in scope while the class was being constructed.
+    assert(index.spelling(0, "pkg.net.Derived") == "Derived");
+    assert(!index.spelling(0, "pkg.base.Base"));
+    assert(index.spelling(1, "pkg.base.Base") == "ReExport");
+    assert(index.spelling(2, "torch.nn.Module") == "Before");
     assert(index.diagnostics.size() == 1 && index.diagnostics[0].kind == "dynamic_base");
     assert(is_module_type("torch.nn.modules.linear.Linear"));
     assert(is_module_type("torch.nn.parallel.DistributedDataParallel"));

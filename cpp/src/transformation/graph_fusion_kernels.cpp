@@ -1,5 +1,8 @@
 #include "graph_fusion_kernels.hpp"
-#include "proofline/foundation/decimal_parse.hpp"
+#include "bound_types.hpp"
+#include "projection_cost.hpp"
+#include "proofline/semantics/projection.hpp"
+#include "proofline/semantics/value_kind.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10,6 +13,74 @@
 #include <unordered_set>
 
 namespace proofline::transformation::graph_fusion {
+void
+schedule_product(Kernel& kernel, const Terms& terms, const Options& options, bool prelude) {
+    kernels::KernelProgram& program = kernel.program;
+    if (options.backend != kernels::Backend::Triton
+        || program.family != kernels::KernelFamily::Gemm)
+        return;
+    const Id right = kernel.inputs[kernel.inputs.size() - 1 - program.bias];
+    const auto& shape = operand_type(terms, right).shape;
+    // The logical operand of a prepared projection is still [N,K]. Its
+    // physical snapshot is [K,N] and follows the ordinary row-major path.
+    const bool source_transposed = program.transpose_b || kernel.prepared_weight.has_value();
+    const std::size_t n =
+        shape && shape->size() == 2 ? machine::extent((*shape)[source_transposed ? 0 : 1]) : 0;
+    const auto left = machine::projection_matrix(operand_type(terms, kernel.inputs.front()));
+    const std::size_t m = left ? left->rows : 0;
+    program.matrix = kernels::MatrixSchedule::triton(
+        m,
+        n,
+        kernel.effective_dtype(options.dtype),
+        program.transpose_b,
+        prelude
+    );
+}
+
+bool
+bind_normalization(
+    Kernel& kernel,
+    const semantics::Normalization& norm,
+    const semantics::ValueType& input,
+    kernels::KernelFamily family
+) {
+    // A live final axis maps directly to a dynamic reduction. For a
+    // variable multi-axis suffix use linked widths as a candidate domain:
+    // the generated binding checks the entire suffix at entry.
+    if (!norm.axes || (input.shape && input.shape->size() < norm.axes))
+        return false;
+    kernels::KernelProgram& program = kernel.program;
+    program.normalized_shape = norm.shape;
+    if (program.normalized_shape.empty() && norm.axes > 1) {
+        if (!input.shape)
+            return false;
+        program.normalized_shape.resize(norm.axes);
+    }
+    for (std::size_t i = 0; i < program.normalized_shape.size(); ++i) {
+        if (program.normalized_shape[i])
+            continue;
+        if (!input.shape)
+            return false;
+        const auto extent = semantics::integer((*input.shape)[input.shape->size() - norm.axes + i]);
+        if (!extent || *extent <= 0)
+            return false;
+        program.normalized_shape[i] = static_cast<std::size_t>(*extent);
+    }
+    kernel.rank = norm.rank;
+    kernel.width = program.width();
+    kernel.live_epsilon = norm.live_epsilon;
+    const bool layer = family == kernels::KernelFamily::LayerNorm;
+    program.family = family;
+    program.weight = layer && norm.weight.has_value();
+    program.bias = (layer ? norm.bias : norm.weight).has_value();
+    program.epsilon = norm.epsilon;
+    // PyTorch reduces FP16/BF16/FP32 RMSNorm in FP32. Resolve the
+    // default on the physical program; a live epsilon has its own port.
+    if (!norm.live_epsilon && !norm.epsilon)
+        program.epsilon = layer ? 1e-5 : std::numeric_limits<float>::epsilon();
+    return true;
+}
+
 namespace {
 using kernels::KernelFamily;
 using kernels::Op;
@@ -18,48 +89,6 @@ using semantics::Term;
 using Ids = std::vector<Id>;
 using Name = std::string_view;
 constexpr Id missing = -1;
-
-Name
-attribute(const Term& term, Name key) {
-    const auto it = term.attributes.find(key);
-    return it == term.attributes.end() ? Name{} : Name(it->second);
-}
-
-// Named specifications provide scalar attributes directly. A trace stores
-// the same information under trace.* alongside only its tensor operands.
-Name
-metadata(const Term& term, Name key) {
-    const Name value = attribute(term, key);
-    if (!value.empty() || !term.attributes.contains("trace.input_parents"))
-        return value;
-    return attribute(term, "trace." + std::string(key));
-}
-
-std::optional<double>
-parse_number(Name text) {
-    std::string compact;
-    if (text.contains('_')) {
-        compact = text;
-        std::erase(compact, '_');
-        text = compact;
-    }
-    const auto value = decimal::parse(text);
-    if (!value || !std::isfinite(*value))
-        return {};
-    return value;
-}
-
-std::optional<double>
-single_dimension(Name text) {
-    if ((text.starts_with('[') && text.ends_with(']'))
-        || (text.starts_with('(') && text.ends_with(')'))) {
-        text.remove_prefix(1);
-        text.remove_suffix(1);
-        if (text.ends_with(','))
-            text.remove_suffix(1);
-    }
-    return parse_number(text);
-}
 
 bool
 pure(const Term& term) {
@@ -101,63 +130,13 @@ broadcast(const semantics::Shape& output, const semantics::Shape& peer) {
     return true;
 }
 
-// SSA stores operands in evaluation order. Rebind the trailing keyword
-// occurrences to formal slots just for the call being lowered.
-using Args = std::array<Id, 6>;
-
-std::optional<Args>
-bind(const Term& term, std::initializer_list<Name> formals) {
-    Args args;
-    args.fill(missing);
-    Name keys = attribute(term, "keywords");
-    const std::size_t count = keys.empty() ? 0 : 1 + std::ranges::count(keys, ',');
-    if (count > term.inputs.size()
-        || term.inputs.size() > formals.size()
-        || formals.size() > args.size())
-        return {};
-    const std::size_t positional = term.inputs.size() - count;
-    std::copy_n(term.inputs.begin(), positional, args.begin());
-    for (std::size_t i = positional; i < term.inputs.size(); ++i) {
-        const auto split = keys.find(',');
-        const auto it = std::ranges::find(formals, keys.substr(0, split));
-        if (it == formals.end() || args[it - formals.begin()] != missing)
-            return {};
-        args[it - formals.begin()] = term.inputs[i];
-        if (split != keys.npos)
-            keys.remove_prefix(split + 1);
-    }
-    return args;
-}
-
-// The final input count and port order are known only after reaching every
-// cut edge. Keep SSA operand IDs until then, including repeated occurrences.
+// Only transform SSA result IDs into per-kernel slot numbers after all
+// edges entering the cut have been assigned an operand.
 struct Step {
-    Name op;
+    Op op;
     Ids operands;
     std::optional<double> literal{};
 };
-
-// Keep bounded activations intact until the emitter is chosen. Their
-// primitive expansion inherits the Minimum/Div numerical policy, and
-// source IDs still describe the user's single activation call.
-std::size_t
-append(kernels::KernelProgram& program, const Step& step, std::vector<std::size_t> uses) {
-    const auto emit = [&](Op op, std::vector<std::size_t> args, std::optional<double> value = {}) {
-        program.program.emplace_back(op, std::move(args), value);
-        return program.input_count + program.program.size() - 1;
-    };
-    if (step.op != "hardswish" && step.op != "hardsigmoid" && step.op != "relu6")
-        return emit(kernels::parse_opcode(step.op), std::move(uses), step.literal);
-    const std::size_t x = uses.front();
-    const std::size_t shifted =
-        step.op == "relu6" ? x : emit(Op::Add, {x, emit(Op::Constant, {}, 3.)});
-    const std::size_t six = emit(Op::Constant, {}, 6.);
-    const std::size_t clipped = emit(Op::Minimum, {emit(Op::Relu, {shifted}), six});
-    if (step.op == "relu6")
-        return clipped;
-    const std::size_t sigmoid = emit(Op::Div, {clipped, six});
-    return step.op == "hardswish" ? emit(Op::Mul, {x, sigmoid}) : sigmoid;
-}
 
 class Lowering {
     const Terms& terms_;
@@ -165,7 +144,8 @@ class Lowering {
     Kernel kernel_{{KernelFamily::Pointwise, 0, {}}, {}, {}};
     std::vector<std::pair<Id, Step>> steps_;
     Id product_ = missing;
-    Id scale_ = missing;
+    Ids affine_;
+    std::optional<Id> row_domain_;
 
     const Term*
     get(Id id) const {
@@ -173,186 +153,81 @@ class Lowering {
         return it == terms_.end() ? nullptr : it->second;
     }
 
-    bool
-    none(Id id) const {
-        const Term* term = get(id);
-        return id == missing
-               || (term && term->op == "constant" && attribute(*term, "value") == "None");
-    }
-
-    std::optional<double>
-    number(Id id) const {
-        const Term* term = get(id);
-        bool negative = false;
-        if (term && (term->op == "neg" || term->op == "positive") && term->inputs.size() == 1) {
-            negative = term->op == "neg";
-            term = get(term->inputs.front());
-        }
-        if (!term || term->op != "constant")
-            return {};
-        const auto value = parse_number(attribute(*term, "value"));
-        return negative && value ? -*value : value;
-    }
-
-    bool
-    last(std::optional<double> dim) {
-        if (!dim)
-            return false;
-        if (*dim == -1.)
-            return true;
-        if (*dim < 0. || *dim >= std::numeric_limits<int>::max() || *dim != std::trunc(*dim))
-            return false;
-        kernel_.rank = static_cast<std::size_t>(*dim) + 1;
-        return true;
-    }
-
-    bool
-    width(std::optional<double> n) {
-        if (!n || *n <= 0. || *n > kernels::Guard::max_elements || *n != std::trunc(*n))
-            return false;
-        kernel_.width = static_cast<std::size_t>(*n);
-        return true;
-    }
-
-    bool
-    normalized_shape(Id input, Id shape) {
-        const Term* dims = get(shape);
-        if (dims && dims->op == "getitem" && dims->inputs.size() == 2) {
-            const Term* object = get(dims->inputs[0]);
-            const Term* slice = get(dims->inputs[1]);
-            return object
-                   && (object->op == "shape" || object->op == "size")
-                   && object->inputs.size() == 1
-                   && object->inputs.front() == input
-                   && slice
-                   && slice->op == "slice"
-                   && slice->inputs.size() == 1
-                   && slice->attributes.contains("lower")
-                   && number(slice->inputs[0]) == -1.;
-        }
-        if (!dims || (dims->op != "tuple" && dims->op != "list") || dims->inputs.size() != 1)
-            return false;
-        const Id extent = dims->inputs.front();
-        if (const auto n = number(extent))
-            return width(n);
-        const Term* size = get(extent);
-        if (!size || size->inputs.size() != 2 || !last(number(size->inputs[1])))
-            return false;
-        if (size->op == "size")
-            return size->inputs[0] == input;
-        const Term* object = get(size->inputs.front());
-        return size->op == "getitem"
-               && object
-               && (object->op == "shape" || object->op == "size")
-               && object->inputs.size() == 1
-               && object->inputs.front() == input;
-    }
-
     Id
     row(const Term& term) {
+        kernels::KernelProgram& program = kernel_.program;
         if (term.op == "softmax") {
-            const auto args = bind(term, {"input", "dim", "dtype"});
-            if (!args || !none((*args)[2]))
+            const auto axis = semantics::last_axis(term, terms_);
+            if (!axis)
                 return missing;
-            Name dim = metadata(term, "dim");
-            if (dim.empty())
-                dim = metadata(term, "softmax_dim");
-            if (dim.empty())
-                dim = metadata(term, "softmax_axis");
-            const Name dtype = metadata(term, "dtype");
-            if ((!dtype.empty() && dtype != "None")
-                || !last((*args)[1] == missing ? single_dimension(dim) : number((*args)[1])))
-                return missing;
-            kernel_.program.family = KernelFamily::Softmax;
-            return (*args)[0];
+            kernel_.rank = axis->rank;
+            program.family = KernelFamily::Softmax;
+            return axis->input;
         }
-        const Name shape = metadata(term, "normalized_shape");
-        const auto args = shape.empty() ? bind(term, {"input", "normalized_shape", "weight", "eps"})
-                                        : bind(term, {"input", "weight"});
-        if (!args
-            || (shape.empty() ? !normalized_shape((*args)[0], (*args)[1])
-                              : !width(single_dimension(shape))))
+        const auto norm = semantics::normalization(term, terms_);
+        if (!norm)
             return missing;
-        auto& program = kernel_.program;
-        program.family = KernelFamily::RmsNorm;
-        const Id weight = (*args)[shape.empty() ? 2 : 1];
-        if (!none(weight)) {
-            scale_ = weight;
-            program.bias = true;
-        }
-        const Name epsilon = metadata(term, "eps");
-        if (!none((*args)[3]) || (!epsilon.empty() && epsilon != "None")) {
-            program.epsilon = (*args)[3] != missing ? number((*args)[3]) : parse_number(epsilon);
-            if (!program.epsilon || *program.epsilon < 0.)
-                return missing;
-        }
-        return (*args)[0];
+        if (norm->domain && norm->input != *norm->domain)
+            row_domain_ = norm->domain;
+        const Term* activation = get(row_domain_.value_or(norm->input));
+        const KernelFamily family =
+            term.op == "layer_norm" ? KernelFamily::LayerNorm : KernelFamily::RmsNorm;
+        if (!bind_normalization(
+                kernel_,
+                *norm,
+                activation ? activation->type : semantics::ValueType{},
+                family
+            ))
+            return missing;
+        if (norm->weight)
+            affine_.push_back(*norm->weight);
+        if (norm->bias)
+            affine_.push_back(*norm->bias);
+        return norm->input;
     }
 
     std::optional<Step>
     pointwise(const Term& term) const {
-        if (term.op == "pow") {
-            const auto args = bind(term, {"input", "exponent"});
-            if (!args || number((*args)[1]) != 2.)
+        const Name op = term.op;
+        const semantics::ParameterNames formals = semantics::parameter_names(term.op);
+        if (formals.size() >= 2 && formals[1] == "other") {
+            const std::optional<std::array<Id, 2>> inputs =
+                semantics::binary_operands(terms_, term);
+            const std::optional<Op> opcode = kernels::scalar_opcode(op, 2);
+            if (!inputs || !opcode)
                 return {};
-            return Step{"square", {(*args)[0]}};
+            return Step{*opcode, {(*inputs)[0], (*inputs)[1]}};
         }
-        const Name op = term.op == "true_divide" ? "div" : Name(term.op);
+        std::array<Id, 3> args;
+        if (!semantics::bind_operands(term, args) || args[0] == missing)
+            return {};
         if (op == "where") {
-            auto args = term.receiver.empty() ? bind(term, {"condition", "input", "other"})
-                                              : bind(term, {"input", "condition", "other"});
-            if (!args)
+            if (args[1] == missing || args[2] == missing)
                 return {};
-            if (!term.receiver.empty())
-                std::swap((*args)[0], (*args)[1]);
-            return Step{op, {(*args)[0], (*args)[1], (*args)[2]}};
+            return Step{Op::Where, {args[0], args[1], args[2]}};
         }
-        if (op == "relu"
-            || op == "silu"
-            || op == "gelu"
-            || op == "hardswish"
-            || op == "hardsigmoid"
-            || op == "relu6") {
-            const Name option_name = op == "gelu" ? "approximate" : "inplace";
-            const auto args = bind(term, {"input", option_name});
-            if (!args)
+        if (op == "pow") {
+            if (semantics::number(terms_, term, args[1], "exponent") != 2.)
                 return {};
-            Name value = metadata(term, option_name);
-            if ((*args)[1] != missing) {
-                const Term* option = get((*args)[1]);
-                if (!option || option->op != "constant")
-                    return {};
-                value = attribute(*option, "value");
-            }
-            if (!value.empty()
-                && (op == "gelu" ? value != "'none'" && value != "\"none\"" && value != "none"
-                                 : value != "False"))
-                return {};
-            return Step{op, {(*args)[0]}};
+            return Step{Op::Square, {args[0]}};
         }
-        const auto args = bind(term, {"input", "other", op == "div" ? "rounding_mode" : "alpha"});
-        if (!args || (*args)[0] == missing)
+        if (op == "gelu") {
+            const auto mode = semantics::gelu_mode(term, terms_);
+            if (!mode)
+                return {};
+            return Step{*mode == semantics::GeluMode::Tanh ? Op::GeluTanh : Op::Gelu, {args[0]}};
+        }
+        if (formals.size() == 2 && formals[1] == "inplace") {
+            const auto inplace = semantics::operand(terms_, term, args[1], "inplace");
+            if ((!inplace && args[1] != missing)
+                || semantics::operator_effect({}, inplace, {}, false) != semantics::Effect::Pure)
+                return {};
+        } else if (args[1] != missing)
             return {};
-        if (op == "div") {
-            const Name rounding = metadata(term, "rounding_mode");
-            if (!none((*args)[2]) || (!rounding.empty() && rounding != "None"))
-                return {};
-        } else if (
-            (op == "add" || op == "sub") ? !unit(term, (*args)[2], "alpha") : (*args)[2] != missing
-        ) {
+        const std::optional<Op> opcode = kernels::scalar_opcode(op, 1);
+        if (!opcode)
             return {};
-        }
-        if ((*args)[1] == missing)
-            return Step{op, {(*args)[0]}};
-        return Step{op, {(*args)[0], (*args)[1]}};
-    }
-
-    bool
-    unit(const Term& term, Id arg, Name name) const {
-        if (arg != missing)
-            return number(arg) == 1.;
-        const Name value = metadata(term, name);
-        return value.empty() || parse_number(value) == 1.;
+        return Step{*opcode, {args[0]}};
     }
 
     bool
@@ -362,88 +237,40 @@ class Lowering {
         const Term* term = get(id);
         if (!term)
             return true; // An enclosing scope can supply an untyped capture.
-        const Name kind = attribute(*term, "value_kind");
-        return term->op != "constant"
-               && term->op != "item"
-               && term->op != "size"
-               && term->op != "dim"
-               && term->op != "numel"
-               && term->op != "ndim"
-               && term->op != "shape"
-               && kind != "scalar"
-               && kind != "dimensions";
-    }
-
-    static bool
-    matrix(const Term& term) {
-        return term.op == "matmul" || term.op == "mm" || term.op == "linear" || term.op == "addmm";
-    }
-
-    bool
-    transposed(const Term& term) const {
-        if (term.effect != semantics::Effect::Pure || !term.dependencies.empty())
-            return false;
-        if (term.inputs.size() == 1) {
-            const Name name = attribute(term, "name");
-            return term.op == "t" || (term.op == "view" && (name == "T" || name == "mT"));
-        }
-        if (term.op != "transpose" || term.inputs.size() != 3)
-            return false;
-        // The right operand has rank two in the GEMM ABI.
-        const auto i = number(term.inputs[1]), j = number(term.inputs[2]);
-        return ((i == -2. || i == 0.) && (j == -1. || j == 1.))
-               || ((i == -1. || i == 1.) && (j == -2. || j == 0.));
+        return semantics::is_tensor_operand(*term);
     }
 
     bool
     product(const Term& term, Id result, Id bias = missing) {
-        if (!pure(term)
-            || kernel_.program.family != KernelFamily::Pointwise
-            || !kernel_.inputs.empty())
+        if (kernel_.program.family != KernelFamily::Pointwise || !kernel_.inputs.empty())
             return false;
-        const bool linear = term.op == "linear";
-        const bool addmm = term.op == "addmm";
-        const auto args =
-            addmm ? bind(term, {"input", "mat1", "mat2", "beta", "alpha", "out"})
-                  : bind(term, {"input", linear ? "weight" : "other", linear ? "bias" : "out"});
-        if (!args)
+        const std::optional<semantics::Projection> map = semantics::projection(term, terms_);
+        if (!map || !tensor(map->input) || !tensor(map->weight))
             return false;
-        const Id lhs = (*args)[addmm ? 1 : 0];
-        Id rhs = (*args)[addmm ? 2 : 1];
-        if (addmm) {
-            if (bias != missing
-                || !none((*args)[5])
-                || !unit(term, (*args)[3], "beta")
-                || !unit(term, (*args)[4], "alpha")
-                || !tensor((*args)[0]))
+        if (map->bias) {
+            if (bias != missing)
                 return false;
-            bias = (*args)[0];
-        } else if (!none((*args)[2])) {
-            if (!linear || bias != missing)
-                return false;
-            bias = (*args)[2];
+            bias = *map->bias;
         }
-        if (!tensor(lhs) || !tensor(rhs))
-            return false;
-        auto& program = kernel_.program;
+        kernels::KernelProgram& program = kernel_.program;
         program.family = KernelFamily::Gemm;
-        program.transpose_b = linear;
-        if (addmm
-            || term.target == "torch.mm"
-            || term.op == "mm"
-            || (!term.receiver.empty() && term.target.empty()))
+        program.transpose_b = !map->transpose;
+        if (map->matrix_only)
             kernel_.rank = 2;
-        const Term* right = get(rhs);
-        if (right && transposed(*right)) {
-            // Both emitters transpose the load addresses; avoid passing
-            // a non-contiguous view into the contiguous launch ABI.
+        // The GEMM ABI consumes the original storage. Each transposed view
+        // toggles the address map, including a view of another transpose.
+        Id rhs = map->weight;
+        while (const Term* right = get(rhs)) {
+            const auto transpose = semantics::matrix_transpose(*right, terms_);
+            if (!transpose)
+                break;
             kernel_.members.push_back(rhs);
-            rhs = right->inputs.front();
+            rhs = transpose->input;
             program.transpose_b = !program.transpose_b;
         }
         if (const Term* b = get(rhs); b && b->type.shape && b->type.shape->size() != 2)
             return false;
-        kernel_.inputs = {lhs, rhs};
+        kernel_.inputs = {map->input, rhs};
         if (bias != missing) {
             const Term* b = get(bias);
             if (!tensor(bias) || (b && b->type.shape && b->type.shape->size() != 1))
@@ -479,8 +306,8 @@ class Lowering {
             }
             if (!visited.insert(id).second)
                 continue;
-            if (const auto literal = number(id)) {
-                steps_.emplace_back(id, Step{"constant", {}, *literal});
+            if (const auto literal = semantics::number(terms_, id)) {
+                steps_.emplace_back(id, Step{Op::Constant, {}, *literal});
                 continue;
             }
             const Term* term = get(id);
@@ -498,7 +325,7 @@ class Lowering {
             }
             if (!pure(*term))
                 return false;
-            if (matrix(*term)) {
+            if (semantics::is_projection(*term)) {
                 if (!product(*term, id))
                     return false;
                 continue;
@@ -506,14 +333,14 @@ class Lowering {
             auto step = pointwise(*term);
             if (!step)
                 return false;
-            if (step->op == "add" && step->operands.size() == 2) {
+            if (step->op == Op::Add && step->operands.size() == 2) {
                 const auto& operands = step->operands;
                 bool folded = false;
                 for (std::size_t i : {0, 1}) {
                     const Id input = operands[i], bias = operands[1 - i];
                     const Term* child = get(input);
                     if (child
-                        && matrix(*child)
+                        && semantics::is_projection(*child)
                         && members_.contains(input)
                         && tensor(bias)
                         && !members_.contains(bias)) {
@@ -562,7 +389,13 @@ class Lowering {
                     dims ? std::ranges::count_if(*dims, [](const auto& d) { return d != "1"; }) : 0
                 };
             };
-            const auto first = std::ranges::max_element(inputs, {}, priority);
+            // A normalization can name a prelude operand's suffix directly.
+            // Its tensor must own the launch domain in this case: a smaller
+            // broadcast operand would otherwise describe a different row.
+            const auto first = row_domain_ ? std::ranges::find(inputs, *row_domain_)
+                                           : std::ranges::max_element(inputs, {}, priority);
+            if (first == inputs.end())
+                return false;
             std::iter_swap(inputs.begin(), first);
             const auto* full = shape(inputs.front());
             for (std::size_t i = 1; i < inputs.size(); ++i) {
@@ -579,13 +412,14 @@ class Lowering {
         if (const auto* dims = shape(inputs.front())) {
             if (kernel_.rank && dims->size() != *kernel_.rank)
                 return false;
-            if (kernel_.program.family == KernelFamily::Gemm && dims->size() < 2)
+            if (kernel_.program.family == KernelFamily::Gemm && dims->empty())
                 return false;
-            if (kernel_.width) {
-                if (dims->empty())
-                    return false;
-                const auto& last = dims->back();
-                if (concrete(last) && last != std::to_string(*kernel_.width))
+            const auto& suffix = kernel_.program.normalized_shape;
+            if (dims->size() < suffix.size())
+                return false;
+            for (std::size_t i = 0; i < suffix.size(); ++i) {
+                const auto& actual = (*dims)[dims->size() - suffix.size() + i];
+                if (concrete(actual) && actual != std::to_string(suffix[i]))
                     return false;
             }
         }
@@ -603,16 +437,17 @@ public:
         if (!end || !pure(*end))
             return {};
         members_.insert(root);
-        const bool reduction = end->op == "rms_norm" || end->op == "softmax";
+        const bool reduction =
+            end->op == "rms_norm" || end->op == "layer_norm" || end->op == "softmax";
         const Id value = reduction ? row(*end) : root;
         if (value == missing || !collect(value) || !order_inputs(*end))
             return {};
         if (reduction) {
             kernel_.members.push_back(root);
-            if (scale_ != missing) {
-                if (!tensor(scale_))
+            for (const Id parameter : affine_) {
+                if (!tensor(parameter))
                     return {};
-                kernel_.inputs.push_back(scale_);
+                kernel_.inputs.push_back(parameter);
             }
         }
         auto& program = kernel_.program;
@@ -632,11 +467,12 @@ public:
                     return {};
                 uses.push_back(slot->second);
             }
-            slots.emplace(id, append(program, step, std::move(uses)));
+            slots.emplace(id, program.input_count + program.program.size());
+            program.program.emplace_back(step.op, std::move(uses), step.literal);
         }
         // Reuse the native emitter's operand typing (tensor/predicate/scalar,
         // reserved ports, argument count) before advertising the alternative.
-        (void)kernels::kernel_spec(program, kernels::Backend::Triton, "fp32", "numerical");
+        kernels::check_program(program);
         return std::move(kernel_);
     }
 };

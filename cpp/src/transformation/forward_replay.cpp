@@ -1,9 +1,12 @@
 #include "forward_replay.hpp"
+#include "capture_indices.hpp"
 #include "cuda_capture.hpp"
 #include "graph_fusion_runtime.hpp"
 #include "replay_candidates.hpp"
+#include "torch_runtime.hpp"
 
 #include <algorithm>
+#include <ranges>
 #include <set>
 
 namespace proofline::transformation::deploy::detail {
@@ -19,10 +22,6 @@ from weakref import ref as _weak
 
 _recording = _ThreadState()
 _versions = _attribute('_version')
-if hasattr(torch.compiler, 'is_compiling'):
-    _compiling_forward = torch.compiler.is_compiling
-else:
-    _compiling_forward = torch._utils.is_compiling
 
 
 def _identity(d):
@@ -183,8 +182,8 @@ def make_replay(call, capture, *, single=False):
     registry = torch.nn.modules.module
 
     def entry(owner, /, *args, **kwargs):
-        if (not torch.version.cuda or torch.jit.is_tracing()
-                or registry._global_forward_hooks or registry._global_forward_pre_hooks):
+        if (torch.jit.is_tracing() or registry._global_forward_hooks
+                or registry._global_forward_pre_hooks):
             return call(owner, *args, **kwargs)
         if len(args) == 1 and not kwargs and type(args[0]) is torch.Tensor:
             x = args[0]
@@ -192,7 +191,7 @@ def make_replay(call, capture, *, single=False):
                 return call(owner, x)
             inputs, shape = args, (x.dtype, x.shape, x.stride())
         else:
-            if single and len(args) + len(kwargs) != 1:
+            if single and (len(args) + len(kwargs) != 1 or (kwargs and single not in kwargs)):
                 return call(owner, *args, **kwargs)
             inputs, shape = _arguments(args, kwargs)
             if not inputs or any(not t.is_cuda or t.layout != torch.strided
@@ -284,6 +283,10 @@ entry_wrapper(const graph_fusion::Companion& binding, const std::string& prefix)
            + R"PY(_entry(**options):
     from functools import wraps
     def decorate(fn):
+        if not )PY"
+           + alias
+           + R"PY(.torch.version.cuda:
+            return fn
         run = )PY"
            + alias
            + R"PY(.make_replay(fn, )PY"
@@ -293,7 +296,7 @@ entry_wrapper(const graph_fusion::Companion& binding, const std::string& prefix)
         def entry(owner, /, *args, **kwargs):
             if )PY"
            + alias
-           + R"PY(._compiling_forward() or owner.training or )PY"
+           + R"PY(._compiling() or owner.training or )PY"
            + alias
            + R"PY(.torch.is_grad_enabled():
                 return fn(owner, *args, **kwargs)
@@ -306,7 +309,7 @@ entry_wrapper(const graph_fusion::Companion& binding, const std::string& prefix)
 } // namespace
 
 Alternative
-forward_replay(const Context& context, Plan& plan) {
+forward_replay(const Context& context, Plan& plan, const BoundEdits& bound_edits) {
     const auto& settings = context.settings;
     const auto* target = context.target;
     // A CUDA graph owns an allocator pool for its lifetime. Respect
@@ -318,38 +321,75 @@ forward_replay(const Context& context, Plan& plan) {
 
     Alternative result;
     std::set<std::size_t> modules;
-    for (const auto& entry : replay_candidates(context, plan)) {
+    for (const auto& entry : replay_candidates(context, plan.device_regions)) {
+        const auto& fn = *entry.function;
+        const auto* declaration = context.node(fn.location, "FunctionDef");
+        if (!declaration)
+            continue;
+        const auto file = declaration->location.file;
         if (entry.cost) {
             plan.replay_costs.push_back(*entry.cost);
             if (!entry.cost->profitable())
                 continue;
         }
-        const auto& fn = *entry.declaration;
-        const auto binding = graph_fusion::companion(context, fn.file);
-        if (modules.insert(fn.file).second) {
-            result.helpers.push_back({fn.file, "gpu.import", graph_fusion::loader(binding), {}});
-            result.helpers.push_back(capture_helper(context, fn.file));
+        const auto binding = graph_fusion::companion(context, file);
+        if (modules.insert(file).second) {
+            result.helpers.push_back({file, "gpu.import", graph_fusion::loader(binding), {}});
+            result.helpers.push_back(capture_helper(context, file));
             result.helpers.push_back(
-                {fn.file, "gpu.wrapper", entry_wrapper(binding, context.prefix(fn.file)), {}}
+                {file, "gpu.wrapper", entry_wrapper(binding, context.prefix(file)), {}}
             );
             const bool kernels = std::ranges::any_of(plan.device_regions, [&](const auto& region) {
-                return region.location.file == fn.file;
+                return region.location.file == file;
             });
             std::string source = kernels ? "" : "import torch\n";
+            if (!kernels || settings.dispatch == Dispatch::Static)
+                source += compiler_binding("_compiling");
             source += runtime;
-            result.helpers.push_back({fn.file, "gpu.replay", std::move(source), binding.sidecar});
+            result.helpers.push_back({file, "gpu.replay", std::move(source), binding.sidecar});
         }
         // Inside existing decorators so inference_mode and user wrappers
         // still run on every call. Keep the original definition and signature.
-        const auto start = fn.node->location.begin;
+        const auto start = declaration->location.begin;
         const auto decorator = "@"
                                + binding.alias
                                + "_entry("
-                               + (entry.single_input ? "single=True" : "")
+                               + (entry.single_input ? "single='" + fn.parameters.at(1) + "'" : "")
                                + ")\n"
-                               + context.indent(fn.node->location);
-        result.edits.push_back({{fn.file, start, start}, decorator});
+                               + context.indent(declaration->location);
+        result.edits.push_back({{file, start, start}, decorator});
         plan.replay_entries.push_back(fn.symbol);
+    }
+    // A subscript applied to another subscript shares the producer's first
+    // byte. The outer wrapper opens first, just as in the original code.
+    const auto indices = captured_indices(context, plan.replay_entries);
+    for (const auto& index : indices | std::views::reverse) {
+        const auto span = index.item->location;
+        if (!span.known())
+            continue;
+        Alternative staged;
+        if (!bind_indices(context, *index.function, *index.item, staged))
+            continue;
+        const auto overlaps = [&](SourceSpan edit) {
+            return edit.file == span.file
+                   && std::ranges::any_of(staged.edits, [&](const TextEdit& stage) {
+                          return edit.begin < stage.span.end && stage.span.begin < edit.end;
+                      });
+        };
+        // A selected row, weight or device cut may already own the index.
+        // Leave those bindings intact and stage only remaining literals.
+        if (std::ranges::any_of(
+                bound_edits(span.file),
+                [&](const Modification& edit) { return overlaps(edit.edit.span); }
+            )
+            || std::ranges::any_of(result.edits, [&](const TextEdit& edit) {
+                   return overlaps(edit.span);
+               }))
+            continue;
+        for (auto& edit : staged.edits)
+            result.edits.push_back(std::move(edit));
+        for (auto& helper : staged.helpers)
+            result.helpers.push_back(std::move(helper));
     }
     return result;
 }

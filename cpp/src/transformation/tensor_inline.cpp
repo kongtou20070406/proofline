@@ -1,15 +1,14 @@
 #include "proofline/transformation/tensor_ir.hpp"
+#include "tensor_projection.hpp"
 
 #include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
 
 namespace proofline::transformation::tensor_ir {
-namespace {
+namespace detail {
 using semantics::Effect;
 using semantics::Term;
-using Helpers = std::unordered_map<std::string, const semantics::Function*>;
-using Sites = std::unordered_set<Id>;
 
 // Inline tensor leaves, not module dispatch. A helper still has one body
 // in the semantic program. Its expansion is local to the replacement IR.
@@ -50,6 +49,12 @@ direct(const Term& call) {
            && call.writes.empty()
            && (call.effect == Effect::Pure || call.effect == Effect::Opaque);
 }
+} // namespace detail
+
+namespace {
+using semantics::Term;
+using Helpers = std::unordered_map<std::string, const semantics::Function*>;
+using Sites = std::unordered_set<Id>;
 
 struct Expansion {
     semantics::Function body;
@@ -60,6 +65,7 @@ Expansion
 expand(const semantics::Function& fn, const Helpers& helpers, const Sites& selected) {
     Expansion result;
     result.body.symbol = fn.symbol;
+    result.body.attributes = fn.attributes;
     result.body.outputs = fn.outputs;
     result.body.blocks = fn.blocks;
     std::unordered_set<Id> declared;
@@ -139,9 +145,13 @@ joint(const Function& function, const std::vector<InlineSite>& sites) {
             if (const auto parent = source(instruction.origins.front()))
                 owner.emplace(instruction.term.id, *parent);
         }
+    }
+    // A module call and a functional operator admit the same joint
+    // schedule. Its synthetic state reads belong to the caller, even when
+    // the adjacent activation came from an imported helper.
+    for (const Block& block : function.compute_blocks())
         for (const Launch& launch : block.launches)
             mark(launch.members);
-    }
     // A prepared weight elsewhere can make a slower, smaller tree the
     // first order fitting a joint budget. Keep that cross-helper proposal
     // materializable even if this local decision favored the source.
@@ -158,6 +168,7 @@ joint(const Function& function, const std::vector<InlineSite>& sites) {
 
 Function
 optimize_calls(
+    const semantics::Modules& modules,
     const semantics::Function& function,
     const Helpers& helpers,
     const rewrites::RewritePolicy& policy,
@@ -165,14 +176,19 @@ optimize_calls(
 ) {
     Sites selected;
     for (const Term& term : function.terms) {
-        if (!direct(term))
+        if (!detail::direct(term))
             continue;
         const auto it = helpers.find(term.target);
         if (it != helpers.end() && it->second->parameters.size() == term.inputs.size())
             selected.insert(term.id);
     }
+    const auto project = [&](const semantics::Function& body) {
+        Function result = detail::lower(body, policy, target);
+        detail::project(modules, function, result);
+        return result;
+    };
     if (selected.empty())
-        return optimize_function(function, policy, target);
+        return project(function);
     // A refusal to reorder can be precisely why an inline is withdrawn.
     // Keep that observation even when the restored call now hides the
     // product. The final body owns the decision for any site still visible.
@@ -190,7 +206,7 @@ optimize_calls(
     // least one expansion was withdrawn; the active set strictly shrinks.
     while (!selected.empty()) {
         Expansion expansion = expand(function, helpers, selected);
-        Function trial = optimize_function(expansion.body, policy, target);
+        Function trial = project(expansion.body);
         selected = joint(trial, expansion.sites);
         if (selected.size() == expansion.sites.size()) {
             trial.inlines = std::move(expansion.sites);
@@ -200,7 +216,7 @@ optimize_calls(
             if (!decision.selected)
                 withdrawn.push_back(std::move(decision));
     }
-    return finish(optimize_function(function, policy, target));
+    return finish(project(function));
 }
 } // namespace
 
@@ -217,12 +233,14 @@ optimize(
 ) {
     Helpers helpers;
     for (const auto& function : program.functions)
-        if (leaf(function))
+        if (detail::leaf(function))
             helpers.emplace(function.symbol, &function);
     Module result;
     result.functions.reserve(program.functions.size());
+    const semantics::Modules modules(program);
     for (const auto& function : program.functions)
-        result.functions.push_back(optimize_calls(function, helpers, policy, target));
+        result.functions.emplace_back(optimize_calls(modules, function, helpers, policy, target));
+    identify_patterns(modules, policy, result);
     return result;
 }
 

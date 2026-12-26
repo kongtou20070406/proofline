@@ -77,12 +77,12 @@ main() {
     assert(effects[2].inputs == Values{3} && effects[2].scratch.size() == 1);
     Term cpu{1, "relu", {0}};
     cpu.type.device = "cpu";
-    assert(
-        schedule({{0, "argument"}, cpu, {2, "relu", {1}, Effect::Write, {}, 0, 1}}, {2}).empty()
-    );
+    const auto host =
+        schedule({{0, "argument"}, cpu, {2, "relu", {1}, Effect::Write, {}, 0, 1}}, {2});
+    assert(host.size() == 1 && host.front().members == Values{1});
     Term cpu_input{0, "argument"};
     cpu_input.type.device = "cpu";
-    assert(schedule({cpu_input, {1, "gt", {0, 0}}}, {1}).empty());
+    assert(schedule({cpu_input, {1, "gt", {0, 0}}}, {1}).size() == 1);
     Term predicate{1, "gt", {0, 0}};
     predicate.attributes["value_kind"] = "scalar";
     assert(schedule({{0, "argument"}, predicate}, {1}).empty());
@@ -93,6 +93,16 @@ main() {
     assert(schedule({arg_a, arg_b, {2, "add", {0, 1}}}, {2}).empty());
     arg_b.type.device = "cuda";
     assert(schedule({arg_a, arg_b, {2, "add", {0, 1}}}, {2}).size() == 1);
+    arg_b.type.device = "cpu";
+    assert(schedule({arg_a, arg_b, {2, "add", {0, 1}}}, {2}).empty());
+    arg_b.type.device = "unknown";
+    assert(schedule({arg_a, arg_b, {2, "add", {0, 1}}}, {2}).size() == 1);
+
+    Term kw{3, "addmm", {2, 0, 1}};
+    kw.attributes["keywords"] = "mat2,input,mat1";
+    const auto keyword = schedule({{0, "argument"}, {1, "argument"}, {2, "argument"}, kw}, {3});
+    assert(keyword.size() == 1 && keyword[0].scratch.size() == 2);
+    assert(keyword[0].scratch[0].value == 1 && keyword[0].scratch[1].value == 2);
 
     Term x{1, "relu", {0}};
     Term y{2, "mul", {1, 0}};

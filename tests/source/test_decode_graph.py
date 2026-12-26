@@ -56,6 +56,50 @@ def test_grouped_decoding_matches_expanded_heads_at_partial_capacity(
         torch.testing.assert_close(request.attend(query, k, v), expected)
 
 
+@pytest.mark.parametrize("repeats", ["2", "q.size(2) // v.size(2)"])
+def test_inline_rotation_and_head_expansion_have_the_same_history_edges(
+    tmp_path: Path,
+    repeats: str,
+) -> None:
+    # Keep the math intact and vary both the function boundary and the
+    # spelling of replication; no source name identifies a compact lane.
+    body: str = (
+        _NET.split("def rotate(query, key, cosine, sine):\n", 1)[1]
+        .split("    return left, right", 1)[0]
+        .replace("query", "q")
+        .replace("key", "k")
+    )
+    inline: str = "\n".join("    " + line for line in body.splitlines())
+    source: str = (
+        _NET.replace(
+            "        q, k = rotate(q, k, cosine, sine)",
+            inline + "\n        q = left\n        k = right",
+        )
+        .replace("groups(k, self.copies)", "groups(copies=self.copies, x=k)")
+        .replace("groups(v, self.copies)", f"v.repeat_interleave({repeats}, dim=-2)")
+        .replace(
+            "is_causal=True)",
+            "is_causal=True, dropout_p=0.25 if self.training else 0.0)",
+        )
+    )
+    with torch.random.fork_rng(devices=[]), torch.inference_mode():
+        torch.random.default_generator.manual_seed(1303)
+        reference, published, decisions = _publish(tmp_path, source)
+        assert any(row["selected"] == "graph_kv" for row in decisions)
+        emitted: str = (tmp_path / "published" / "network.py").read_text()
+        assert ".attend(q, k, v)" in emitted
+        history: Tensor = torch.randint(0, 29, (2, 11))
+        request: Any = type(published).forward.__globals__["_proofline_GraphDecode"](
+            published, history[:, :4], 8, 12
+        )
+        for length in range(4, 12):
+            context: Tensor = history[:, :length]
+            actual: Tensor = request.step(published, context)
+            torch.testing.assert_close(actual, reference(context), atol=1e-5, rtol=1e-5)
+        assert len(request.slots) == 2
+        assert all(k.size(2) == v.size(2) == 2 for k, v in request.slots)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA Graph replay")
 def test_graph_replays_live_positions_and_drops_state_on_shift(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -122,6 +166,22 @@ def test_graph_replays_live_positions_and_drops_state_on_shift(
                 )
             assert len(observed) == 6 and not calls
         stream.synchronize()
+
+
+def test_paired_cast_helper_keeps_compact_lanes_and_keyword_order(
+    tmp_path: Path,
+) -> None:
+    source: str = (
+        _NET.split("def rotate(", 1)[0]
+        + "def convert(q, k):\n    return q, k.float()\n\n"
+        + "def groups("
+        + _NET.split("def groups(", 1)[1]
+    ).replace("rotate(q, k, cosine, sine)", "convert(k=k, q=q)")
+    reference, optimized, decisions = _publish(tmp_path, source, cuda_graphs=False)
+    assert any(d["selected"] == "compact_kv" for d in decisions)
+    prompt: Tensor = torch.randint(0, 29, (2, 6))
+    with torch.inference_mode():
+        assert torch.equal(optimized.generate(prompt, 8), reference.generate(prompt, 8))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA Graph replay")

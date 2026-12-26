@@ -54,6 +54,16 @@ class Composition(nn.Module):
     def forward(self, sample):
         return self.down(self.up(sample))
 
+class InlineActivation(Composition):
+    def forward(self, sample):
+        return self.down(self.up(sample.sin())).tanh()
+
+class ReverseResidual(Residual):
+    def forward(self, sample):
+        first = self.branch(sample)
+        second = self.write(self.read(sample))
+        return (second + first).tanh()
+
 class Pipeline(nn.Module):
     def __init__(self):
         super().__init__()
@@ -144,6 +154,26 @@ def test_one_frozen_recipe_for_autocast_and_full_precision(tmp_path: Path) -> No
         with torch.autocast("cpu", dtype=torch.bfloat16):
             assert candidate(x).dtype == torch.bfloat16
         torch.testing.assert_close(candidate(x), reference(x))
+
+
+@pytest.mark.parametrize("entry", ["InlineActivation", "ReverseResidual"])
+def test_activation_cut_preserves_module_order_on_fallback(
+    tmp_path: Path, entry: str
+) -> None:
+    reference, candidate = _export(tmp_path, entry)
+    sample: torch.Tensor = torch.randn(2, 4, 6, dtype=torch.float64)
+    with torch.inference_mode():
+        torch.testing.assert_close(candidate(sample), reference(sample))
+        seen: list[torch.nn.Module] = []
+        expected: list[torch.nn.Module] = (
+            [candidate.up, candidate.down]
+            if entry == "InlineActivation"
+            else [candidate.branch, candidate.read, candidate.write]
+        )
+        for module in expected:
+            module.register_forward_hook(lambda m, args, y: seen.append(m))
+        torch.testing.assert_close(candidate(sample), reference(sample))
+        assert seen == expected
 
 
 def test_factory_products_are_not_linear_branches(tmp_path: Path) -> None:

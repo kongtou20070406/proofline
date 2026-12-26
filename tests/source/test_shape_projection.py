@@ -176,3 +176,141 @@ class Mixed(nn.Module):
         ["1", "128", "4", "8"],
         None,
     ]
+
+
+def test_implicit_calls_cross_containers_and_share_one_definition(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "nest.py").write_text(
+        """from torch import nn
+class Project(nn.Module):
+    def __init__(self, width, out=9):
+        self.mix = nn.Linear(width, out)
+    def forward(self, x):
+        return self.mix(x)
+class Stack(nn.Module):
+    def __init__(self):
+        self.layers = nn.Sequential(
+            nn.Linear(45,34),
+            nn.Sequential(Project(34,8), nn.GELU()),
+            Project(8), nn.ReLU())
+    def forward(self, x):
+        return self.layers(x)
+"""
+    )
+    image: Document = compile_files(tmp_path)
+    linked: Document = from_ir(
+        image, stage="link", entry="Stack", inputs={"x": ["B", 45]}
+    )
+    calls: list[Document] = [
+        edge
+        for edge in linked["linkage"]["calls"]
+        if edge["caller"] == "nest.Stack.forward"
+    ]
+    outer, first, second = calls
+    assert first["target"] == second["target"] == "nest.Project.forward"
+    assert len(linked["linkage"]["functions"]) == 2
+    assert len({edge["site"] for edge in calls}) == 3
+    assert first["ordinal"] == 1 and second["ordinal"] == 3
+    assert first["origin"] == second["origin"] == outer["site"]
+    assert first["receiver"] == "self.layers[1][0]"
+    assert first["inputs"]["x"]["shape"] == ["B", "34"]
+    assert second["inputs"]["x"]["shape"] == ["B", "8"]
+    assert second["members"]["mix.weight"]["shape"] == ["9", "8"]
+    assert _shapes(linked, "Stack.forward")[outer["site"]] == ["B", "9"]
+    slots: Document = linked["linkage"]["functions"][-1]["slots"][0]
+    assert [t["shape"] for t in slots["outputs"]] == [
+        ["B", "34"],
+        ["B", "8"],
+        ["B", "9"],
+        ["B", "9"],
+    ]
+    assert linked["program"] == image["program"]
+
+
+def test_factories_and_partitioned_tensors_retain_type_across_calls(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "positions.py").write_text(
+        """import torch
+from torch import nn
+from torch.nn import functional as F
+def partition(x):
+    return x.chunk(3, dim=-1)
+class Positions(nn.Module):
+    def __init__(self, width=5, depth=2):
+        self.table = nn.Embedding(512, width, dtype=torch.float16)
+        self.heads = nn.ModuleList(
+            nn.Sequential(nn.LayerNorm(width), nn.Linear(width, 3 * width))
+            for _ in range(depth))
+    def forward(self, ids):
+        positions = torch.arange(ids.size(-1), device=ids.device)
+        x = self.table(ids) + F.embedding(positions, self.table.weight)
+        qkv = F.linear(x, self.heads[0][1].weight, self.heads[0][1].bias)
+        return partition(qkv)[-1]
+"""
+    )
+    image: Document = compile_files(tmp_path)
+    for batch, tokens in ((2, 7), (0, 3), (3, 0)):
+        study: Document = from_ir(
+            image,
+            stage="link",
+            entry="Positions",
+            inputs={
+                "ids": {"shape": [batch, tokens], "device": "cuda:2", "dtype": "int64"}
+            },
+        )
+        body: Document = next(
+            f
+            for f in image["program"]["functions"]
+            if f["symbol"] == "positions.Positions.forward"
+        )
+        summary: Document = study["linkage"]["functions"][-1]
+        types: dict[int, Document] = {
+            row["id"]: row["type"] for row in summary["facts"]
+        }
+        position: int = next(t["id"] for t in body["terms"] if t["op"] == "arange")
+        assert types[position]["shape"] == [str(tokens)]
+        assert (
+            types[position]["device"] == "cuda:2"
+            and types[position]["dtype"] == "int64"
+        )
+        result: Document = types[body["outputs"][0]]
+        assert result["shape"] == [str(batch), str(tokens), "5"]
+        assert result["dtype"] == "fp16" and result["device"] == "cuda:2"
+        assert study["program"] == image["program"]
+
+
+def test_nonunit_broadcast_fixes_the_result_but_preserves_the_constraint(
+    tmp_path: Path,
+) -> None:
+    source: Path = tmp_path / "model.py"
+    source.write_text(
+        """from torch import nn
+class Net(nn.Module):
+    def forward(self, x, y):
+        return x + y, y + x
+"""
+    )
+    image: Document = compile_files(source)
+    source.unlink()
+    for extent in (0, 1, 7):
+        linked: Document = from_ir(
+            image, entry="Net", stage="link", inputs={"x": [extent, 3], "y": ["K", 3]}
+        )
+        terms: list[Document] = image["program"]["functions"][0]["terms"]
+        facts: list[Document] = linked["linkage"]["functions"][0]["facts"]
+        left, right = [facts[t["id"]] for t in terms if t["op"] == "add"]
+        assert (
+            left["type"]["shape"]
+            == right["type"]["shape"]
+            == [
+                "K" if extent == 1 else str(extent),
+                "3",
+            ]
+        )
+        if extent == 1:
+            assert not left["constraints"] and not right["constraints"]
+        else:
+            assert left["constraints"] == [f"broadcastable({extent}, K)"]
+            assert right["constraints"] == [f"broadcastable(K, {extent})"]

@@ -168,6 +168,7 @@ class Block(nn.Module):
         self.drop = nn.Dropout(.3)
 
     def forward(self, x, bias, scale):
+        assert x.ndim == 2 and x.shape[-1] == 8
         return self.down(self.drop(self.act(self.up(x + bias)))) * scale + x
 
 class Stack(nn.Module):
@@ -240,6 +241,16 @@ def test_replay_preserves_rng_gradients_state_hooks_and_evaluation(
         emit_source=published,
     )
     assert _decision(report)["selected"].startswith("checkpoint_")
+    if source == _BLOCKS:
+        # A shape assertion executes on the original forward and incurs no
+        # tensor save. The outer loop can still replay whole child calls.
+        (cut,) = [
+            item
+            for item in report["optimization"]["training_choices"]
+            if item["symbol"] == "stack.Stack.forward"
+        ]
+        assert _decision(report)["symbol"] == cut["symbol"]
+        assert [stage["depth"] for stage in cut["stacks"]] == [6]
     module: dict[str, Any] = runpy.run_path(str(published / "stack.py"))
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(105)

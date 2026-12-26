@@ -19,16 +19,8 @@ struct Region {
     std::set<Id> outer;
 };
 
-struct RowRange {
-    Id source;
-    std::optional<int> start, stop;
-    int step{1};
-    std::optional<int> count;
-    std::string_view parameter;
-    bool gather{}, replace_gather{};
-};
-
-void price(const Context&, const semantics::Function&, const Region&, RowRange, Family&);
+[[nodiscard]] std::optional<RowCosts>
+price(const Analysis&, const semantics::Function&, const Region&, const RowRange&);
 
 struct BoundCall;
 
@@ -46,13 +38,51 @@ struct RowProgram {
     std::size_t repetitions{1};
 };
 
-[[nodiscard]] std::optional<machine::Cost> price_rows(
-    const Context&,
+// A visit fixes tensor widths, lifetimes and all non-row axes. Panel
+// search then varies the row extent alone. Carry operation shapes, not a
+// pre-scaled latency: GEMM occupancy and traffic can change with each cut.
+struct RowSchedule {
+    using Size = std::size_t;
+
+    struct Projection {
+        Size rows_per_panel, input, output, batches;
+    };
+
+    struct Map {
+        double work, traffic, fixed_traffic, workspace;
+    };
+
+    // A non-row kernel (e.g. SDPA with full K/V) has its own cost law.
+    // These only occur on a fixed demand, never a streamed panel.
+    struct Fixed {
+        Size index;
+    };
+
+    using Operation = std::variant<Projection, Map, Fixed>;
+
+    struct Step {
+        Operation op;
+        Size rows;
+        double bytes;
+        Size last;
+        // Borrow the matching rate from this workload's format table.
+        const machine::Target* rate;
+    };
+
+    std::vector<Step> steps;
+    std::vector<machine::Cost> fixed;
+    Size result{}, selected{};
+    double result_bytes{};
+
+    [[nodiscard]] machine::Cost price(const machine::Target&, Size panel = 0) const;
+};
+
+[[nodiscard]] std::optional<RowSchedule> schedule_rows(
+    const Analysis&,
     const BoundCall&,
     const RowProgram&,
     const semantics::ValueType& input,
-    std::size_t rows,
-    bool copy
+    std::size_t rows
 );
 
 } // namespace proofline::transformation::deploy::tail

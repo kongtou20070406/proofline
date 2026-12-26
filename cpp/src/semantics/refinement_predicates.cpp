@@ -1,4 +1,5 @@
 #include "refinement_predicates.hpp"
+#include "proofline/semantics/literals.hpp"
 
 #include <charconv>
 #include <utility>
@@ -139,7 +140,7 @@ struct Projections {
 
     std::optional<Predicate>
     comparison(const Term& lhs, const Term& rhs, bool identity) const {
-        if (identity && literal(rhs, "NoneType"))
+        if (identity && none(rhs))
             return Predicate{lhs.id, Property::None, "None"};
         if (lhs.inputs.empty() || lhs.attributes.contains("starred"))
             return {};

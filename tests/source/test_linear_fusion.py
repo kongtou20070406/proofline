@@ -56,7 +56,20 @@ class Layer(nn.Module):
     assert compact["selected"] == "triton.linear_epilogue"
     assert compact["peak_saving_bytes"] == 256 * 32 * 4
     assert compact["latency_saving_us"] == -4.0
-    assert all(alt["pareto"] for alt in compact["alternatives"])
+    frontier: set[str] = {
+        alt["name"] for alt in compact["alternatives"] if alt["pareto"]
+    }
+    assert {"original", "triton.linear_epilogue"} <= frontier
+
+    # A provider observed at the same boundary can meet the same zero-byte
+    # budget with less latency. The original still wins with room for its
+    # intermediate and this cut remains on the same legacy profile key.
+    profile["measurements"]["gpu_linear"]["torch.library_epilogue"] = 7.0
+    assert choose(32768)["selected"] == "original"
+    library: dict[str, Any] = choose(0)
+    assert library["selected"] == "torch.library_epilogue"
+    assert library["latency_saving_us"] == -2.0
+    assert library["peak_saving_bytes"] == compact["peak_saving_bytes"]
 
 
 def test_packed_linear_runs_as_one_tile_with_live_modules(tmp_path: Path) -> None:
@@ -122,9 +135,10 @@ with torch.no_grad():
     assert site["last"] == "triton_interpreter:graph:16x2", stats
     # One packed projection can see prefill, a short query and single-token
     # decode. Count rows across every leading axis, not the packed width.
+    # The rectangular product reuses its 32-row tile on larger batches.
     for batch, length, tile in (
-        (8, 448, "64x4"), (8, 1, "16x2"), (8, 2, "16x2"),
-        (1, 17, "32x4"), (8, 4, "32x4"), (1, 33, "64x4"), (8, 1, "16x2"),
+        (8, 448, "32x4"), (8, 1, "16x2"), (8, 2, "16x2"),
+        (1, 17, "32x4"), (8, 4, "32x4"), (1, 33, "32x4"), (8, 1, "16x2"),
     ):
         active = torch.randn(batch, length, 17)
         torch.testing.assert_close(layer(active), reference(active))

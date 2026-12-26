@@ -18,4 +18,8 @@ add_custom_command(
   COMMAND "${Python_EXECUTABLE}" -I -S "${generator}" "${registry}" ${modules}
   DEPENDS "${generator}" "${manifest}" ${stubs}
   VERBATIM)
-target_sources(_native PRIVATE "${registry}")
+# The registry reads stubs, not libproofline_kernel. As a generated source
+# of _native it would inherit the link dependency and serialize every Python
+# translation unit behind the whole native engine, even its precompiled header.
+add_custom_target(proofline_registry DEPENDS "${registry}")
+add_dependencies(_native proofline_registry)

@@ -12,10 +12,7 @@
 
 namespace proofline::kernels {
 namespace {
-using namespace std::string_view_literals;
-
 enum class Slot { Tensor, Predicate, Scalar, Reserved };
-constexpr std::array families = {"pointwise"sv, "softmax"sv, "rmsnorm"sv, "gemm"sv};
 
 template <class T, std::size_t N>
 T
@@ -25,11 +22,12 @@ parse_name(std::string_view name, const std::array<std::string_view, N>& names) 
         throw std::invalid_argument("Unsupported kernel expression: " + std::string(name));
     return static_cast<T>(entry - names.begin());
 }
+} // namespace
 
 // Well-formed regions use straight-line SSA. Restrict slots so an epilogue
 // cannot accidentally consume a pointer, a bias or a reduction scale as data.
 void
-validate(const KernelProgram& kernel) {
+check_program(const KernelProgram& kernel) {
     using enum KernelFamily;
     const auto kind = kernel.family;
     if (!kernel.input_count || (kind == Pointwise && kernel.program.empty()))
@@ -38,19 +36,26 @@ validate(const KernelProgram& kernel) {
         throw std::invalid_argument("GEMM requires two factors and its declared bias");
     if (kind != Gemm && kernel.transpose_b)
         throw std::invalid_argument("Only GEMM can transpose the right factor");
-    if (kernel.bias && (kind != Gemm && (kind != RmsNorm || kernel.input_count < 2)))
-        throw std::invalid_argument("Expected a final projection bias or RMSNorm scale input");
+    const bool normalized = kind == RmsNorm || kind == LayerNorm;
+    if ((kernel.bias && kind != Gemm && !normalized)
+        || (kernel.weight && kind != LayerNorm)
+        || kernel.affine_inputs() >= kernel.input_count)
+        throw std::invalid_argument("Expected one data input before the affine parameters");
+    if (!normalized && !kernel.normalized_shape.empty())
+        throw std::invalid_argument("A normalized shape belongs to a normalization kernel");
+    if (kernel.width() == 0)
+        throw std::invalid_argument("A normalization row requires a positive indexable width");
     if (kernel.epsilon
-        && (kind != RmsNorm
+        && (!normalized
             || !std::isfinite(*kernel.epsilon)
             || *kernel.epsilon < 0
             || *kernel.epsilon > std::numeric_limits<float>::max()))
-        throw std::invalid_argument("Expected nonnegative finite RMSNorm epsilon");
+        throw std::invalid_argument("Expected nonnegative finite normalization epsilon");
     std::vector<Slot> slots(kernel.input_count, Slot::Tensor);
     if (kind == Gemm)
         std::fill(slots.begin() + 1, slots.end(), Slot::Reserved);
-    else if (kernel.bias)
-        slots.back() = Slot::Reserved;
+    else if (normalized)
+        std::fill(slots.end() - kernel.affine_inputs(), slots.end(), Slot::Reserved);
 
     std::vector<bool> broadcast(kernel.input_count);
     for (const auto index : kernel.broadcast_inputs) {
@@ -92,18 +97,6 @@ validate(const KernelProgram& kernel) {
     if (!kernel.program.empty() && slots.back() != Slot::Tensor)
         throw std::invalid_argument("A fused kernel must return a tensor");
 }
-
-std::string_view
-backend_name(Backend backend) {
-    switch (backend) {
-    case Backend::Triton:
-        return "triton";
-    case Backend::Cuda:
-        return "cuda";
-    }
-    throw std::invalid_argument("Unknown target backend");
-}
-} // namespace
 
 namespace emission {
 namespace {
@@ -255,10 +248,9 @@ comparison(Op op) {
 
 Backend
 parse_backend(std::string_view name) {
-    if (name == "triton")
-        return Backend::Triton;
-    if (name == "cuda")
-        return Backend::Cuda;
+    const auto entry = std::ranges::find(operations::backends, name);
+    if (entry != operations::backends.end())
+        return static_cast<Backend>(entry - operations::backends.begin());
     throw std::invalid_argument("Unknown target backend: " + std::string(name));
 }
 
@@ -269,9 +261,17 @@ parse_opcode(std::string_view name) {
     throw std::invalid_argument("Unsupported kernel operation: " + std::string(name));
 }
 
+std::optional<Op>
+scalar_opcode(std::string_view name, std::size_t arity) {
+    const operations::Signature* item = operations::find(name);
+    if (item && item->arity == arity)
+        return item->op;
+    return {};
+}
+
 KernelFamily
 parse_family(std::string_view name) {
-    return parse_name<KernelFamily>(name, families);
+    return parse_name<KernelFamily>(name, operations::families);
 }
 
 KernelSpec
@@ -281,13 +281,16 @@ kernel_spec(
     std::string_view dtype,
     std::string_view semantics
 ) {
-    validate(kernel);
+    check_program(kernel);
     KernelSpec spec{
-        std::string(families.at(static_cast<std::size_t>(kernel.family))),
-        std::string(backend_name(backend)),
+        std::string(operations::families.at(static_cast<std::size_t>(kernel.family))),
+        std::string(operations::backends.at(static_cast<std::size_t>(backend))),
         std::string(dtype),
         std::string(semantics),
-        {}
+        {},
+        {},
+        kernel.normalized_shape,
+        kernel.matrix
     };
     for (const Instruction& step : kernel.program) {
         spec.ops.emplace_back(operations::signature(step.op).name);
@@ -302,6 +305,8 @@ kernel_preamble(Backend backend) {
     std::string source(dispatch_runtime_source);
     if (backend == Backend::Cuda)
         source += emission::cuda_graph_preamble(true);
+    else
+        source += "\n" + emission::triton_graph_imports();
     return source;
 }
 
@@ -321,7 +326,7 @@ validate_key(const std::string& key) {
 
 std::string
 emit_launcher(const KernelProgram& program, Backend backend, const std::string& key) {
-    validate(program);
+    check_program(program);
     validate_key(key);
     return backend == Backend::Triton ? emission::triton(program, key)
                                       : emission::cuda(program, key);
@@ -339,12 +344,12 @@ emit_tiled_gemm(
     const KernelProgram* prefix,
     bool packed
 ) {
-    validate(product);
+    check_program(product);
     validate_key(key);
     if (product.family != KernelFamily::Gemm)
         throw std::invalid_argument("Expected a GEMM program");
     if (prefix) {
-        validate(*prefix);
+        check_program(*prefix);
         if (prefix->family != KernelFamily::Pointwise || !prefix->broadcast_inputs.empty())
             throw std::invalid_argument("A GEMM prelude requires an equal-shape pointwise program");
     }
@@ -356,10 +361,11 @@ emit_tiled_gemm(
 
 std::string
 emit_dynamic_norm(const KernelProgram& kernel, const std::string& key) {
-    validate(kernel);
+    check_program(kernel);
     validate_key(key);
-    if (kernel.family != KernelFamily::RmsNorm || kernel.epsilon)
-        throw std::invalid_argument("Dynamic RMSNorm expects a runtime epsilon");
+    if ((kernel.family != KernelFamily::RmsNorm && kernel.family != KernelFamily::LayerNorm)
+        || kernel.epsilon)
+        throw std::invalid_argument("Dynamic normalization expects a runtime epsilon");
     return emission::triton(kernel, key, emission::TritonForm::DynamicNorm);
 }
 
@@ -373,8 +379,8 @@ emit_binding(
     const std::string& key,
     const std::string& launcher_key
 ) {
-    const KernelSpec spec = kernel_spec(program, backend, dtype, semantics);
-    Guard guard = plan_kernel(spec, {});
+    check_program(program);
+    Guard guard = plan_kernel(program, backend, dtype, semantics, {});
     if (!guard.supported)
         return {std::move(guard), {}};
     if (!domain.masked_tails && domain.shapes.empty())
@@ -397,21 +403,29 @@ emit_binding(
         << "', _launch_"
         << launcher_key
         << ", backend='"
-        << spec.backend
+        << operations::backends.at(static_cast<std::size_t>(backend))
         << "', mode='"
         << (domain.admission == Admission::OnDemand ? "jit"
             : domain.admission == Admission::Fixed  ? "aot"
                                                     : "hybrid")
         << "', family='"
-        << spec.family
+        << operations::families.at(static_cast<std::size_t>(program.family))
         << "',\n"
         << "    input_count="
         << program.input_count
         << ", broadcast=(";
     for (const auto input : program.broadcast_inputs)
         stream << input << ",";
+    stream << "),\n";
+    if (program.weight)
+        stream << "    weight=True,\n";
+    if (!program.normalized_shape.empty()) {
+        stream << "    normalized_shape=(";
+        for (const std::size_t axis : program.normalized_shape)
+            stream << axis << ",";
+        stream << "),\n";
+    }
     stream
-        << "),\n"
         << "    transpose_b="
         << (program.transpose_b ? "True" : "False")
         << ", bias="
@@ -430,7 +444,7 @@ emit_binding(
         << ",\n    static={";
     bool first = true;
     for (const auto& shape : domain.shapes) {
-        Guard exact = plan_kernel(spec, shape);
+        Guard exact = plan_kernel(program, backend, dtype, semantics, shape);
         if (!exact.supported)
             return {std::move(exact), {}};
         if (!first)
@@ -470,8 +484,18 @@ emit_site(
     const std::string& key
 ) {
     KernelArtifact site = emit_binding(program, backend, dtype, semantics, domain, key, key);
-    if (site.guard.supported)
-        site.source = emit_launcher(program, backend, key) + "\n\n" + site.source;
+    if (site.guard.supported) {
+        const std::string launcher = backend == Backend::Triton
+                                         ? emission::triton(
+                                               program,
+                                               key,
+                                               emission::TritonForm::Standard,
+                                               nullptr,
+                                               emission::LaunchMode::Dispatched
+                                           )
+                                         : emission::cuda(program, key);
+        site.source = launcher + "\n\n" + site.source;
+    }
     return site;
 }
 

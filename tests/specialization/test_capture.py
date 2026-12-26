@@ -97,6 +97,24 @@ def test_maximal_regions(expr: str, family: str) -> None:
 
 
 @pytest.mark.parametrize(
+    ("expr", "opcode"),
+    [
+        ("F.gelu(x)", "gelu"),
+        ('F.gelu(x, approximate="none")', "gelu"),
+        ("F.gelu(x, approximate='tanh')", "gelu_tanh"),
+        ("F.hardswish(x, inplace=False)", "hardswish"),
+        ("F.hardsigmoid(x)", "hardsigmoid"),
+        ("F.relu6(x)", "relu6"),
+    ],
+)
+def test_activation_mode_survives_kernel_export(expr: str, opcode: str) -> None:
+    source: str = f"import torch.nn.functional as F\nclass Foo:\n def forward(self, x): return {expr}"
+    (site,) = capture(source, "Foo", None)
+    assert site.kernel.program == (Instruction(opcode, (0,)),)
+    assert site.kernel.native().spec("cuda", "fp32", "numerical").ops == [opcode]
+
+
+@pytest.mark.parametrize(
     "expr",
     [
         "torch.add(x, y, alpha=3)",
@@ -242,8 +260,7 @@ def test_conditionally_or_dynamically_rebound_import_disables_lowering(
     header: str,
 ) -> None:
     source: str = (
-        header
-        + "\nclass Foo:\n    def forward(self, x):\n        return relu(x)\n"
+        header + "\nclass Foo:\n    def forward(self, x):\n        return relu(x)\n"
     )
     assert capture(source, "Foo", None) == []
 

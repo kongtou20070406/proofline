@@ -6,6 +6,7 @@
 #include "proofline/transformation/deployment.hpp"
 
 #include <filesystem>
+#include <list>
 
 namespace proofline::application::source {
 
@@ -36,6 +37,8 @@ struct MeasuredProgram {
     transformation::machine::Objective objective{transformation::machine::Objective::Latency};
     std::optional<double> memory_budget;
     std::map<std::string, std::string> choices;
+
+    bool operator==(const MeasuredProgram&) const = default;
 };
 
 struct Request {
@@ -43,10 +46,14 @@ struct Request {
     semantics::LinkRequest link;
     performance::Dimensions dimensions;
     transformation::rewrites::RewritePolicy policy;
-    transformation::deploy::Settings settings;
+    // An omitted dtype is inferred from linked tensor inputs and parameter
+    // declarations. An explicit FP32 remains a distinct request.
+    transformation::deploy::Settings settings{.dtype = ""};
     std::optional<transformation::machine::Target> target;
     std::string gpu;
     std::map<std::string, MeasuredProgram> programs;
+
+    bool operator==(const Request&) const = default;
 };
 
 struct ProgramChoice {
@@ -78,11 +85,13 @@ struct Study {
     transformation::deploy::GraphPlans graph_plans;
     std::optional<transformation::deploy::Plan> deployment;
     std::optional<ProgramChoice> program_choice;
+    transformation::deploy::Settings settings;
+    transformation::deploy::WorkloadPlans plans;
 };
 
-// A prepared revision borrows the ordered syntax trees. Calls with the
-// same link inputs share the original definitions and their shape facts;
-// optimization, selection and source publication are per request.
+// A prepared revision borrows the ordered syntax trees. Keep both sides
+// of a deployment comparison, sharing the image and each distinct linkage.
+// Publication and conversion to caller-owned reports are per invocation.
 class Revision {
 public:
     Revision(
@@ -92,15 +101,29 @@ public:
         semantics::python::Exports exports = semantics::python::Exports::Models
     );
     [[nodiscard]] bool reuses_link(const Request&) const;
+
+    [[nodiscard]] bool
+    reused_query() const {
+        return reused_query_;
+    }
+
     // The result belongs to this revision and lasts until the next query.
     [[nodiscard]] const Study& query(const Request&);
 
 private:
+    struct Answer {
+        Request request;
+        Study study;
+
+        [[nodiscard]] bool supplies_link(const Request&) const;
+    };
+
     std::span<const semantics::python::SourceFile> units_;
     semantics::python::Index index_;
     View view_;
-    Study study_;
-    std::optional<semantics::LinkRequest> link_;
+    Image initial_;
+    std::list<Answer> answers_;
+    bool reused_query_{};
 };
 
 [[nodiscard]] Image compile(

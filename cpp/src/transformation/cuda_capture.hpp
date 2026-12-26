@@ -1,6 +1,7 @@
 #pragma once
 
 #include "proofline/transformation/deployment.hpp"
+#include "source_text.hpp"
 
 namespace proofline::transformation::deploy::detail {
 
@@ -11,7 +12,7 @@ namespace proofline::transformation::deploy::detail {
 // recording a warm-up address that another client is free to retire.
 inline Helper
 capture_helper(const Context& context, std::size_t file) {
-    std::string source = R"PY(
+    constexpr std::string_view source = R"PY(
 from contextlib import contextmanager as @P@contextmanager
 from threading import Lock as @P@Lock
 
@@ -41,10 +42,7 @@ def @P@capture(graph, pool=None):
             if clear is not None:
                 clear()
 )PY";
-    const auto prefix = context.prefix(file);
-    for (std::size_t pos = 0; (pos = source.find("@P@", pos)) != source.npos; pos += prefix.size())
-        source.replace(pos, 3, prefix);
-    return {file, "cuda.capture", std::move(source)};
+    return {file, "cuda.capture", syntax::prefixed(source, context.prefix(file))};
 }
 
 } // namespace proofline::transformation::deploy::detail

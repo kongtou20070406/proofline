@@ -10,21 +10,29 @@ namespace proofline::transformation::deploy::detail {
 struct RegionLaunch {
     const graph_fusion::DeviceSite* site;
     std::vector<std::string> operands;
+    std::string owner{}, suffix{};
+};
+
+struct Control {
+    std::string expression, name, annotation;
 };
 
 struct Region {
     DeviceRegion boundary;
     std::vector<RegionLaunch> schedule;
+    std::vector<Control> controls;
     bool phased{};
+    bool terminal_only{};
 };
 
 struct Runtime {
     bool triton{}, direct{}, adaptive{}, instrument{}, phased{};
+    bool generated{}, library{};
     bool layout{}, broadcast{}, reductions{}, live_order{}, interpreter_context{};
     std::string mode;
 
     explicit Runtime(const Settings& settings, bool multiple_rows = false)
-        : triton(settings.backend != Backend::Cuda),
+        : triton(settings.kernel_backend() == kernels::Backend::Triton),
           direct(settings.dispatch == Dispatch::Static),
           adaptive(settings.dispatch == Dispatch::Adaptive),
           instrument(settings.instrument_dispatch),

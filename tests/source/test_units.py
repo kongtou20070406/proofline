@@ -137,4 +137,10 @@ class Chain(t.nn.Module):
     )
     body: dict[str, Any] = result["optimization"]["functions"][0]
     assert body["edits"][0]["replacement_work"] == 262144
-    assert body["blocks"][0]["launches"] == []
+    # Host examples still describe a physical schedule for offline planning.
+    # The published CPU program applies the algebraic edit directly.
+    assert [row["mapping"] for row in body["blocks"][0]["launches"]] == [
+        "matrix",
+        "matrix",
+    ]
+    assert result["deployment"]["device_regions"] == []

@@ -45,41 +45,6 @@ matrix(const Operation& op) {
     return op.shape && op.shape->size() == 2 && (*op.shape)[0] >= 0 && (*op.shape)[1] >= 0;
 }
 
-struct ProductSlots {
-    compiler::Edge inputs;
-    std::size_t output;
-};
-
-// Named temporaries can evaluate the right subtree first. Replay the
-// original topological order, not a traversal of the final expression:
-// this affects the set of live intermediates at a given multiplication.
-std::vector<compiler::Edge>
-source_steps(
-    std::span<const compiler::Product> products,
-    const compiler::ProductTree& tree,
-    std::span<ProductSlots> slots
-) {
-    auto order = tree.members;
-    std::ranges::sort(order);
-    std::vector<compiler::Edge> steps;
-    steps.reserve(order.size());
-    std::size_t next = 0;
-    for (const auto& [id, side] : tree.leaves) {
-        auto& [left, right] = slots[id].inputs;
-        (side == 0 ? left : right) = next++;
-    }
-    for (const auto id : order) {
-        const auto& op = products[id];
-        const auto [left, right] = slots[id].inputs;
-        steps.emplace_back(
-            op.left ? slots[*op.left].output : left,
-            op.right ? slots[*op.right].output : right
-        );
-        slots[id].output = next++;
-    }
-    return steps;
-}
-
 struct Value {
     const Operation& op;
     const Traits& traits;
@@ -312,7 +277,7 @@ private:
         const auto forest =
             study_ ? compiler::detail::product_forest(products)
                    : compiler::plan_products(products, policy_.write_cost, policy_.contraction);
-        std::vector<ProductSlots> slots(study_ ? products.size() : 0);
+        std::vector<compiler::detail::ProductSlots> slots(study_ ? products.size() : 0);
         for (const auto& tree : forest) {
             Edit edit{Action::Reassociate};
             for (std::size_t index : tree.members)
@@ -326,7 +291,7 @@ private:
                                        edit.members,
                                        edit.operands,
                                        tree.dimensions,
-                                       source_steps(products, tree, slots)
+                                       compiler::detail::source_steps(products, tree, slots)
                                    )
                                  : choose_product(tree, policy_);
             if (!choice.verdict.apply)

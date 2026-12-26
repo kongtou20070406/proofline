@@ -27,6 +27,7 @@ public:
     [[nodiscard]] std::size_t arity() const noexcept;
     [[nodiscard]] std::span<const std::string> names() const noexcept;
     [[nodiscard]] const std::string& source() const noexcept;
+    [[nodiscard]] bool operator==(const Expression&) const;
 
     // Place a symbolic tape into a larger frame or permute its columns.
     // Branch targets and the original expression stay unchanged.

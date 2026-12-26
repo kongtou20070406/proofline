@@ -63,7 +63,12 @@ def test_static_packed_tiles_follow_only_selected_row_changes(tmp_path: Path) ->
         )
         (launch,) = gate["launches"]
         fixed: bool = cache == rows == "original"
-        assert (launch + ".tile=64x4" in gate["folded"]) == fixed
+        # Prefill has 8*5 rows. The packed product retains its rectangular
+        # N and K panels when M switches between 32 and 16 rows.
+        folded: list[str] = [
+            fact for fact in gate["folded"] if fact.startswith(launch + ".tile=")
+        ]
+        assert folded == ([launch + ".tile=32x4"] if fixed else [])
         targets.extend((str(output / model.name), launch))
 
     # Two blocks and three predictions. A compact cache narrows both
@@ -87,7 +92,7 @@ for path, key, small in zip(sys.argv[2::2], sys.argv[3::2], (0, 4, 4, 3), strict
     assert torch.equal(deployed.generate(tokens, 3), expected)
     counts = scope["_proofline_gpu"].proofline_dispatch_stats()[key]["counts"]
     assert counts.get("triton_interpreter:graph:16x2", 0) == small, counts
-    assert counts["triton_interpreter:graph:64x4"] == 6 - small, counts
+    assert counts["triton_interpreter:graph:32x4"] == 6 - small, counts
 """,
             str(model),
             *targets,

@@ -6,7 +6,9 @@
 #include "proofline/resources/memory_tier.hpp"
 #include "proofline/resources/profile.hpp"
 
+#include <array>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -15,6 +17,19 @@
 namespace proofline::transformation::machine {
 
 enum class Objective { Latency, Memory };
+
+// Arithmetic varies by region. Bandwidth, topology, measured choices and
+// the objective belong to the workload, not to an individual data type.
+inline constexpr std::array<std::string_view, 4>
+    accelerator_formats{"fp32", "fp16", "bf16", "fp64"};
+
+struct Rate {
+    double peak_flops{};
+    std::size_t element_bytes{4};
+    resources::Atom atom{};
+
+    bool operator==(const Rate&) const = default;
+};
 
 // A deployment is a query against the program, never part of symbol identity.
 // Rates are in FLOP/s or bytes/s. Observations describe the region per call;
@@ -49,6 +64,25 @@ struct Target {
     double uncertainty_z{};
     double q_half_bytes{};
     bool eager{false};
+    std::map<std::string, Rate, std::less<>> formats{};
+
+    bool operator==(const Target&) const = default;
+};
+
+// One immutable price book per query. Only hardware rates and calibration
+// project to other formats. Site observations and pins stay on the
+// borrowed primary target used for selection. A missing rate leaves
+// the region open to structural planning with nominal(dtype) storage.
+class FormatTargets {
+public:
+    FormatTargets(const Target* target, std::string_view primary_dtype);
+    [[nodiscard]] const Target* resolve(std::string_view dtype) const;
+
+private:
+    struct Cache;
+    const Target* target_;
+    std::string primary_;
+    std::shared_ptr<const Cache> cache_;
 };
 
 [[nodiscard]] bool uses_ktier(const Target& target) noexcept;
@@ -57,6 +91,9 @@ struct Target {
 
 [[nodiscard]] Target
 from_profile(const resources::ResourceProfile& profile, std::string_view dtype, bool eager = false);
+
+// Logical storage remains known even when the execution rates are open.
+[[nodiscard]] const Target& nominal(std::string_view dtype);
 
 // work counts useful arithmetic. Tile padding, wave occupancy and traffic
 // determine us. Scratch is the peak per-workgroup fast-memory requirement.
@@ -70,12 +107,17 @@ struct Cost {
     // Optional per-step K-tier physical demand and predictive log-std (populated in K-tier mode).
     std::optional<calibration::ProgramDemand> demand;
     double log_sigma{};
+    bool operator==(const Cost&) const = default;
 };
 
 [[nodiscard]] Cost estimate(const Target& target, Cost demand);
 [[nodiscard]] Cost sequence(Cost first, const Cost& next);
 [[nodiscard]] Cost
 gemm(const Target& target, std::size_t m, std::size_t k, std::size_t n, std::size_t batch = 1);
+
+// Availability is a property of the implementation; preference is a
+// property of the query. A forced provider can still use a library.
+enum class Library { None, Available, Preferred };
 
 struct Variant {
     std::string name;
@@ -91,6 +133,26 @@ struct Variant {
     std::optional<calibration::DecisionAction> action;
     std::optional<double> paired_log_sigma;
     std::optional<double> effective_min_gain;
+    // Relative to the reference on this cut only; never a time estimate.
+    std::optional<double> structural_gain;
+    // Eligible single-call implementations outrank untimed replacements
+    // of the very same cut when automatic provider selection is requested.
+    Library library{};
+    // A published implementation can have an established site-specific
+    // name while its strategy is addressed independently of the frontend.
+    std::string physical_name{};
+
+    [[nodiscard]] bool
+    prefers_library() const {
+        return library == Library::Preferred;
+    }
+
+    void
+    set_library(bool single_call, bool automatic) {
+        library = !single_call ? Library::None
+                  : automatic  ? Library::Preferred
+                               : Library::Available;
+    }
 };
 
 struct Decision {
@@ -104,6 +166,11 @@ struct Decision {
     std::optional<double> effective_min_gain;
 };
 
+// All local and joint latency decisions apply the same calibrated margin.
+// Paired device observations bypass model uncertainty.
+[[nodiscard]] double
+required_gain(const Target&, const Variant& reference, const Variant& replacement);
+
 [[nodiscard]] inline std::optional<double>
 peak(const Variant& variant) {
     return variant.measured_peak_bytes ? variant.measured_peak_bytes : variant.cost.peak_bytes;
@@ -111,6 +178,7 @@ peak(const Variant& variant) {
 
 // The first variant is the reference. Keep paired measurements in their
 // own comparison domain rather than comparing wall time to a roofline.
+[[nodiscard]] bool has_paired_times(std::span<const Variant>);
 [[nodiscard]] Decision choose(
     const Target& target,
     std::string site,

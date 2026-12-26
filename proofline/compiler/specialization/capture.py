@@ -142,7 +142,8 @@ def _imports(module: ast.Module, fn: ast.FunctionDef) -> dict[str, str]:
                     ):
                         imports[key] = f"{stmt.module}.{entry.name}"
         elif isinstance(
-            stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, *_COMPOUND_STMTS)
+            stmt,
+            (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, *_COMPOUND_STMTS),
         ):
             if _collect_tainted(stmt, tainted):
                 star_tainted = True
@@ -296,7 +297,7 @@ class _Capture(ast.NodeVisitor):
         """Publish contiguous broadcast candidates, never a concrete invocation shape."""
         if kernel.family == "gemm" or len(kernel.inputs) < 2:
             return kernel
-        operands: tuple[str, ...] = kernel.inputs[:-1] if kernel.bias else kernel.inputs
+        operands: tuple[str, ...] = kernel.data_inputs
         # The first argument owns the result layout. A leading learned
         # parameter, e.g. self.scale * h, is a repeated operand instead.
         base: int = next(
@@ -345,13 +346,7 @@ class _Capture(ast.NodeVisitor):
         original: str = self.source[start:end]
         if "#" in original:
             return False
-        peers: tuple[str, ...] = (
-            kernel.inputs[:1]
-            if kernel.family == "gemm"
-            else kernel.inputs[:-1]
-            if kernel.bias
-            else kernel.inputs
-        )
+        peers: tuple[str, ...] = kernel.data_inputs
         hint: tuple[int, ...] = next(
             (self.branch_shapes[n] for n in peers if n in self.branch_shapes), ()
         )

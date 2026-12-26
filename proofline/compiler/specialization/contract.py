@@ -31,13 +31,22 @@ class Kernel:
     product (including optional bias), not the raw left operand.
     """
 
-    family: Literal["pointwise", "softmax", "rmsnorm", "gemm"]
+    family: Literal["pointwise", "softmax", "rmsnorm", "gemm", "layernorm"]
     inputs: tuple[str, ...]
     program: tuple[Instruction, ...]
     epsilon: float | None = None
     transpose_b: bool = False
     bias: bool = False
     broadcast_inputs: tuple[int, ...] = ()
+    normalized_shape: tuple[int, ...] = ()
+    weight: bool = False
+
+    @property
+    def data_inputs(self) -> tuple[str, ...]:
+        """Pointwise data precedes optional normalization scale and shift."""
+        if self.family == "gemm":
+            return self.inputs[:1]
+        return self.inputs[: len(self.inputs) - int(self.bias) - int(self.weight)]
 
     def native(self) -> emission.KernelProgram:
         return emission.KernelProgram(
@@ -48,6 +57,8 @@ class Kernel:
             self.transpose_b,
             self.bias,
             self.broadcast_inputs,
+            self.normalized_shape,
+            self.weight,
         )
 
 

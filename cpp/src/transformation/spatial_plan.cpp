@@ -1,4 +1,4 @@
-#include "spatial.hpp"
+#include "proofline/transformation/spatial.hpp"
 
 #include <algorithm>
 #include <set>

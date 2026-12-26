@@ -2,14 +2,18 @@
 
 #include "decode_graph.hpp"
 #include "demand_rows.hpp"
-#include "deployment_extent.hpp"
+#include "invocation_price.hpp"
+#include "machine_extent.hpp"
 #include "machine_tiles.hpp"
 #include "proofline/graph.hpp"
+#include "proofline/semantics/projection.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <ranges>
 #include <unordered_set>
 
 namespace proofline::transformation::deploy::decoding {
@@ -27,7 +31,7 @@ window_size(const FunctionFacts& root, const std::string& window) {
     if (window.empty())
         return unbounded;
     const auto resolve = [&](std::string_view name) {
-        return extent(semantics::workload::substitute(name, root.bindings));
+        return machine::extent(semantics::workload::substitute(name, root.bindings));
     };
     if (const Size direct = resolve(window))
         return direct;
@@ -46,7 +50,7 @@ window_size(const FunctionFacts& root, const std::string& window) {
 }
 
 Size
-visits(const Context& context, const Function& fn) {
+visits(const Analysis& context, const Function& fn) {
     Size result = 0;
     for (const Invocation& edge : context.invocations(fn.symbol)) {
         if (!edge.exact || result > unbounded - edge.count)
@@ -79,86 +83,69 @@ Size
 axis(const Term* term, Size index) {
     if (!term || !term->type.shape || index >= term->type.shape->size())
         return 0;
-    return extent((*term->type.shape)[index]);
+    return machine::extent((*term->type.shape)[index]);
 }
 
-// A paired rotary helper often returns a tuple built by stacking real
-// and imaginary parts. Recover its projected lane for pricing when
-// linkage preserves the tuple but lacks a shape for the unpacked value.
-const Term*
-lane(const Function& fn, const Term* value) {
-    if (!value || value->op != "getitem" || value->inputs.empty() || axis(value, 3))
-        return value;
-    const auto index = tail::attribute(*value, "index");
-    const auto* pair = tail::get(fn, value->inputs.front());
-    if (!pair || pair->op != "call" || pair->inputs.size() < 2 || (index != "0" && index != "1"))
-        return value;
-    return tail::get(fn, pair->inputs[index == "1"]);
+// A rotation preserves its input geometry even when the helper returns an
+// untyped tuple. Its correspondence was established by the shared matcher.
+std::array<Size, 4>
+shape_of(const Function& fn, const Lane& lane) {
+    const Term* value = tail::get(fn, lane.raw);
+    const Term* projected = tail::get(fn, lane.projection);
+    std::array<Size, 4> shape{};
+    for (Size i = 0; i < shape.size(); ++i) {
+        shape[i] = axis(value, i);
+        if (!shape[i])
+            shape[i] = axis(projected, i);
+    }
+    return shape;
 }
 
-// The decoder's repeated block owns the output and FFN projections as
-// well as Q/K/V. The vocabulary projection consumes one row in either
-// implementation and belongs to the generation caller, outside this cut.
+// A container, a functional call and a direct module may all expose the same
+// projection. Charge those computational steps exactly once per invocation;
+// their state reads carry the physical orientation of the weight.
 bool
-projections(const Context& context, const Function& attention, Geometry& geometry) {
+projections(const Analysis& analysis, const Function& attention, Geometry& geometry) {
     std::unordered_set<std::string_view> active{attention.symbol};
-    for (const Invocation& visit : context.invocations(attention.symbol))
-        if (visit.edge->caller != context.linked.roots.front())
-            active.emplace(visit.edge->caller);
-    const auto& functions = context.linked.program.functions;
-    for (Size i = functions.size(); i-- > 0;) {
-        const Function& fn = functions[i];
+    for (const Invocation& edge : analysis.invocations(attention.symbol))
+        if (edge.edge->caller != analysis.linked.roots.front())
+            active.emplace(edge.edge->caller);
+    for (const Function& fn : analysis.linked.program.functions | std::views::reverse) {
         if (!active.contains(fn.symbol))
             continue;
-        const Size count = visits(context, fn);
-        if (!count)
+        const Size count = visits(analysis, fn);
+        const auto* tensor = analysis.tensor_function(fn.symbol);
+        if (!count || !tensor)
             return false;
-        const auto& facts = context.linked.functions[i];
-        for (const Term& term : fn.terms) {
-            if (term.block || term.inputs.empty())
+        semantics::Definitions defs;
+        for (const auto& block : tensor->compute_blocks()) {
+            if (block.scope)
                 continue;
-            if (term.op == "call_module" || term.op == "call" || term.op == "call_method")
-                active.emplace(term.target);
-            // Gate inputs and the pointwise result coexist until the join.
-            if (fn.symbol != attention.symbol && term.op == "mul")
-                geometry.peak_width = std::max(geometry.peak_width, 3. * axis(&term, 2));
-            const auto member = tail::attribute(term, "member");
-            if (const auto slots = facts.slots.find(term.id); slots != facts.slots.end()) {
-                for (Size index = 0; index < slots->second.size(); ++index) {
-                    const auto name = std::string(member) + "[" + std::to_string(index) + "]";
-                    const auto* layer = context.member(fn.owner, name);
-                    if (!layer || layer->target != "torch.nn.Linear")
-                        continue;
-                    const auto slot = facts.members.find(name + ".weight");
-                    if (slot == facts.members.end()
-                        || !slot->second.shape
-                        || slot->second.shape->size() != 2)
-                        return false;
-                    const Size input = extent(slot->second.shape->back());
-                    const Size output = extent(slot->second.shape->front());
-                    if (!input || !output)
-                        return false;
-                    geometry.linear(input, output, count);
+            for (const auto& instruction : block.instructions) {
+                const Term& term = instruction.term;
+                defs.emplace(term.id, &term);
+                if (term.op == "call_module" || term.op == "call" || term.op == "call_method")
+                    active.emplace(term.target);
+                // Gate branches coexist until their pointwise join.
+                if (fn.symbol != attention.symbol && term.op == "mul")
+                    geometry.peak_width = std::max(geometry.peak_width, 3. * axis(&term, 2));
+                const auto map = semantics::projection(term, tensor->computation, defs);
+                if (!map)
+                    continue;
+                const auto source = defs.find(map->input);
+                Size input = source == defs.end() ? 0 : axis(source->second, 2);
+                Size output = axis(&term, 2);
+                const auto weight = defs.find(map->weight);
+                if (weight != defs.end()) {
+                    if (!input)
+                        input = axis(weight->second, map->transpose ? 0 : 1);
+                    if (!output)
+                        output = axis(weight->second, map->transpose ? 1 : 0);
                 }
+                if (!input || !output)
+                    return false;
+                geometry.linear(input, output, count);
             }
-            if (term.target != "torch.nn.Linear.forward" && term.op != "linear")
-                continue;
-            Size input = axis(tail::get(fn, term.inputs.front()), 2);
-            Size output = axis(&term, 2);
-            // A flatten after SDPA may still have a symbolic inferred
-            // dimension. Its receiving weight has [out_features,in_features].
-            const auto weight = facts.members.find(std::string(member) + ".weight");
-            if (weight != facts.members.end()
-                && weight->second.shape
-                && weight->second.shape->size() == 2) {
-                if (!input)
-                    input = extent(weight->second.shape->back());
-                if (!output)
-                    output = extent(weight->second.shape->front());
-            }
-            if (!input || !output)
-                return false;
-            geometry.linear(input, output, count);
         }
     }
     return true;
@@ -166,10 +153,7 @@ projections(const Context& context, const Function& attention, Geometry& geometr
 
 Cost
 repeated(Cost op, Size calls) {
-    op.work *= calls;
-    op.bytes *= calls;
-    op.launches *= calls;
-    op.us *= calls;
+    machine::scale_execution(op, calls);
     return op;
 }
 
@@ -296,7 +280,7 @@ private:
         for (const auto& [dims, count] : shape_.projections) {
             const auto [in, width] = dims;
             const Cost projection = machine::gemm(target_, tiles_, rows, in, width);
-            result = machine::sequence(result, repeated(projection, count));
+            result = machine::sequence(std::move(result), repeated(projection, count));
         }
         return result;
     }
@@ -305,41 +289,23 @@ private:
 } // namespace
 
 std::optional<CostPair>
-price(
-    const Context& context,
-    const Function& attention,
-    const Term& sdpa,
-    Id raw_key,
-    Id raw_value,
-    const std::string& window,
-    bool grouped
-) {
+price(const Analysis& context, const Request& request) {
     const auto& link = context.linked;
+    const auto& attention = request.attention;
     if (link.roots.size() != 1 || !context.settings.decode_steps)
         return {};
     const Size steps = *context.settings.decode_steps;
     if (steps < 2)
         return {};
-    const auto where =
-        std::ranges::find(link.program.functions, attention.symbol, &Function::symbol);
-    if (where == link.program.functions.end())
+    const auto* where = context.linked_function(attention.symbol);
+    const auto* decoder = context.linked_function(link.roots.front());
+    if (!where || !decoder)
         return {};
-    const Term* query = tail::option(*where, sdpa, 0, "query");
-    const bool swapped = query && query->op == "transpose" && !query->inputs.empty();
-    if (swapped)
-        query = lane(*where, tail::get(*where, query->inputs.front()));
-    const Term* key = lane(*where, tail::get(*where, raw_key));
-    const Term* value = lane(*where, tail::get(*where, raw_value));
-    Geometry s{
-        axis(query, 0),
-        axis(query, swapped ? 1 : 2),
-        axis(query, swapped ? 2 : 1),
-        axis(key, 2),
-        axis(key, 3),
-        axis(value, 3),
-        visits(context, *where)
-    };
-    const Size limit = window_size(link.functions.back(), window);
+    const auto query = shape_of(*where, attention.query);
+    const auto key = shape_of(*where, attention.key);
+    const auto value = shape_of(*where, attention.value);
+    Geometry s{query[0], query[1], query[2], key[2], key[3], value[3], visits(context, *where)};
+    const Size limit = window_size(context.facts_for(*decoder), request.generation.window);
     if (!s.batch
         || !s.prompt
         || !s.heads
@@ -349,10 +315,10 @@ price(
         || !s.layers
         || !limit
         || s.heads % s.groups
-        || axis(query, 3) != s.key
-        || axis(value, 2) != s.groups
-        || axis(key, 1) != s.prompt
-        || axis(value, 1) != s.prompt
+        || query[3] != s.key
+        || value[2] != s.groups
+        || key[1] != s.prompt
+        || value[1] != s.prompt
         || !projections(context, *where, s))
         return {};
     s.prompt = std::min(s.prompt, limit);
@@ -366,7 +332,10 @@ price(
         operation.us = std::max(operation.us, target.host_launch_us * launches);
         return operation;
     };
-    const auto eager = [&](Cost operation) { return submit(operation, operation.launches); };
+    const auto eager = [&](Cost operation) {
+        const auto launches = operation.launches;
+        return submit(std::move(operation), launches);
+    };
     CostPair costs;
     if (!growth) {
         costs.original =
@@ -386,14 +355,16 @@ price(
     for (Size i = 1; i <= growth; ++i) {
         const Size length = s.prompt + i;
         costs.original = machine::sequence(
-            costs.original,
+            std::move(costs.original),
             eager(estimate.forward(length, length, Path::Recompute))
         );
-        costs.cached =
-            machine::sequence(costs.cached, eager(estimate.forward(1, length, Path::Compact)));
+        costs.cached = machine::sequence(
+            std::move(costs.cached),
+            eager(estimate.forward(1, length, Path::Compact))
+        );
     }
 
-    if (growth >= graph_min_growth) {
+    if (context.settings.allows_cuda_graphs() && growth >= graph_min_growth) {
         // Zero-fill future slots before full-capacity masked graph replay.
         // Capture runs once inside this request, not once per graph launch.
         const double bias = std::ceil(double(capacity) / 8.) * 8. * target.element_bytes;
@@ -401,7 +372,7 @@ price(
         // one growing live length per batch row on device. The shape
         // query assumes CUDA flash support for the requested half type.
         const auto& dtype = context.settings.dtype;
-        const bool half = dtype == "fp16" || dtype == "bf16";
+        const bool half = attention.grouped && (dtype == "fp16" || dtype == "bf16");
         const double offsets = half ? (3. * s.batch + 2.) * sizeof(std::int32_t) : 0.;
         const double state = bias + (double(s.batch) + 1.) * sizeof(std::int64_t) + offsets;
         const Cost initialize = machine::estimate(
@@ -413,10 +384,11 @@ price(
         Cost graph = eager(machine::sequence(prefill, initialize));
         graph.retained_bytes = store + state;
         *graph.peak_bytes += graph.retained_bytes;
-        Cost step = estimate.forward(1, capacity, grouped ? Path::GroupedGraph : Path::Graph);
+        Cost step =
+            estimate.forward(1, capacity, attention.grouped ? Path::GroupedGraph : Path::Graph);
         if (half)
             step = machine::sequence(
-                step,
+                std::move(step),
                 machine::estimate(
                     target,
                     {.work = double(s.batch),
@@ -425,23 +397,23 @@ price(
                      .peak_bytes = 0.}
                 )
             );
-        graph = machine::sequence(graph, eager(step));
+        graph = machine::sequence(std::move(graph), eager(step));
         // Graph output storage is static. A replay publishes a fresh
         // result to the sampling loop so it can retain earlier logits.
         double logits = 0.;
-        for (const auto& term : link.program.functions.back().terms)
-            if ((term.target == "torch.nn.Linear.forward" || term.op == "linear")
-                && axis(&term, 1) == 1)
-                logits = double(s.batch) * axis(&term, 2) * target.element_bytes;
+        if (decoder->outputs.size() == 1) {
+            const Term* scores = tail::get(*decoder, decoder->outputs.front());
+            logits = double(s.batch) * axis(scores, 2) * target.element_bytes;
+        }
         const auto publish =
             machine::estimate(target, {.bytes = 2. * logits, .launches = 1, .peak_bytes = logits});
         graph = machine::sequence(
-            graph,
-            repeated(submit(machine::sequence(step, publish), 3), growth - 1)
+            std::move(graph),
+            repeated(submit(machine::sequence(std::move(step), publish), 3), growth - 1)
         );
         costs.calibrated_graph = target.graph_capture_us.has_value() && target.host_launch_us > 0;
         graph.us += target.graph_capture_us.value_or(0.);
-        costs.graph = graph;
+        costs.graph = std::move(graph);
     }
     // Sliding the input window invalidates all previous causal states.
     // The exporter releases them before returning to the original path.
@@ -450,7 +422,7 @@ price(
             repeated(eager(estimate.forward(capacity, capacity, Path::Recompute)), tail);
         const auto finish = [&](Cost& cost) {
             const double peak = std::max(*cost.peak_bytes, *rest.peak_bytes);
-            cost = machine::sequence(cost, rest);
+            cost = machine::sequence(std::move(cost), rest);
             cost.peak_bytes = peak;
         };
         finish(costs.original);

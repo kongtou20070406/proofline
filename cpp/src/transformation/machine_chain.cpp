@@ -115,18 +115,10 @@ volume(Dimensions shape) {
     return count;
 }
 
+template <typename Prefix>
 bool
-broadcast(
-    Geometry& shape,
-    std::vector<Dimension>& dims,
-    const semantics::Region& region,
-    std::span<const semantics::Id> operands
-) {
-    const auto prefix = [&](Index operand) {
-        const auto& axes = *region.at(operands[operand]).shape;
-        return std::span(axes).first(axes.size() - 2);
-    };
-    const Index n = operands.size();
+broadcast(Geometry& shape, std::vector<Dimension>& dims, const Prefix& prefix) {
+    const Index n = dims.size() - 1;
     const auto first = prefix(0);
     bool shared = true, uniform = true;
     for (Index i = 1; i < n; ++i) {
@@ -379,19 +371,20 @@ plan_chain(
     return select_chain(target, std::move(site), {dimensions, batch}, original_steps, work_optimum);
 }
 
+namespace {
+template <typename Prefix>
 rewrites::ProductChoice
-price_source_chain(
+price_products(
     const rewrites::ProductStudy& study,
     const rewrites::RewritePolicy& policy,
-    const semantics::Region& region,
     std::span<const semantics::Id> members,
-    std::span<const semantics::Id> operands,
     Dimensions dimensions,
-    std::span<const Edge> original
+    std::span<const Edge> original,
+    const Prefix& prefix
 ) {
     std::vector<Dimension> dims(dimensions.begin(), dimensions.end());
     Geometry shape{dims};
-    if (!broadcast(shape, dims, region, operands))
+    if (!broadcast(shape, dims, prefix))
         return {{false, "incompatible batch extents"}};
     const auto work = [&](Dimension m, Dimension k, Dimension n, Dimension batch) {
         return compiler::detail::multiply_work(policy.contraction, m, k, n, batch);
@@ -443,6 +436,46 @@ price_source_chain(
         study.decisions.push_back(std::move(priced.decision));
     }
     return choice;
+}
+} // namespace
+
+rewrites::ProductChoice
+price_source_chain(
+    const rewrites::ProductStudy& study,
+    const rewrites::RewritePolicy& policy,
+    const semantics::Region& region,
+    std::span<const semantics::Id> members,
+    std::span<const semantics::Id> operands,
+    Dimensions dimensions,
+    std::span<const Edge> original
+) {
+    return price_products(study, policy, members, dimensions, original, [&](Index operand) {
+        const auto& axes = *region.at(operands[operand]).shape;
+        return std::span(axes).first(axes.size() - 2);
+    });
+}
+
+rewrites::ProductChoice
+price_linked_chain(
+    const rewrites::ProductStudy& study,
+    const rewrites::RewritePolicy& policy,
+    const products::Tree& tree,
+    const products::ShapeKey& shapes
+) {
+    std::vector<Dimension> dims;
+    dims.reserve(shapes.size() + 1);
+    for (const auto& shape : shapes) {
+        const auto rows = shape[shape.size() - 2];
+        if (dims.empty())
+            dims.push_back(rows);
+        else if (dims.back() != rows)
+            return {{false, "incompatible contraction dimensions"}};
+        dims.push_back(shape.back());
+    }
+    return price_products(study, policy, tree.members, dims, tree.original, [&](Index operand) {
+        const auto& axes = shapes[operand];
+        return std::span(axes).first(axes.size() - 2);
+    });
 }
 
 } // namespace proofline::transformation::machine

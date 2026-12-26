@@ -1,5 +1,6 @@
 #include "application/source_report.hpp"
 #include "application/source_exchange.hpp"
+#include "application/source_physical.hpp"
 
 #include <pybind11/stl.h>
 
@@ -15,18 +16,22 @@ namespace machine = transformation::machine;
 namespace fusion = transformation::graph_fusion;
 namespace deploy = transformation::deploy;
 
-namespace {
-
-constexpr auto schema = "proofline.source.v1";
-
 py::object
-location(const std::vector<SourceMap>& files, SourceSpan span) {
+Locations::operator()(SourceSpan span) const {
     if (!span.known())
         return py::none();
-    const SourceMap& file = files.at(span.file);
+    if (const auto it = rows_.find(span); it != rows_.end()) {
+        // Literal strings and integers are immutable. The mapping itself
+        // belongs to its caller, including in an editable saved image.
+        PyObject* copy = PyDict_Copy(it->second.ptr());
+        if (!copy)
+            throw py::error_already_set();
+        return py::reinterpret_steal<py::object>(copy);
+    }
+    const SourceMap& file = files_.at(span.file);
     const auto [line, column] = file.position(span.begin);
     const auto [end_line, end_column] = file.position(span.end);
-    return record(
+    py::dict row = record(
         "file"_a = span.file,
         "path"_a = file.path,
         "begin"_a = span.begin,
@@ -36,7 +41,13 @@ location(const std::vector<SourceMap>& files, SourceSpan span) {
         "end_line"_a = end_line,
         "end_column"_a = end_column
     );
+    rows_.emplace(span, row);
+    return row;
 }
+
+namespace {
+
+constexpr auto schema = "proofline.source.v1";
 
 SourceSpan
 span(py::handle value) {
@@ -97,8 +108,8 @@ refinements(const Refinements& projection) {
 py::dict
 linkage(const Linkage& linked, const Locations& loc) {
     py::list calls, functions;
-    for (const CallEdge& edge : linked.calls)
-        calls.append(record(
+    for (const CallEdge& edge : linked.calls) {
+        py::dict call = record(
             "caller"_a = edge.caller,
             "site"_a = edge.site,
             "target"_a = edge.target,
@@ -109,7 +120,15 @@ linkage(const Linkage& linked, const Locations& loc) {
             "inputs"_a = inputs(edge.inputs),
             "bindings"_a = edge.bindings,
             "members"_a = inputs(edge.members)
-        ));
+        );
+        if (edge.origin) {
+            call["origin"] = *edge.origin;
+            call["ordinal"] = edge.ordinal;
+        }
+        if (edge.possible)
+            call["possible"] = true;
+        calls.append(std::move(call));
+    }
     for (const FunctionFacts& fn : linked.functions) {
         py::list facts;
         py::list slots;
@@ -234,6 +253,8 @@ decision_action_name(calibration::DecisionAction action) {
     return "reject";
 }
 
+} // namespace
+
 py::dict
 cost(const machine::Cost& value) {
     py::dict row = record(
@@ -260,6 +281,8 @@ decision(const machine::Decision& value) {
         py::dict row = record(
             "name"_a = variant.name,
             "legal"_a = variant.legal,
+            "library_call"_a = variant.library != machine::Library::None,
+            "library_preferred"_a = variant.prefers_library(),
             "reason"_a = variant.reason,
             "score_us"_a = variant.score_us,
             "measured_us"_a = variant.measured_us,
@@ -268,6 +291,10 @@ decision(const machine::Decision& value) {
             "pareto"_a = variant.pareto,
             "feasible"_a = variant.feasible
         );
+        if (variant.structural_gain)
+            row["structural_gain"] = *variant.structural_gain;
+        if (!variant.physical_name.empty())
+            row["physical_name"] = variant.physical_name;
         if (variant.action)
             row["action"] = decision_action_name(*variant.action);
         if (variant.paired_log_sigma)
@@ -297,6 +324,7 @@ decision(const machine::Decision& value) {
     py::dict out = record(
         "site"_a = value.site,
         "selected"_a = selected.name,
+        "library_call"_a = selected.library != machine::Library::None,
         "peak_saving_bytes"_a = saved_bytes,
         "latency_saving_us"_a = saved_time,
         "alternatives"_a = choices,
@@ -312,29 +340,40 @@ decision(const machine::Decision& value) {
     return out;
 }
 
+namespace {
+
 py::dict
-machine_target(const app::Request& request, const machine::Target* local = nullptr) {
+machine_target(
+    const app::Request& request,
+    const deploy::Settings& settings,
+    const machine::Target* local = nullptr
+) {
     py::dict row = record(
         "gpu"_a = request.gpu,
-        "vendor"_a = request.settings.vendor,
-        "dtype"_a = request.settings.dtype
+        "vendor"_a = settings.vendor,
+        "dtype"_a = settings.dtype,
+        "explicit_dtype"_a = settings.explicit_dtype,
+        "placement"_a = name(settings.placement),
+        "device_policy"_a = name(settings.device_policy()),
+        "allows_library_regions"_a = settings.allows_library_regions(),
+        "allows_device_kernels"_a = settings.allows_device_kernels()
     );
     const auto* target = local ? local : request.target ? &*request.target : nullptr;
     row["objective"] =
         target && target->objective == machine::Objective::Memory ? "memory" : "latency";
     row["memory_budget"] = target ? target->memory_budget : std::nullopt;
-    if (request.settings.training) {
-        row["checkpoint_early_stop"] = request.settings.checkpoint_early_stop;
-        row["checkpoint_us"] = request.settings.checkpoint_us;
+    if (settings.training) {
+        row["checkpoint_early_stop"] = settings.checkpoint_early_stop;
+        row["checkpoint_us"] = settings.checkpoint_us;
     }
-    if (request.settings.inference)
-        row["decode_steps"] = request.settings.decode_steps;
+    if (settings.inference)
+        row["decode_steps"] = settings.decode_steps;
     if (target) {
         const auto& t = *target;
         row["peak_flops"] = t.peak_flops;
         row["bandwidth"] = t.bandwidth;
         row["launch_us"] = t.launch_us;
-        if (request.settings.decode_steps > 1 || t.host_launch_us || t.graph_capture_us) {
+        if (settings.decode_steps > 1 || t.host_launch_us || t.graph_capture_us) {
             row["host_launch_us"] = t.host_launch_us;
             row["graph_capture_us"] = t.graph_capture_us;
         }
@@ -350,8 +389,7 @@ machine_target(const app::Request& request, const machine::Target* local = nullp
         row["minimum_gain"] = t.minimum_gain;
         if (machine::uses_ktier(t)) {
             row["cost_model"] = "ktier";
-            row["cache_regime"] =
-                t.cache_regime == resources::CacheRegime::Cold ? "cold" : "warm";
+            row["cache_regime"] = t.cache_regime == resources::CacheRegime::Cold ? "cold" : "warm";
             if (t.q_half_bytes > 0.)
                 row["q_half_bytes"] = t.q_half_bytes;
             if (t.triton_wrapper_us > 0.)
@@ -369,14 +407,18 @@ machine_target(const app::Request& request, const machine::Target* local = nullp
 }
 
 py::dict
-program_choice(const app::ProgramChoice& choice, const app::Request& request) {
+program_choice(
+    const app::ProgramChoice& choice,
+    const app::Request& request,
+    const deploy::Settings& settings
+) {
     const auto& selected = choice.decision.variants.at(choice.decision.selected);
     py::dict row = decision(choice.decision);
     row["scope"] = "program";
     row["peak_bytes"] = machine::peak(selected);
     row["score_us"] = selected.score_us;
     row["feasible"] = selected.feasible;
-    row["target"] = machine_target(request);
+    row["target"] = machine_target(request, settings);
     auto options = row["alternatives"].cast<py::list>();
     for (std::size_t i = 0; i < choice.decision.variants.size(); ++i) {
         const auto& recipe = request.programs.at(choice.decision.variants[i].name);
@@ -401,6 +443,9 @@ deployment(const app::Study& result, const Locations& loc, const app::Request& r
         row["rule"] = selection.rule;
         row["location"] = loc(selection.anchor);
         row["origins"] = selection.origins;
+        row["choice_ids"] = selection.choice_ids;
+        if (selection.paired_saving_us && row["latency_saving_us"].is_none())
+            row["latency_saving_us"] = *selection.paired_saving_us;
         row["calls"] = selection.calls;
         row["reason"] = selection.reason;
         if (selection.retention != deploy::Retention::None)
@@ -478,7 +523,10 @@ deployment(const app::Study& result, const Locations& loc, const app::Request& r
             "inputs"_a = region.inputs,
             "launches"_a = region.launches,
             "kernels"_a = region.kernels,
-            "folded"_a = region.folded
+            "providers"_a = region.providers,
+            "folded"_a = region.folded,
+            "choice_ids"_a = region.choice_ids,
+            "performed"_a = region.performed
         ));
     py::list replay_costs;
     for (const auto& cost : plan.replay_costs)
@@ -499,56 +547,19 @@ deployment(const app::Study& result, const Locations& loc, const app::Request& r
         "replay_entries"_a = plan.replay_entries,
         "replay_costs"_a = replay_costs,
         "device_regions"_a = regions,
+        "placements"_a = placements(plan.placements),
         "inference"_a = request.settings.inference,
         "frozen"_a = request.settings.frozen,
         "training"_a = request.settings.training,
-        "target"_a = machine_target(request, local),
+        "target"_a = machine_target(request, result.settings, local),
         "memory"_a = memory,
         "decisions"_a = decisions,
         "changes"_a = changes,
         "companions"_a = companions
     );
     if (result.program_choice)
-        deployed["program"] = program_choice(*result.program_choice, request);
+        deployed["program"] = program_choice(*result.program_choice, request, result.settings);
     return deployed;
-}
-
-py::list
-gpu_choices(const std::vector<fusion::Choice>& plans) {
-    py::list choices;
-    for (const auto& plan : plans) {
-        py::list alternatives;
-        for (const auto& variant : plan.alternatives) {
-            py::list launches;
-            for (const auto& op : variant.launches) {
-                launches.append(record(
-                    "root"_a = op.root,
-                    "members"_a = op.kernel.members,
-                    "inputs"_a = op.kernel.inputs,
-                    "tile_prelude"_a = op.prelude.has_value()
-                ));
-            }
-            py::dict row = record(
-                "name"_a = name(variant.strategy),
-                "launches"_a = launches,
-                "library"_a = variant.library
-            );
-            if (variant.cost)
-                row["cost"] = cost(*variant.cost);
-            alternatives.append(std::move(row));
-        }
-        py::dict row = record(
-            "root"_a = plan.root,
-            "members"_a = plan.members,
-            "alternatives"_a = alternatives
-        );
-        if (plan.original)
-            row["original"] = cost(*plan.original);
-        if (plan.decision)
-            row["decision"] = decision(*plan.decision);
-        choices.append(std::move(row));
-    }
-    return choices;
 }
 
 py::dict
@@ -584,9 +595,18 @@ optimization(const app::Study& result, const Locations& loc, const app::Request&
                 "results"_a = site.results,
                 "requirements"_a = site.requirements
             ));
+        py::dict computation = computations(fn.computation);
+        if (!fn.expanded.empty()) {
+            py::list expanded;
+            for (const ssa::Block& body : fn.expanded)
+                expanded.append(execution_block(body, loc));
+            computation["blocks"] = std::move(expanded);
+        }
         functions.append(record(
             "symbol"_a = fn.symbol,
             "scopes"_a = scopes,
+            "computation"_a = computation,
+            "patterns"_a = standard_patterns(fn.patterns),
             "blocks"_a = blocks,
             "outputs"_a = fn.outputs,
             "edits"_a = edits,
@@ -601,8 +621,15 @@ optimization(const app::Study& result, const Locations& loc, const app::Request&
     return record(
         "semantics"_a = contract,
         "functions"_a = functions,
+        "product_choices"_a = product_plans(result.plans.products),
+        "weight_choices"_a = weight_choices(result.plans.weights),
+        "row_choices"_a = row_choices(result.plans.demand),
+        "decode_choices"_a = decode_choices(result.plans.decode),
+        "spatial_choices"_a = spatial_choices(result.plans.spatial),
+        "training_choices"_a = training_choices(result.plans.training),
         "target"_a = machine_target(
             request,
+            result.settings,
             result.program_choice ? &result.program_choice->replay : nullptr
         )
     );
@@ -652,8 +679,9 @@ read_image(const py::dict& document) {
 
 py::dict
 report(const app::Study& result, const std::string& stage, const app::Request& request) {
+    const ReportKeys keys;
     const app::Image& image = result.image;
-    const Locations loc = [&](SourceSpan value) { return location(image.files, value); };
+    const Locations loc(image.files);
     py::list files, classes, diagnostics;
     for (const SourceMap& file : image.files)
         files.append(record(
@@ -702,7 +730,7 @@ report(const app::Study& result, const std::string& stage, const app::Request& r
         output["deployment"] = deployment(result, loc, request);
     else if (result.program_choice)
         output["optimization"].cast<py::dict>()["program"] =
-            program_choice(*result.program_choice, request);
+            program_choice(*result.program_choice, request, result.settings);
     return output;
 }
 
@@ -803,6 +831,17 @@ render(const app::Study& result, const app::Request& request, bool diagnostics) 
                 out << cls.source << "\n\n";
         }
     } else if (result.optimized) {
+        if (diagnostics)
+            out
+                << "workload: "
+                << name(result.settings.placement)
+                << ", "
+                << result.settings.dtype
+                << "; device policy: "
+                << name(result.settings.device_policy())
+                << "; numerics: "
+                << fusion::contract(request.policy.numerics)
+                << '\n';
         if (result.program_choice) {
             const auto& choice = result.program_choice->decision;
             const auto& selected = choice.variants.at(choice.selected);
@@ -868,17 +907,35 @@ render(const app::Study& result, const app::Request& request, bool diagnostics) 
                     out << ")\n";
                 }
             }
+            if (diagnostics) {
+                for (const auto& [id, call] : fn.computation.calls) {
+                    out << "  compute %" << id << " [" << call.member << "]:";
+                    for (const Id step : call.steps) {
+                        const auto* op = fn.computation.step(step);
+                        if (!op)
+                            continue;
+                        out << " %" << step << " = " << op->op << "(";
+                        operands(out, op->inputs);
+                        out << ")";
+                    }
+                    out << '\n';
+                }
+            }
             for (const auto& group : result.graph_plans.at(fn.symbol)) {
                 out << "  gpu.region %" << group.root << ":";
                 for (const auto& alternative : group.alternatives) {
-                    out
-                        << ' '
-                        << name(alternative.strategy)
-                        << " ("
-                        << alternative.launches.size()
-                        << " launches";
-                    if (!alternative.library.empty())
-                        out << " + library";
+                    out << ' ' << name(alternative.strategy) << " (";
+                    if (alternative.library_call)
+                        out << "library call";
+                    else if (alternative.launches.empty())
+                        out << "library operations";
+                    else {
+                        out << alternative.launches.size() << " generated launches";
+                        if (!alternative.library.empty())
+                            out << " + library";
+                    }
+                    if (alternative.port_issue && diagnostics)
+                        out << ", " << alternative.port_issue->reason();
                     if (alternative.cost && alternative.cost->us > 0.)
                         out << ", " << alternative.cost->us << "us";
                     if (alternative.cost && alternative.cost->peak_bytes) {
@@ -891,19 +948,40 @@ render(const app::Study& result, const app::Request& request, bool diagnostics) 
                     const auto& local = *group.decision;
                     out << " -> " << local.variants.at(local.selected).name;
                 }
+                if (diagnostics) {
+                    out << "  [" << group.id << "] -> ";
+                    operands(out, group.outputs);
+                }
                 out << '\n';
             }
         }
         if (result.deployment) {
-            if (diagnostics)
+            if (diagnostics) {
+                for (const deploy::DeviceRegion& region : result.deployment->device_regions) {
+                    out << "region " << region.entry << ":";
+                    for (std::size_t i = 0; i < region.providers.size(); ++i)
+                        out << ' ' << region.providers[i] << '(' << region.kernels[i] << ')';
+                    out << '\n';
+                }
+                for (const auto& binding : result.deployment->placements) {
+                    out
+                        << "placement "
+                        << binding.choice_id
+                        << " -> "
+                        << placement_status(binding.state);
+                    if (!binding.reason.empty())
+                        out << ": " << binding.reason;
+                    out << '\n';
+                }
                 out
                     << "source dispatch: "
                     << name(request.settings.dispatch)
                     << ", instrumentation: "
                     << (request.settings.instrument_dispatch ? "on" : "off")
                     << ", CUDA graphs: "
-                    << (request.settings.cuda_graphs ? "auto" : "off")
+                    << (result.settings.allows_cuda_graphs() ? "auto" : "off")
                     << '\n';
+            }
             for (const auto& entry : result.deployment->replay_entries)
                 out << "source CUDA graph replay @" << entry << '\n';
             const auto& storage = result.deployment->storage;

@@ -1,4 +1,5 @@
 #include "refinement_strides.hpp"
+#include "proofline/semantics/computation.hpp"
 #include "refinement_transfer.hpp"
 
 #include <algorithm>
@@ -247,76 +248,6 @@ one_of(std::string_view name, std::initializer_list<std::string_view> names) {
     return std::ranges::find(names, name) != names.end();
 }
 
-std::size_t
-pointwise_arity(std::string_view op) {
-    if (one_of(
-            op,
-            {"add",
-             "sub",
-             "mul",
-             "div",
-             "true_divide",
-             "floor_divide",
-             "mod",
-             "pow",
-             "minimum",
-             "maximum",
-             "eq",
-             "ne",
-             "lt",
-             "le",
-             "gt",
-             "ge",
-             "logical_and",
-             "logical_or"}
-        ))
-        return 2;
-    if (one_of(
-            op,
-            {"abs",
-             "relu",
-             "relu6",
-             "hardswish",
-             "hardsigmoid",
-             "leaky_relu",
-             "gelu",
-             "silu",
-             "mish",
-             "softplus",
-             "sigmoid",
-             "exp",
-             "exp2",
-             "expm1",
-             "tanh",
-             "log",
-             "log1p",
-             "log2",
-             "log10",
-             "rsqrt",
-             "sqrt",
-             "square",
-             "neg",
-             "sin",
-             "cos",
-             "tan",
-             "erf",
-             "reciprocal",
-             "isfinite",
-             "logical_not",
-             "torch.nn.ReLU",
-             "torch.nn.ReLU6",
-             "torch.nn.SiLU",
-             "torch.nn.GELU",
-             "torch.nn.Sigmoid",
-             "torch.nn.Tanh",
-             "torch.nn.LeakyReLU",
-             "torch.nn.Hardswish",
-             "torch.nn.Hardsigmoid"}
-        ))
-        return 1;
-    return 0;
-}
-
 std::optional<Strides>
 pointwise_steps(
     const ValueType& type,
@@ -328,12 +259,19 @@ pointwise_steps(
     const auto target = sizes(type);
     if (!target)
         return {};
-    std::array<Strides, 2> layouts;
+    std::array<Strides, 3> local;
+    std::vector<Strides> wide;
+    if (arity > local.size())
+        wide.resize(arity);
+    auto layouts = wide.empty() ? std::span<Strides>(local) : std::span<Strides>(wide);
+    const auto names = parameter_names(term);
     std::size_t count = 0;
     bool same_shape = true;
     for (std::size_t port = 0; port < arity; ++port) {
-        const auto index =
-            option_slot(inputs.size(), term.attributes, port, port ? "other" : "input");
+        const auto name = port < names.size() ? names[port] : port ? "other" : "input";
+        const auto index = option_slot(inputs.size(), term.attributes, port, name);
+        if (!index && port >= input_prefix(term.op))
+            continue;
         if (!index)
             return {};
         const RefinedType& input = *inputs[*index];
@@ -373,7 +311,9 @@ pointwise_steps(
                 return contiguous(*target, steps);
             }))
             return pack(*target, row_major(target->size()));
-        if (count == 1 || layouts[0] == layouts[1])
+        if (std::ranges::all_of(views.subspan(1), [&](const Strides& layout) {
+                return layout == layouts[0];
+            }))
             return clone_steps(*target, layouts[0]);
     }
     const Order order = iteration_order(*target, views);
@@ -433,8 +373,9 @@ transfer_strides(
         || term.effect == Effect::Write
         || term.attributes.contains("starred"))
         return;
-    const auto& source = *inputs.front();
-    const std::string_view operation = op == "call_module" && member ? member->target : op;
+    const auto& source = *inputs[data_slot(term)];
+    const std::string_view operation =
+        op == "call_module" && member ? module_op(member->target) : std::string_view(op);
     if (one_of(
             operation,
             {"softmax",
@@ -445,14 +386,13 @@ transfer_strides(
              "addmm",
              "baddbmm",
              "linear",
-             "torch.nn.Linear",
-             "torch.nn.Softmax",
-             "torch.nn.LogSoftmax"}
+             "embedding",
+             "layer_norm"}
         )) {
         value.dense_input_strides = dense_strides(value.type);
         return;
     }
-    if (const auto arity = pointwise_arity(operation)) {
+    if (const auto arity = pointwise_inputs(operation)) {
         value.dense_input_strides = pointwise_steps(value.type, term, inputs, operands, arity);
         if (value.type.layout.empty() && std::ranges::any_of(inputs, [](const auto* input) {
                 return input->type.layout == "strided"
@@ -462,11 +402,25 @@ transfer_strides(
         return;
     }
     const bool selection = op == "getitem" && source.tensor != false;
-    const bool identity =
-        op == "detach" || (op == "call_module" && member && member->target == "torch.nn.Identity");
-    const bool reshape = op == "reshape" || op == "flatten" || op == "view";
-    const bool transpose = op == "transpose" || op == "permute" || op == "t";
-    const bool adjust = op == "squeeze" || op == "unsqueeze" || op == "expand";
+    const bool identity = op == "detach" || operation == "identity";
+    const bool reshape = op == "reshape"
+                         || op == "reshape_as"
+                         || op == "flatten"
+                         || op == "view"
+                         || op == "view_as"
+                         || op == "unflatten";
+    const bool transpose = op == "transpose" || op == "permute" || op == "t" || op == "movedim";
+    const bool adjust = op == "squeeze"
+                        || op == "unsqueeze"
+                        || op == "expand"
+                        || op == "expand_as"
+                        || op == "select"
+                        || op == "narrow";
+    const bool reinterpret = op == "view_as_real"
+                             || op == "view_as_complex"
+                             || op == "real"
+                             || op == "imag"
+                             || (op == "view" && one_of(option(term, "name"), {"real", "imag"}));
     const bool cast = op == "to"
                       || op == "type_as"
                       || op == "cpu"
@@ -483,6 +437,7 @@ transfer_strides(
             || transpose
             || adjust
             || reshape
+            || reinterpret
             || ((identity || cast || preserves_extents(op)) && source.type.layout == "strided")))
         value.type.layout = "strided";
     if (selection || !source.dense_input_strides)
@@ -490,6 +445,47 @@ transfer_strides(
     const auto& steps = *source.dense_input_strides;
     if (identity) {
         value.dense_input_strides = steps;
+        return;
+    }
+    if (op == "slice") {
+        if (const auto slice = tensor_slice(term, operands); slice && slice->dim < steps.size()) {
+            if (const auto step = stride_product(steps[slice->dim], slice->step)) {
+                value.dense_input_strides = steps;
+                value.dense_input_strides->at(slice->dim) = *step;
+            }
+        }
+        return;
+    }
+    if (reinterpret) {
+        if (op == "view_as_complex") {
+            if (steps.empty() || steps.back() != 1)
+                return;
+            Strides result(steps.begin(), steps.end() - 1);
+            for (auto& step : result) {
+                if (step % 2)
+                    return;
+                step /= 2;
+            }
+            value.dense_input_strides = std::move(result);
+        } else if (
+            op == "view_as_real"
+            || op == "imag"
+            || option(term, "name") == "imag"
+            || source.type.dtype.starts_with("complex")
+            || terms.at(term.inputs.front())->op == "view_as_complex"
+        ) {
+            Strides result;
+            for (const auto step : steps) {
+                const auto scaled = stride_product(step, 2);
+                if (!scaled)
+                    return;
+                result.push_back(*scaled);
+            }
+            if (op == "view_as_real")
+                result.push_back(1);
+            value.dense_input_strides = std::move(result);
+        } else if (!source.type.dtype.empty())
+            value.dense_input_strides = steps;
         return;
     }
     if (!reshape && !transpose && !adjust && !cast && op != "clone" && op != "contiguous")
@@ -503,24 +499,9 @@ transfer_strides(
         const auto slot = option_slot(operands.size(), term.attributes, position, key);
         return slot && operands[*slot].scalar ? axis(rank, *operands[*slot].scalar) : std::nullopt;
     };
-    if (op == "transpose") {
-        const auto i = dim(1, "dim0", steps.size());
-        const auto j = dim(2, "dim1", steps.size());
-        if (i && j) {
-            out = steps;
-            std::swap((*out)[*i], (*out)[*j]);
-        }
-    } else if (op == "t" || (op == "view" && term.attributes.contains("name"))) {
-        const auto name = op == "t" ? "T" : term.attributes.at("name");
-        if (name == "T")
-            out = Strides(steps.rbegin(), steps.rend());
-        else if (name == "mT" && steps.size() >= 2) {
-            out = steps;
-            std::swap(out->back(), (*out)[steps.size() - 2]);
-        }
-    } else if (op == "permute" || op == "squeeze") {
-        const auto order = op == "permute" ? axes(steps.size(), operands.subspan(1))
-                                           : squeezed_axes(*source.type.shape, operands.subspan(1));
+    if (transpose || op == "squeeze" || (op == "view" && term.attributes.contains("name"))) {
+        const auto order = op == "squeeze" ? squeezed_axes(*source.type.shape, operands.subspan(1))
+                                           : permutation(term, steps.size(), operands);
         if (order && order->size() == target->size()) {
             out.emplace();
             for (const auto i : *order)
@@ -535,11 +516,18 @@ transfer_strides(
                 out->insert(out->begin() + *i, *step);
             }
         }
-    } else if (op == "expand")
+    } else if (op == "narrow")
+        out = steps;
+    else if (op == "select") {
+        if (const auto i = dim(1, "dim", steps.size())) {
+            out = steps;
+            out->erase(out->begin() + *i);
+        }
+    } else if (op == "expand" || op == "expand_as")
         out = expand_steps(*shape, steps, *target);
     else if (reshape) {
         out = reshape_steps(*shape, steps, *target);
-        if (!out && op != "view")
+        if (!out && op != "view" && op != "view_as")
             out = dense_strides(value.type);
     } else if (op == "contiguous") {
         if (value.contiguous == true && contiguous(*shape, steps))

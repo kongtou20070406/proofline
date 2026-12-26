@@ -63,18 +63,25 @@ def _optimization_options(cmd: argparse.ArgumentParser) -> None:
         "--backend",
         choices=get_args(Backend),
         default="auto",
-        help="Select implementations for the downstream backend (default: auto)",
+        help=(
+            "Choose implementations for the execution backend. Auto (default) "
+            "can emit portable accelerated variants without a hardware profile"
+        ),
     )
     target.add_argument(
         "--gpu",
         default="",
         metavar="PRESET",
-        help="Estimate costs with a built-in hardware profile, e.g. h100",
+        help="Price candidates against an optional built-in target, e.g. h100",
     )
     target.add_argument(
         "--dtype",
         default="",
-        help="Target arithmetic format (default: common floating input type or fp32)",
+        help=(
+            "Pin device arithmetic format (default: follow local types; "
+            "price the entry from floating inputs, bound floating members "
+            "or a trace hint, falling back to fp32)"
+        ),
     )
     target.add_argument(
         "--cost-model",
@@ -228,15 +235,18 @@ def _cmd_source(argv: list[str]) -> None:
             "--input",
             action="append",
             dest="inputs",
-            metavar="[NAME=]SHAPE[:DTYPE]",
-            help="Bind a tensor input, e.g. x=B,S,512:bf16 (repeat for more inputs)",
+            metavar="[NAME=]SHAPE[:DTYPE][@DEVICE]",
+            help=(
+                "Bind a tensor input, e.g. x=B,S,512:bf16@cuda:0 or "
+                "lengths=B@cpu. The device describes execution, not the compile host"
+            ),
         )
         cmd.add_argument(
             "--member",
             action="append",
             dest="members",
-            metavar="QUALNAME=SHAPE[:DTYPE]",
-            help="Bind a tensor member, e.g. Layer.W=16,64:fp32 (repeatable)",
+            metavar="QUALNAME=SHAPE[:DTYPE][@DEVICE]",
+            help="Bind a tensor member, e.g. Layer.W=16,64:fp32@cuda:0 (repeatable)",
         )
         cmd.add_argument(
             "--bind",

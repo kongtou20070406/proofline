@@ -49,15 +49,40 @@ against the corresponding observations.
 
 ## What the compiler derives
 
-The [source region extractor](../cpp/src/transformation/spatial.cpp)
-follows linked calls and SSA inputs across consecutive statements, nested
-expressions, `nn.Sequential` slots and project-defined submodules. It emits
-one edit and lifts the original code rather than replacing the trained model
-with another implementation. A residual join or a global reduction can
-consume an assembled result; the join itself remains outside the local
-path. An intermediate used elsewhere, including through a captured binding,
-is a region boundary. Each expression retains its own byte range: a method
-call and its receiver can start at the very same offset.
+Read `optimization.spatial_choices` for the computational alternatives,
+including on a saved program without its Python checkout. A
+[strip cut](../cpp/include/proofline/transformation/spatial.hpp) names the
+input, output, caller-local SSA origins, convolution state slots and
+contributing submodules. A functional convolution can use the same
+weight slot as `nn.Conv2d`. A shared submodule contributes one footprint
+template: two calls through differently sized receivers specialize the
+channel counts in their caller, while retaining one body. On an unpriced
+target, work, temporary storage and traffic can still determine a
+memory-constrained schedule.
+
+The [footprint calculation](../cpp/src/transformation/spatial_analysis.cpp)
+walks use-def edges and composes callees in link order. Each convolution
+maps an output interval to the input rows it reads. Composing those maps
+keeps stride phase, kernel dilation and the physical boundary condition.
+A residual join or a second live use can consume an assembled result;
+the join itself stays outside the path. Values observable through a
+captured binding also form a boundary. This separates region geometry
+from the [choice of tile size](../cpp/src/transformation/spatial_plan.cpp),
+as in [Halide's work/locality trade-off](https://people.csail.mit.edu/jrk/halide-pldi13.pdf)
+and [MLIR's tiling interface](https://github.com/llvm/llvm-project/blob/main/mlir/include/mlir/Interfaces/TilingInterface.td).
+
+Only the [source publisher](../cpp/src/transformation/spatial.cpp) reads
+the statements that realize the chosen SSA path. It can bind a nested
+expression, several assignments or an alias of a layer. The lifted
+function uses the author's actual modules. Functional windows keep their
+invocation and receiver so that the generated geometry reads current stride,
+padding, dilation and weight shape instead of baking in workload hints.
+A nonlocal stage (for example cyclic padding) can still feed a separate
+local suffix once its full output exists. For an executable comparison of
+the planning inputs see [module calls, detached IR, a functional specification
+and an ATen trace](../tests/source/test_spatial_plans.py). The [published
+module journeys](../tests/source/test_spatial.py) vary those settings and
+compare full tensor values and actual convolution inputs.
 
 The [source index](../cpp/src/semantics/python_members.cpp) records a literal
 nested Sequential as its own member with addressable children such as

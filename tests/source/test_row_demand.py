@@ -182,3 +182,164 @@ class Readout(nn.Module):
         torch.testing.assert_close(candidate(x), reference(x))
         torch.testing.assert_close(candidate.train()(x), reference.train()(x))
     assert lengths == [width, 11]
+
+
+def test_nested_slots_and_late_bound_slice_use_the_same_data_port(
+    tmp_path: Path,
+) -> None:
+    source: str = """from torch import nn
+from torch.nn import functional as F
+class Readout(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.banks = nn.ModuleList([
+            nn.Sequential(
+                nn.Sequential(nn.LayerNorm((4,)), nn.Linear(4, 17)),
+                nn.Sequential(nn.Softmax(-1), nn.Linear(17, 7)),
+            )
+        ])
+
+    def forward(self, x):
+        projected = self.banks[0](x)
+        activated = F.gelu(approximate="tanh", input=projected)
+        offset = 2
+        return activated[:, offset:10:3, :]
+"""
+    reference, candidate = _publish(tmp_path, source)
+    x: torch.Tensor = torch.randn(2, 11, 4)
+    lengths: list[int] = []
+    with (
+        torch.no_grad(),
+        candidate.banks[0].register_forward_pre_hook(
+            lambda module, args: lengths.append(args[0].size(1))
+        ),
+    ):
+        torch.testing.assert_close(candidate(x), reference(x))
+        torch.testing.assert_close(candidate.train()(x), reference.train()(x))
+    # The producer runs before offset is bound. The compiler moves the
+    # value of the index, rather than a spelling from its later scope.
+    assert lengths == [3, 11]
+
+
+@pytest.mark.parametrize(
+    "layer",
+    [
+        "self.layers(x)",
+        "self.layers(x.transpose(0, 0))",
+        "self.proj(torch.softmax(x, dim=2))",
+    ],
+)
+def test_positive_feature_axis_is_conditional_on_rank(
+    tmp_path: Path, layer: str
+) -> None:
+    source: str = f"""import torch
+from torch import nn
+class Readout(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layers = nn.Sequential(nn.Softmax(2), nn.Linear(4, 7))
+        self.proj = nn.Linear(4, 7)
+    def forward(self, x):
+        return {layer}[..., -2:, :]
+"""
+    reference, candidate = _publish(tmp_path, source)
+    # Axis 2 is the feature dimension at the profiled rank, but a reduction
+    # over rows when the same method later receives one more batch dimension.
+    seen: list[int] = []
+    with (
+        torch.inference_mode(),
+        candidate.layers[0].register_forward_pre_hook(
+            lambda module, args: seen.append(args[0].size(-2))
+        ),
+    ):
+        for shape in ((2, 11, 4), (2, 3, 11, 4)):
+            x: torch.Tensor = torch.randn(shape)
+            torch.testing.assert_close(candidate(x), reference(x))
+    if layer.startswith("self.layers("):
+        assert seen == [2, 11]
+
+
+def test_reassigned_index_list_tracks_the_actual_row(tmp_path: Path) -> None:
+    source: str = (
+        _READOUT
+        + """
+    def forward(self,x):
+        key = [-1]
+        key[0] = 0
+        return self.proj(x)[:, key, :]
+"""
+    )
+    reference, candidate = _publish(tmp_path, source)
+    with torch.inference_mode():
+        x: torch.Tensor = torch.randn(2, 11, 4)
+        torch.testing.assert_close(candidate(x), reference(x))
+
+
+@pytest.mark.parametrize(
+    ("op", "left", "right"),
+    [
+        ("bmm", [2, 11, 4], [2, 4, 7]),
+        ("matmul", [11, 4], [2, 4, 7]),
+    ],
+)
+def test_batched_rhs_is_not_a_shared_projection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    op: str,
+    left: list[int],
+    right: list[int],
+) -> None:
+    rhs: str = "mat2" if op == "bmm" else "other"
+    source: str = f"""import torch
+from torch import nn
+class Readout(nn.Module):
+    def forward(self, x, weights):
+        return torch.{op}({rhs}=weights, input=x)[..., -2:, :]
+"""
+    reference, candidate = _publish(tmp_path, source, {"x": left, "weights": right})
+    product: Any = getattr(torch, op)
+    lengths: list[int] = []
+
+    def observed(*args: Any, **kwargs: Any) -> torch.Tensor:
+        value: torch.Tensor = kwargs["input"]
+        lengths.append(value.size(-2) if value.ndim > 1 else 0)
+        return product(*args, **kwargs)
+
+    weights: torch.Tensor = torch.randn(*right)
+    x: torch.Tensor = torch.randn(*left)
+    with torch.inference_mode():
+        expected: torch.Tensor = reference(x, weights)
+        monkeypatch.setattr(torch, op, observed)
+        torch.testing.assert_close(candidate(x, weights), expected)
+        assert lengths == [2]
+        if op == "matmul":
+            # Vector @ batched matrix has no matrix row on its left.
+            vec: torch.Tensor = torch.randn(4)
+            torch.testing.assert_close(
+                candidate(vec, weights), product(vec, weights)[..., -2:, :]
+            )
+
+
+def test_dtype_conversion_keeps_feature_reduction_row_local(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source: str = """import torch
+from torch import nn
+class Readout(nn.Module):
+    def forward(self,x):
+        return torch.softmax(x, dim=-1, dtype=torch.float64)[..., -2:, :]
+"""
+    reference, candidate = _publish(tmp_path, source)
+    softmax: Any = torch.softmax
+    lengths: list[int] = []
+
+    def observed(x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        lengths.append(x.size(-2))
+        return softmax(x, **kwargs)
+
+    x: torch.Tensor = torch.randn(2, 11, 4)
+    with torch.inference_mode():
+        expected: torch.Tensor = reference(x)
+        monkeypatch.setattr(torch, "softmax", observed)
+        torch.testing.assert_close(candidate(x), expected)
+    assert lengths == [2]

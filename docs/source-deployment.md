@@ -103,12 +103,63 @@ Spec, trace, saved IR ───────────↗             │
 | `--backend torch` | Emit ordinary PyTorch expressions and named operations. |
 | `--backend inductor` | Leave downstream fusion to Inductor. The caller chooses whether and when to invoke `torch.compile`. |
 | `--backend triton` / `cuda` | Offer generated implementations on supported devices. The generated sibling contains the runtime and kernel definitions. Backend-specific launch requirements and ordinary execution paths are described in [GPU cuts](graph-fusion.md). |
-| `--backend auto` | Prefer ordinary named operations; in targeted NVIDIA inference also consider priced GPU regions. |
+| `--backend auto` (default) | Compare portable library implementations and eligible generated GPU regions. A hardware profile refines the comparison; the compiler host does not determine the target. |
 | `--dispatch multiversion` (default) | Choose among the installed paths once per executable region. Keep framework semantics for other inputs. |
 | `--dispatch static` | Bind the given inference workload to its target. Emit direct calls, fixed schedules and [static weight recipes](source-weights.md). |
 | `--dispatch adaptive` | Keep an open shape domain for [matrix orders](machine-plan.md) and retain several warmed launch geometries per shape. |
 | `--cuda-graphs` (default) | Automatically place [CUDA graph replay](#ordinary-requests-and-cuda-graphs) at eligible model and decoder entries. `--no-cuda-graphs` leaves framework execution and compact KV reuse available. |
 | `--instrument-dispatch` | Link optional per-launch diagnostics into the generated GPU sibling. |
+
+### Compile offline, select for the workload
+
+The [target policy](../cpp/src/transformation/deployment_policy.cpp) separates
+three questions. The **compiler host** needs the installed native compiler
+and Python parser. The **placement** describes where program inputs live,
+such as `--input x=32,64:fp32@cpu` or `--input x=32,64:fp32@cuda:1`. The
+**price model** describes how much work costs there; a preset (`--gpu`),
+custom rates, memory limits or measured alternatives can supply evidence.
+These settings also apply to [saved IR and other frontends](source-ir.md#other-frontends).
+
+For `return torch.relu(x + y)`, a default request can plan and publish
+one fused pointwise launch on a machine without PyTorch, Triton or a GPU.
+The multiversion export runs its ordinary reference on CPU, when gradients
+are required or when the optional GPU runtime is unavailable. The default
+`exact` contract still matters: preserving operation order admits this
+pointwise fusion. A backend that reassociates a matrix reduction needs
+`algebraic`; a different activation approximation needs `numerical`.
+Inference and frozen-state assumptions remain separate opt-ins.
+
+Read `deployment.target.placement` and `device_policy` alongside the
+physical choices and actual `deployment.device_regions`:
+
+| Policy | Meaning for publication |
+|---|---|
+| `portable` | Guarded device calls and ordinary framework execution coexist. A mixed workload can retain independent host and accelerator regions. |
+| `direct` | Static dispatch targets a specified CUDA placement, NVIDIA profile or explicit GPU backend. |
+| `static_requires_target` | Static auto with an open target keeps the portable library program; direct GPU calls require a device contract. |
+| `non_cuda_placement`, `unsupported_vendor` | Keep library and semantic rewrites for the specified execution device. |
+| `framework`, `training` | The selected framework or training workflow owns execution. |
+
+[Structural ranking](machine-plan.md#read-a-decision) works before profiling;
+paired measurements, explicit pins and budgets apply at their own boundaries.
+The [target matrix](../tests/source/test_source_targets.py) exercises these
+cases independently of runtime GPU availability.
+
+For an unpriced region, **prefer one library operation over generating a
+kernel for the same operation**. For example, a complete RMS normalization
+can become a named library call; the difference between two estimates of
+internal statistics traffic alone does not justify a custom kernel. A
+larger fusion can eliminate additional reads or launches. A budget can
+also make a smaller temporary decisive, and measured latency can reverse
+an unpriced choice. Explicit `--backend triton` and `--backend cuda`
+remain useful for requesting concrete implementations.
+
+The distinction between [target-specific lowering and host execution](https://mlir.llvm.org/docs/Dialects/GPU/)
+and the [Collage approach to competing backend placements](https://arxiv.org/abs/2111.00655)
+inform this separation. Concrete capabilities still govern each candidate:
+for instance [cuBLASLt's documented GELU epilogue](https://docs.nvidia.com/cuda/cublas/)
+uses the tanh approximation, which is a distinct operator mode from the
+error-function expression.
 
 ### Ordinary requests and CUDA graphs
 
@@ -164,6 +215,24 @@ and execution mode. Graph handles stay out of checkpoints and copies.
 The cache follows module state, weights and hooks. An enclosing capture,
 autograd, training, or `torch.compile` executes the underlying body.
 An incremental decode passes its own request and owns its distinct slots.
+
+[Replay admission](../cpp/src/transformation/replay_candidates.cpp) follows the
+selected execution schedule. Each installed kernel contributes its actual
+launches. A partially fused container contributes the work of its remaining
+steps. A fresh activation can be modified inside the recording, whereas an
+in-place update through a view of a caller input must remain visible on
+that input. The [module catalog](../cpp/src/semantics/module_catalog.cpp)
+describes this relationship, including nested sequential containers.
+
+An integer index list can trigger a host-to-device copy while PyTorch
+constructs the advanced index. The [index binder](../cpp/src/transformation/capture_indices.cpp)
+stages immutable list literals during warm-up, keyed by their values and
+device. The generated module keeps those addresses alive across recordings.
+Ordinary [advanced indexing](https://docs.pytorch.org/docs/stable/tensor_view.html)
+still creates an owned result with the original layout. A private row
+projection can instead use a view when the [row analysis](row-demand.md)
+shows that its storage is unobservable. See the [replay and gradient
+journey](../tests/source/test_capture_indices.py).
 
 Both entry kinds [record BLAS scratch](../cpp/src/transformation/cuda_capture.hpp)
 inside the graph-private allocator pool. Like PyTorch's
@@ -276,6 +345,37 @@ in the comparison until another choice covers it. The [native regression](../cpp
 compares complete deployments to exhaustive enumeration, including infeasible
 budgets and simultaneous snapshots.
 
+Coverage follows computation, not the written extent of an expression.
+The [portfolio](../cpp/src/transformation/deployment_portfolio.cpp) matches
+the operation IDs in `origins` within one function. A replacement retires
+an earlier quote when it accounts for every operation in that quote. This
+works across temporary assignments; two disjoint ranges of one
+`Sequential` call can share a source location and still have independent
+workspaces. A partially overlapping region can leave an intermediate live.
+Only a known replacement peak earns a storage saving during budget search.
+The installed plan counts an unpriced replacement once, without reporting
+the superseded implementation as extra work.
+
+For a chain of overlapping substitutions on one axis, such as adjacent
+steps in the same container, [weighted interval scheduling](../cpp/src/transformation/interval_schedule.hpp)
+reuses the order and predecessor relation across capacity queries.
+When the component uses only temporary storage, a possible peak must
+equal one of its quoted peaks. At each such capacity, every original
+above it needs a replacement. If all replacements for each original
+overlap, each compatible plan gets credit at most once for that original.
+The solver first satisfies required replacements, then resolves as many
+unknown originals as possible, then maximizes benefit. Snapshots, checkpoint
+tapes and nonlocal conflicts remain in the general search.
+
+For example, the [storage regressions](../tests/source/test_storage_coverage.py)
+compare a Linear followed by ReLU with a second Linear consuming its result.
+The first fusion writes directly to the returned tensor. The two-projection
+schedule still materializes a `53 × 47` FP32 tensor between launches:
+9,964 bytes. At a zero-byte budget, a row-at-a-time implementation minimizes
+the excess and reports the budget as infeasible. Naming the projections
+changes the placement of the edits, while the same intermediate still
+crosses the launch boundary.
+
 The score and the footprint use different multiplicities. A wrapper that
 calls the same receiver three times runs its nested layers three times but
 owns one copy of each derived weight. `calls` counts the modeled executions
@@ -367,8 +467,41 @@ coverage. `--diagnostics` shows the competing Pareto points in text mode.
 
 A profile passed with `--profile measurements.json` can supply `measurements`
 in microseconds, `peak_measurements` in bytes and explicit `choices`.
-For a source decision use its precise `site`, `symbol:rule` or just the
-rule, in decreasing precedence. For a matrix product use the SSA site
+Within each channel use the first matching key in this order:
+
+1. The deployment `site`. Several cuts at one address can have distinct
+   suffixes, e.g. `:seq:0-2` for the half-open step range [0, 2).
+2. The original source address without its suffix, covering that address.
+3. The physical `gpu_choices[].id` when the cut has a single identity.
+4. The definition group `symbol:rule`, then the rule alone.
+
+Use the deployment alternative's `name` at a source address and its
+`physical_name` at a physical ID. For example, after looking up `cut`
+in the [pointwise example](physical-planning.md#follow-a-choice), the
+profile `{"choices": {cut["id"]: "original"}}` keeps the original there,
+even if the file gains a module docstring and all the byte offsets change.
+`{"measurements": {cut["id"]: {"original": 8, "fuse": 3}}}` supplies
+a paired comparison on those same exits. These numbers are illustrative.
+Use the same inputs, mode and hardware as the measured program.
+
+The [planner](physical-planning.md#reading-the-two-decisions) keeps the
+paired reference and its alternatives together. When it combines a
+reordered tree with its epilogue, the epilogue ID can still select a
+strategy. Use the combined `site` for time or peak observations of the
+larger expression. A lower-level peak omits the live prefix and can lead
+to a different budget decision.
+
+The [selector](../cpp/src/transformation/deployment_claims.cpp) also
+accounts for shared computation across addresses. For example, a gate
+can appear as a standalone pointwise fusion and as the prefix of a
+joint matrix launch. Both offers remain visible. A pin to the original
+joint computation preserves that prefix too. In a latency query a paired
+measurement on the joint cut takes precedence over an unpriced local
+estimate. Under a storage constraint the portfolio can use an untimed
+alternative with a known smaller footprint. Different intervals of a
+container invocation may be selected together when their work is disjoint.
+
+For a matrix product use the SSA site
 and optionally a shape suffix as in [machine calibration](machine-plan.md).
 An example for a particular FP32 256 × 1024 × 64 cut, in microseconds and
 extra bytes, respectively:

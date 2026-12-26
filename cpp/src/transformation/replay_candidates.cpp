@@ -1,10 +1,11 @@
 #include "replay_candidates.hpp"
-#include "demand_rows.hpp"
-#include "deployment_extent.hpp"
-#include "proofline/semantics/python/operators.hpp"
+#include "machine_extent.hpp"
+#include "proofline/semantics/call_arguments.hpp"
+#include "proofline/semantics/operators.hpp"
+#include "proofline/semantics/selection.hpp"
+#include "proofline/semantics/value_kind.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -14,9 +15,10 @@ namespace {
 using semantics::Effect;
 using semantics::Function;
 using semantics::Member;
+using semantics::ModuleInput;
+using semantics::option;
 using semantics::Term;
-using tail::attribute;
-using tail::get;
+using semantics::selection::find;
 
 using Symbols = std::unordered_set<std::string_view>;
 using Sites = std::unordered_map<Id, std::string_view>;
@@ -33,57 +35,21 @@ struct Summary {
 
 struct Projection {
     Sites calls;
-    std::unordered_set<Id> fused;
+    std::unordered_map<Id, std::unordered_map<std::size_t, std::string_view>> slots;
+    std::unordered_set<Id> performed;
     Summary result;
-    std::size_t index{};
 };
 
 using Projections = std::unordered_map<std::string_view, Projection>;
-using Containers = std::unordered_multimap<const Member*, const Function*>;
 
-// Inference can clear a loss kept by the optional training arm. Only the
-// default path is replayed for these entries; supplied targets call Python.
+// A repeated reset is observable only when the owner changed between
+// invocations. The single-input runtime checks that post-call snapshot.
 bool
 reset(const Function& fn, const Term& t, Summary& summary) {
     if (t.inputs.size() != 2 || t.inputs.front() != fn.terms.front().id)
         return false;
-    const auto* value = get(fn, t.inputs.back());
-    if (!value)
-        return false;
-    const bool clear = attribute(*value, "kind") == "NoneType";
-    if (t.block) {
-        const auto block = std::ranges::find(fn.blocks, t.block, &semantics::Block::id);
-        if (block == fn.blocks.end() || block->parent || !block->condition)
-            return false;
-        const auto* test = get(fn, *block->condition);
-        if (!test || (test->op != "is" && test->op != "is_not") || test->inputs.size() != 2)
-            return false;
-        const auto* arg = get(fn, test->inputs.front());
-        const auto* other = get(fn, test->inputs.back());
-        if (!arg
-            || !other
-            || arg->op != "argument"
-            || arg == &fn.terms[1]
-            || attribute(*arg, "default") != "None"
-            || attribute(*other, "kind") != "NoneType")
-            return false;
-        const bool present = (block->kind == "then") == (test->op == "is_not");
-        if (present) {
-            // A write exclusive to the supplied-target path is paired with
-            // an explicit reset on its sibling. Otherwise this entry could
-            // also replay a target-bearing query and hide a host update.
-            return std::ranges::any_of(fn.terms, [&](const Term& other_write) {
-                if (other_write.op != "setattr"
-                    || other_write.block == t.block
-                    || attribute(other_write, "name") != attribute(t, "name"))
-                    return false;
-                const auto sibling =
-                    std::ranges::find(fn.blocks, other_write.block, &semantics::Block::id);
-                return sibling != fn.blocks.end() && sibling->condition == block->condition;
-            });
-        }
-    }
-    if (!clear)
+    const auto* value = find(fn, t.inputs.back());
+    if (!value || !semantics::none(*value))
         return false;
     summary.single_input = true;
     return true;
@@ -91,7 +57,7 @@ reset(const Function& fn, const Term& t, Summary& summary) {
 
 bool
 host_call(const Term& t) {
-    const auto name = attribute(t, "callee");
+    const auto name = option(t, "callee");
     return name == "len"
            || name == "range"
            || name == "hasattr"
@@ -101,78 +67,85 @@ host_call(const Term& t) {
            || t.target.starts_with("math.");
 }
 
-// A functional relu_ carries a write in the IR. An nn.ReLU can choose
-// the same implementation at construction, before forward is lowered.
-bool
-inplace(const Context& ctx, const Member& field) {
-    const Node* call = ctx.node(field.location);
-    if (call && (call->kind == "Assign" || call->kind == "AnnAssign"))
-        call = call->child("value");
-    if (!call || call->kind != "Call")
-        return false;
-    for (const Node* kw : call->children("keywords"))
-        if (kw->text("arg") == "inplace")
-            return kw->child("value")->text("value") != "False";
-    const auto args = call->children("args");
-    if (args.empty())
-        return false;
-    std::string op = field.target.substr(std::string_view("torch.nn.").size());
-    std::ranges::transform(op, op.begin(), [](unsigned char c) { return std::tolower(c); });
-    if (op == "leakyrelu")
-        op = "leaky_relu";
-    const auto functional = semantics::python::torch_operator("torch.nn.functional." + op, false);
-    // The corresponding functional signature has an extra leading input.
-    return functional
-           && functional->inplace_slot
-           && args.size() >= *functional->inplace_slot
-           && args[*functional->inplace_slot - 1]->text("value") != "False";
-}
+// The shared catalog owns borrow/alias composition. A partially fused
+// container retains its logical invocation; only the projected steps that
+// run outside installed launches still contribute work to the graph.
+struct ModuleWork {
+    const Analysis& ctx;
+    const Function& fn;
+    const semantics::Computation& computation;
+    std::vector<const Function*>& pending;
+    Projection& projection;
+    const Projections& all;
+    std::unordered_set<Id>& external;
 
-// A write to the caller's storage cannot be replayed against a staging slot.
-// In eval, dropout is a pass-through even when configured as in-place.
-enum class InputUse { Read, Alias, Write };
-
-struct ModuleInputs {
-    const Context& ctx;
-    std::string_view owner;
-    std::unordered_map<const Member*, InputUse> uses;
-
-    InputUse
-    inspect(const Member* field) {
-        if (!field || !field->target.starts_with("torch.nn."))
-            return InputUse::Read;
-        const auto [it, fresh] = uses.try_emplace(field, InputUse::Alias);
-        auto& use = it->second;
-        if (fresh)
-            use = classify(*field);
-        return use;
-    }
-
-    InputUse
-    classify(const Member& field) {
-        if (const auto alias = field.attributes.find("alias"); alias != field.attributes.end())
-            return inspect(ctx.member(owner, alias->second));
-        const auto& type = field.target;
-        if (type == "torch.nn.Identity"
-            || type == "torch.nn.Flatten"
-            || type == "torch.nn.Unflatten"
-            || type.find("Dropout") != type.npos)
-            return InputUse::Alias;
-        if (type != "torch.nn.Sequential")
-            return inplace(ctx, field) ? InputUse::Write : InputUse::Read;
-        // Stop at the first allocation: later layers can mutate a temporary.
-        const auto length = field.attributes.find("length");
-        if (length != field.attributes.end() && length->second == "0")
-            return InputUse::Alias;
-        const Member* slot = ctx.member(owner, field.name + "[0]");
-        if (!slot)
-            return inspect(ctx.member(owner, field.name + "[*]"));
-        for (std::size_t i = 1; slot; ++i) {
-            if (const auto use = inspect(slot); use != InputUse::Alias)
-                return use;
-            slot = ctx.member(owner, field.name + "[" + std::to_string(i) + "]");
+    bool
+    visit(const Term& term, bool borrowed) const {
+        Summary& summary = projection.result;
+        const auto* field = ctx.member(semantics::receiver_type(fn), option(term, "member"));
+        const auto* call = computation.call(term.id);
+        const auto& modules = ctx.modules();
+        const auto use =
+            borrowed && field
+                ? semantics::module_input(modules, semantics::receiver_type(fn), *field)
+                : ModuleInput::Read;
+        if (use == ModuleInput::Write)
+            return false;
+        if (call && !call->steps.empty()) {
+            const auto children = projection.slots.find(term.id);
+            bool forwards = borrowed && use == ModuleInput::Unknown;
+            for (std::size_t i = 0; i < call->steps.size(); ++i) {
+                const Id id = call->steps[i];
+                if (children != projection.slots.end()) {
+                    if (const auto it = children->second.find(i); it != children->second.end()) {
+                        const Summary& child = all.at(it->second).result;
+                        if (!child.callable || child.single_input)
+                            return false;
+                        forwards &= child.aliases;
+                        summary.work += child.work;
+                        summary.variable_work |= child.variable_work;
+                        continue;
+                    }
+                }
+                const auto& step = *computation.step(id);
+                const Member* slot = ctx.member(semantics::receiver_type(fn), step.member);
+                if (const auto* body = modules.method(step.target, "forward")) {
+                    pending.push_back(body);
+                    summary.variable_work = true;
+                }
+                if (slot) {
+                    const ModuleInput leaf = semantics::module_input(*slot);
+                    if (forwards
+                        && (leaf == ModuleInput::Write
+                            || (leaf == ModuleInput::Unknown
+                                && slot->attributes.contains("inplace"))))
+                        return false;
+                    if (leaf == ModuleInput::Alias)
+                        continue;
+                }
+                forwards = false;
+                if (!projection.performed.contains(id))
+                    ++summary.work;
+            }
+            if (forwards)
+                external.insert(term.id);
+        } else if (field && semantics::module_op(field->target) == "sequential") {
+            if (semantics::sequence_size(*field) != 0) {
+                if (const auto* slot = modules.repeated(semantics::receiver_type(fn), *field))
+                    if (const auto* body = modules.method(slot->target, "forward"))
+                        pending.push_back(body);
+                // The exact count of factory-supplied layers is learned only
+                // when the model is constructed. Keep structural admission.
+                summary.variable_work = true;
+                summary.work += copies + 1;
+            }
+        } else if (!projection.performed.contains(term.id)) {
+            ++summary.work;
+            summary.variable_work = true;
         }
-        return InputUse::Alias;
+        if (use == ModuleInput::Alias)
+            external.insert(term.id);
+        return true;
     }
 };
 
@@ -180,37 +153,31 @@ struct ModuleInputs {
 // a spelling like self.block, and charge its work at each call site.
 bool
 analyze(
-    const Context& ctx,
+    const Analysis& ctx,
     const Function& fn,
     const Projections& all,
     Projection& p,
-    const Containers& containers,
-    std::vector<const Function*>& pending
+    std::vector<const Function*>& pending,
+    bool first_only = false
 ) {
     auto& result = p.result;
-    ModuleInputs modules{ctx, fn.owner, {}};
     std::unordered_set<Id> external, data;
+    const ModuleWork modules{ctx, fn, ctx.computation(fn), pending, p, all, external};
     const auto borrowed = [&](Id id) { return external.contains(id); };
     const auto dependent = [&](Id id) { return data.contains(id); };
     for (const auto& t : fn.terms) {
+        if (first_only && t.block && semantics::requires_extra_argument(fn, t))
+            continue;
         const auto& op = t.op;
-        const bool member = op == "member" || op == "parameter" || op == "argument";
+        const auto kind = semantics::value_kind(t);
+        const bool state = modules.computation.state(t.id) != nullptr;
+        const bool member = state || op == "member" || op == "argument";
         const bool aggregate = op == "tuple"
                                || op == "list"
                                || op == "dict"
                                || op == "phi"
                                || op == "loop_arg"
                                || op == "loop_result";
-        const bool metadata = attribute(t, "value_kind") == "scalar"
-                              || op.starts_with("shape")
-                              || op == "size"
-                              || op == "dim"
-                              || op == "numel"
-                              || op == "stride"
-                              || op == "ndim"
-                              || op == "device"
-                              || op == "dtype"
-                              || op == "layout";
         if (member
             || (t.alias && borrowed(*t.alias))
             || (aggregate && std::ranges::any_of(t.inputs, borrowed)))
@@ -233,18 +200,11 @@ analyze(
             }
             continue;
         }
-        if (op == "cpu" || op == "gpu.launch")
+        if (op == "cpu" || op == "gpu.launch" || op == "item")
             return false;
-        if (metadata)
+        if (kind == semantics::ValueKind::Scalar || kind == semantics::ValueKind::Dimensions)
             continue;
         if (op == "call_module" || op == "call_method" || op == "call") {
-            if (op == "call_module" && !t.inputs.empty() && borrowed(t.inputs.front())) {
-                const auto use = modules.inspect(ctx.member(fn.owner, attribute(t, "member")));
-                if (use == InputUse::Write)
-                    return false;
-                if (use == InputUse::Alias)
-                    external.insert(t.id);
-            }
             if (const auto edge = p.calls.find(t.id); edge != p.calls.end()) {
                 const auto& child = all.at(edge->second).result;
                 if (!child.callable || child.single_input)
@@ -259,23 +219,15 @@ analyze(
                 ++result.work;
             } else if (host_call(t)) {
                 continue;
-            } else if (t.target == "torch.nn.Sequential.forward") {
-                const auto* container = ctx.member(fn.owner, attribute(t, "member"));
-                const auto [first, end] = containers.equal_range(container);
-                for (auto it = first; it != end; ++it)
-                    pending.push_back(it->second);
-                const auto length = container && container->attributes.contains("length")
-                                        ? extent(container->attributes.at("length"))
-                                        : 0;
-                result.variable_work |= !length || first != end;
-                result.work += length ? length : copies + 1;
+            } else if (op == "call_module") {
+                if (!modules.visit(t, !t.inputs.empty() && borrowed(t.inputs.front())))
+                    return false;
             } else if (
-                op == "call_module"
-                || (op == "call_method"
-                    && !fn.owner.empty()
-                    && !fn.parameters.empty()
-                    && t.receiver == fn.parameters.front())
-                || t.target.starts_with("torch.nn.functional.")
+                (op == "call_method"
+                 && !fn.owner.empty()
+                 && !fn.parameters.empty()
+                 && t.receiver == fn.parameters.front())
+                || semantics::resolve_operator(t.target, semantics::OperatorForm::Qualified)
             ) {
                 // Constructors and factory-provided layers are often opaque
                 // to the linker, including Sequential and residual blocks.
@@ -287,19 +239,18 @@ analyze(
             data.insert(t.id);
             continue;
         }
-        if (op == "opaque" && attribute(t, "syntax") != "Compare")
+        if (op == "opaque" && option(t, "syntax") != "Compare")
             return false;
         if (op == "argument"
-            || op == "parameter"
-            || attribute(t, "kind") == "buffer"
+            || state
             || (op != "member" && std::ranges::any_of(t.inputs, dependent)))
             data.insert(t.id);
-        if (!p.fused.contains(t.id)
+        if (!p.performed.contains(t.id)
             && !t.alias
             && !aggregate
             && !member
             && dependent(t.id)
-            && semantics::python::torch_operator(op, true))
+            && semantics::resolve_operator(op))
             ++result.work;
     }
     result.aliases = std::ranges::any_of(fn.outputs, borrowed);
@@ -311,7 +262,7 @@ analyze(
 // A symbolic boundary or variable launch count keeps the structural offer.
 std::optional<ReplayCost>
 quote(
-    const Context& ctx,
+    const Analysis& ctx,
     const Function& fn,
     const semantics::FunctionFacts& facts,
     const Summary& summary
@@ -332,7 +283,7 @@ quote(
             return 0.;
         double size = static_cast<double>(target.element_bytes);
         for (const auto& dimension : *type.shape)
-            size *= extent(dimension);
+            size *= machine::extent(dimension);
         return size;
     };
     double input = 0., output = 0.;
@@ -362,78 +313,60 @@ quote(
     return ReplayCost{fn.symbol, summary.work, input, output, saved, boundary};
 }
 
-// Empty entry means every definition is linked. A constructor such as
-// Network(Block, depths) still identifies the internal model even when
-// Network builds its Sequential through a factory parameter.
-void
-components(const Context& ctx, const Node& n, const Symbols& models, Symbols& nested) {
-    if (n.kind == "Call") {
-        const auto owner = ctx.index.resolve(n.location.file, *n.child("func"));
-        if (models.contains(owner)) {
-            const auto identify = [&](const Node& arg) {
-                const auto target = ctx.index.resolve(n.location.file, arg);
-                if (const auto it = models.find(target); it != models.end())
-                    nested.insert(*it);
-            };
-            for (const Node* arg : n.children("args"))
-                identify(*arg);
-            for (const Node* kw : n.children("keywords"))
-                identify(*kw->child("value"));
-        }
-    }
-    for (const auto& field : n.fields)
-        for (const Node* child : field.children())
-            if (child)
-                components(ctx, *child, models, nested);
-}
-
 } // namespace
 
 std::vector<ReplayEntry>
-replay_candidates(const Context& ctx, const Plan& plan) {
-    if (ctx.index.functions.empty())
-        return {};
+replay_candidates(const Analysis& ctx, std::span<const DeviceRegion> regions) {
     const auto& linked = ctx.linked;
     const Symbols roots(linked.roots.begin(), linked.roots.end());
-    Symbols models, nested;
-    Containers containers;
-    for (const auto& model : ctx.program.models) {
-        models.insert(model.symbol);
-        for (const auto& member : model.members) {
-            if (member.kind != "module")
-                continue;
-            nested.insert(member.target);
-            const auto group = member.attributes.find("container");
-            if (group != member.attributes.end())
-                if (const auto* body = ctx.function(member.target + ".forward"))
-                    containers.emplace(ctx.member(model.symbol, group->second), body);
+    Symbols nested;
+    if (roots.size() > 1)
+        for (const auto& model : ctx.program.models) {
+            nested.insert(model.components.begin(), model.components.end());
+            for (const auto& member : model.members)
+                if (member.kind == "module")
+                    nested.insert(member.target);
         }
-    }
-    if (roots.size() > 1 && models.size() > 1)
-        for (const auto& file : ctx.files)
-            if (file.tree.size())
-                components(ctx, file.tree.root(), models, nested);
     Projections all;
     for (const auto& edge : linked.calls)
         if (!edge.target.empty()) {
             auto& projection = all[edge.caller];
-            projection.calls.emplace(edge.site, edge.target);
+            if (edge.ordinal)
+                projection.slots[edge.source_site()].emplace(*edge.ordinal, edge.target);
+            else
+                projection.calls.emplace(edge.site, edge.target);
             if (edge.recursive)
                 projection.result.callable = false;
         }
-    for (const auto& item : plan.decisions)
-        if (item.decision.selected && item.rule == "gpu_fusion" && !item.origins.empty()) {
-            auto& fused = all[item.symbol].fused;
-            fused.insert(item.origins.begin(), item.origins.end() - 1);
-        }
+    // Physical launches are scheduled after global selection: a region can
+    // fuse modules, carry multiple launches or recompute a producer. Count
+    // those launches once and suppress only the SSA work they replaced.
+    for (const auto& region : regions) {
+        auto& projection = all[region.symbol];
+        projection.performed.insert(region.performed.begin(), region.performed.end());
+        projection.result.work += region.launches.size();
+    }
     std::vector<const Function*> pending;
-    for (std::size_t i = 0; i < linked.program.functions.size(); ++i) {
-        const auto& fn = linked.program.functions[i];
+    for (const Function& fn : linked.program.functions) {
         auto& projection = all[fn.symbol];
-        projection.index = i;
         auto& eligible = projection.result.callable;
         pending.clear();
-        eligible = eligible && analyze(ctx, fn, all, projection, containers, pending);
+        const Summary scheduled = projection.result;
+        eligible = eligible && analyze(ctx, fn, all, projection, pending);
+        // Keep full-signature replay whenever possible. A root with optional
+        // operands may instead install an entry for its default path alone;
+        // every other invocation still executes the unmodified method.
+        if (!eligible
+            && scheduled.callable
+            && roots.contains(fn.symbol)
+            && std::ranges::any_of(fn.terms, [&](const Term& term) {
+                   return term.block && semantics::requires_extra_argument(fn, term);
+               })) {
+            pending.clear();
+            projection.result = scheduled;
+            projection.result.single_input = true;
+            eligible = analyze(ctx, fn, all, projection, pending, true);
+        }
         // Sequential is one opaque call in the link graph. A user-defined
         // layer in a declared slot can still contain observable host code.
         std::unordered_set<const Function*> visited;
@@ -443,8 +376,7 @@ replay_candidates(const Context& ctx, const Plan& plan) {
             if (!visited.insert(body).second)
                 continue;
             Projection child;
-            eligible =
-                analyze(ctx, *body, all, child, containers, pending) && !child.result.single_input;
+            eligible = analyze(ctx, *body, all, child, pending) && !child.result.single_input;
             // Its slot already accounted for one call. Use the extra
             // visible work for admission, not as an exact container price.
             if (child.result.work > 1)
@@ -452,39 +384,53 @@ replay_candidates(const Context& ctx, const Plan& plan) {
         }
     }
     std::vector<ReplayEntry> entries;
-    for (const auto& decl : ctx.index.functions) {
-        if (decl.name != "forward"
-            || decl.owner.empty()
-            || !roots.contains(decl.symbol)
-            || decl.node->kind != "FunctionDef"
-            || (roots.size() > 1
-                && (nested.contains(decl.owner)
-                    || std::ranges::any_of(
-                        ctx.invocations(decl.symbol),
-                        [](const Invocation& site) {
-                            return site.edge->caller.ends_with(".forward");
-                        }
-                    )))
-            || std::ranges::any_of(
-                decl.node->children("decorator_list"),
-                [](const Node* decorator) {
-                    return decorator->dotted() == "classmethod"
-                           || decorator->dotted() == "staticmethod";
-                }
-            ))
+    for (const Function& fn : linked.program.functions) {
+        if (fn.owner.empty()
+            || fn.parameters.size() < 2
+            || !fn.symbol.ends_with(".forward")
+            || !roots.contains(fn.symbol)
+            || fn.attributes.contains("async")
+            || fn.attributes.contains("classmethod")
+            || fn.attributes.contains("staticmethod"))
             continue;
-        const auto& projection = all.at(decl.symbol);
-        const auto& result = projection.result;
+        if (roots.size() > 1
+            && (nested.contains(semantics::receiver_type(fn))
+                || std::ranges::any_of(ctx.invocations(fn.symbol), [](const Invocation& site) {
+                       return site.edge->caller.ends_with(".forward");
+                   })))
+            continue;
+        const Summary& result = all.at(fn.symbol).result;
         if (!result.callable || result.aliases || result.work <= copies)
             continue;
-        const auto i = projection.index;
-        entries.push_back(
-            {&decl,
-             result.single_input,
-             quote(ctx, linked.program.functions[i], linked.functions[i], result)}
-        );
+        entries.push_back({&fn, result.single_input, quote(ctx, fn, ctx.facts_for(fn), result)});
     }
     return entries;
+}
+
+std::vector<CapturedIndex>
+captured_indices(const Analysis& analysis, std::span<const std::string> entries) {
+    std::vector<CapturedIndex> result;
+    if (entries.empty())
+        return result;
+    Symbols live(entries.begin(), entries.end());
+    std::unordered_multimap<std::string_view, std::string_view> children;
+    for (const auto& edge : analysis.linked.calls)
+        if (!edge.target.empty())
+            children.emplace(edge.caller, edge.target);
+    // Visit real descendants of a captured entry once, including calls
+    // in other files. Dead and separately published functions keep Python.
+    const auto& definitions = analysis.linked.program.functions;
+    for (auto it = definitions.rbegin(); it != definitions.rend(); ++it) {
+        if (!live.contains(it->symbol))
+            continue;
+        const auto [first, end] = children.equal_range(it->symbol);
+        for (auto child = first; child != end; ++child)
+            live.insert(child->second);
+        for (const Term& term : it->terms)
+            if (term.op == "getitem" && !semantics::selection::literal_indices(*it, term).empty())
+                result.push_back({&*it, &term});
+    }
+    return result;
 }
 
 } // namespace proofline::transformation::deploy::detail

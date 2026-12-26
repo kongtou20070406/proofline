@@ -1,10 +1,50 @@
 #include "../../src/kernels/emission_internal.hpp"
+#include "../../src/kernels/emit_library.hpp"
 
 #include <cassert>
 #include <proofline/kernels/emission.hpp>
 #include <stdexcept>
 
 namespace {
+void
+library_product() {
+    using namespace proofline::kernels;
+    using namespace proofline::kernels::emission;
+    KernelProgram product{KernelFamily::Gemm, 3, {{Op::Relu, {0}}}, {}, false, true};
+    assert(library_epilogue_symbol(product) == "torch._addmm_activation");
+    for (const std::string_view dtype : {"fp16", "bf16", "fp32"})
+        assert(supports_library_epilogue(product, dtype));
+    assert(!supports_library_epilogue(product, "fp64"));
+    const std::string prepared = library_epilogue(product, "p", LibraryMode::Prepared);
+    assert(prepared.contains("_addmm_activation(b, x, w)"));
+    assert(prepared.contains("return run(args), run"));
+    const std::string matrix = library_epilogue(product, "p", LibraryMode::Prepared, 2);
+    assert(!matrix.contains(".ndim") && !matrix.contains(".shape"));
+    assert(matrix.contains("_addmm_activation(b, x, w)"));
+    const std::string batched = library_epilogue(product, "p", LibraryMode::Admitted, 4, {19, 31});
+    assert(!batched.contains(".ndim") && !batched.contains("w.shape"));
+    assert(batched.contains("(*x.shape[:-1], 31)"));
+    assert(batched.contains("x.reshape(-1, 19)"));
+    product.transpose_b = true;
+    product.program.front().op = Op::GeluTanh;
+    assert(supports_library_epilogue(product, "fp32"));
+    assert(!supports_library_epilogue(product, "fp16"));
+    assert(!supports_library_epilogue(product, "bf16"));
+    const std::string admitted = library_epilogue(product, "p", LibraryMode::Admitted);
+    assert(admitted.contains("_addmm_activation(b, x.reshape(-1, k), w.t(), use_gelu=True)"));
+    assert(!admitted.contains("is_grad_enabled") && !admitted.contains("def run("));
+    const std::string direct = library_epilogue(product, "p", LibraryMode::Direct);
+    assert(direct.contains("torch.nn.functional.linear(x, w, b), approximate='tanh'"));
+    product.program.front().op = Op::Gelu;
+    assert(!supports_library_epilogue(product, "fp32"));
+    product.program.front().op = Op::Relu;
+    product.bias = false;
+    assert(!supports_library_epilogue(product, "fp32"));
+    product.bias = true;
+    product.program.push_back({Op::Relu, {3}});
+    assert(!supports_library_epilogue(product, "fp32"));
+}
+
 void
 fixed_product() {
     using namespace proofline::kernels;
@@ -27,7 +67,8 @@ fixed_product() {
         );
     };
     const auto packed = emit(true, {172, 64});
-    assert(packed.starts_with("@triton.jit\ndef _kernel_p(x0, x1, out, m, BLOCK: tl.constexpr)"));
+    assert(packed.contains("@triton.jit\ndef _kernel_p(x0, x1, out, m, BLOCK: tl.constexpr)"));
+    assert(packed.contains("if simulate_bf16:"));
     assert(packed.contains("m: int = args[0].numel() // 344"));
     assert(packed.contains("offsets = row[:, None] * 344 + inner[None, :]"));
     assert(packed.contains("x0 + 172 + offsets"));
@@ -60,12 +101,24 @@ fixed_product() {
     assert(phased.find("numel() // 344") < phased.find(selection));
     assert(phased.find(selection) < phased.find("triton.cdiv(m, block)"));
     const auto bound = emit(false, {172, 64});
-    assert(bound.starts_with("if triton is not None:\n    @triton.jit\n"));
+    assert(bound.starts_with("@_triton_definitions.append\ndef _define_p() -> None:\n"));
+    assert(bound.contains("global _kernel_p\n") && bound.contains("    @triton.jit\n"));
+    assert(triton_graph_imports().contains("@_triton_definitions.append\ndef _triton_precision"));
+    assert(!triton_graph_imports(true).contains("_triton_definitions"));
+    assert(triton_graph_imports(true).contains("\n_triton_interpret = tl.constexpr("));
     assert(bound.contains("run(args[0], args[1], out, m, block)"));
     assert(emit(true, {172, {}}).contains("out, m, n, BLOCK: tl.constexpr"));
     assert(emit(true, {{}, 64}).contains("out, m, k: tl.constexpr, BLOCK: tl.constexpr"));
     const auto cuda = cuda_graph_launcher(gemm, "g", true, {}, {}, {}, {172, 64});
     assert(cuda.contains("scalar* out, int m)"));
+    // Dense Linear loads weight rows along K even when N and K are
+    // constants; masked loads and the multiply loop still use logical K.
+    assert(cuda.contains("float b[TILE][TILE + 32/TILE]"));
+    assert(cuda.contains("b_row = base + tx, b_col = first_col + y"));
+    assert(cuda.contains("b[tx][y] = b_row < k && b_col < n ? decode(x1[b_col * k + b_row])"));
+    static_assert(cuda_gemm_shared_bytes(32, true) == 8320);
+    static_assert(cuda_gemm_shared_bytes(16, true, true) == 2304);
+    static_assert(cuda_gemm_shared_bytes(16, false) == 2048);
     assert(cuda.contains("m: int = x.numel() // 172"));
     assert(cuda.contains("(*x.shape[:-1], 64), (m,), grid"));
     assert(cuda_graph_launcher(gemm, "g", false, {}, {}, {}, {172, {}}).contains("(m, n), grid"));
@@ -168,7 +221,20 @@ fixed_input_maps() {
     const auto linear = cuda_graph_launcher(affine, "m", true, {}, factors);
     assert(linear.contains("x0[(row / 3) * 74LL + (row % 3) * 148LL + (base + tx) * 2LL]"));
     assert(linear.contains("x1[col + b_row * 17LL]"));
+    assert(linear.contains("float b[TILE][TILE];"));
     assert(linear.contains("x2[col * 3LL]"));
+
+    // A logical A @ B with both factors column-major should transpose
+    // both panels. Here the leading batch axis is folded into M.
+    const std::vector<InputMap> column_major{{{2, 3, 37}, {3, 1, 6}}, {{37, 17}, {1, 37}}};
+    const KernelProgram product{KernelFamily::Gemm, 2, {}};
+    const std::string tiled = cuda_graph_launcher(product, "ab", false, {}, column_major);
+    assert(tiled.contains("float a[TILE][TILE + 32/TILE]"));
+    assert(tiled.contains("float b[TILE][TILE + 32/TILE]"));
+    assert(
+        tiled.contains("a[tx][y] = row < m && base + y < k ? decode(x0[row + (base + y) * 6LL])")
+    );
+    assert(tiled.contains("b[tx][y] = b_row < k && b_col < n ? decode(x1[b_row + b_col * 37LL])"));
 }
 
 void
@@ -201,6 +267,100 @@ fixed_row_width() {
         const auto cuda_rms = cuda_graph_launcher(norm, "r", direct, 37);
         assert(cuda_rms.contains("scalar* out, int span_1, int n_1)"));
         assert(cuda_rms.contains("args[1].numel(),), x.numel() // 37"));
+    }
+}
+
+void
+normalized_suffix() {
+    using namespace proofline::kernels;
+    using namespace proofline::kernels::emission;
+    const KernelProgram
+        layer{KernelFamily::LayerNorm, 4, {{Op::Add, {0, 1}}}, {}, false, true, {1}, {3, 37}, true};
+    const std::vector<InputMap> maps{
+        {{2, 3, 37}, {37, 74, 1}},
+        {{2, 3, 37}, {0, 37, 1}},
+        {{2, 3, 37}, {0, 74, 2}},
+        {{2, 3, 37}, {0, 37, 1}}
+    };
+    for (const bool direct : {true, false}) {
+        const std::string triton = triton_graph_launcher(
+            layer,
+            "layer",
+            TritonForm::Standard,
+            nullptr,
+            direct,
+            false,
+            {},
+            maps
+        );
+        assert(triton.contains("grid: tuple[int] = (2,)"));
+        assert(triton.contains("mean = tl.sum(row, axis=0) / 111"));
+        assert(triton.contains("row = tl.where(mask, row - mean, 0.0)"));
+        assert(triton.contains("weight = tl.load(x2 + (offsets % 111) * 2"));
+        assert(triton.contains("shift = tl.load(x3 + (offsets % 111)"));
+        assert(triton.contains("normalized * weight + shift"));
+        const std::string cuda = cuda_graph_launcher(layer, "layer", direct, {}, maps);
+        assert(cuda.contains("constexpr int width = 111;"));
+        assert(cuda.contains("(2,3,37,), (), 2,"));
+        assert(cuda.contains("row[j] = (row[j] - anchor) - mean;"));
+        assert(cuda.contains("decode(x2[((start + j) % 111) * 2LL])"));
+        assert(cuda.contains(" + decode(x3[((start + j) % 111)])"));
+    }
+
+    // An optional bias can be present without a learned scale. The
+    // parameter belongs to the affine tail, never to the prefix's data.
+    const KernelProgram shifted{KernelFamily::LayerNorm, 2, {}, {}, false, true};
+    const std::string live = emit_dynamic_norm(shifted, "shifted");
+    assert(live.contains("shift = tl.load(x1 + col") && !live.contains("weight = tl.load("));
+    assert(live.contains("epsilon: float = args[-1]"));
+    for (const bool direct : {true, false}) {
+        const std::string cuda = cuda_graph_launcher(shifted, "s", direct, {}, {}, {}, {}, true);
+        assert(cuda.contains("scalar* out, int width, float epsilon)"));
+        assert(cuda.contains(" / width + epsilon)"));
+        assert(cuda.contains("source, args[:-1], tuple(x.shape), (width,)"));
+        assert(cuda.contains("shared_bytes=width * 4, scalar=float(args[-1])"));
+    }
+    const KernelProgram rms{KernelFamily::RmsNorm, 2, {}, 1e-5, false, true, {}, {3, 37}};
+    const std::string scale = emit_launcher(rms, Backend::Triton, "scale");
+    assert(scale.contains("args[0].numel() // 111") && !scale.contains("mean = "));
+}
+
+void
+activation_modes() {
+    using namespace proofline::kernels;
+    const KernelProgram prefix{KernelFamily::Pointwise, 1, {{Op::GeluTanh, {0}}}};
+    const KernelProgram product{KernelFamily::Gemm, 2, {{Op::Gelu, {0}}}};
+    // Both formulas can occur in the same launch. In this direction only
+    // the rematerialized producer needs Triton's interpreter fallback.
+    const std::string tiled = emit_tiled_gemm(product, "mixed", &prefix);
+    assert(tiled.contains("_triton_interpret = tl.constexpr("));
+    assert(tiled.find("libdevice.tanh(") < tiled.find("tl.dot("));
+    assert(tiled.find("tl.dot(") < tiled.find("tl.erf("));
+
+    for (Backend backend : {Backend::Triton, Backend::Cuda}) {
+        for (const std::string_view name :
+             {"gelu", "gelu_tanh", "relu6", "hardswish", "hardsigmoid", "sqrt"}) {
+            const KernelProgram activation{KernelFamily::Pointwise, 1, {{parse_opcode(name), {0}}}};
+            const KernelSpec spec = kernel_spec(activation, backend, "bf16", "numerical");
+            assert(spec.ops.size() == 1 && spec.ops.front() == name);
+            assert(plan_kernel(spec, {}).supported);
+            assert(
+                plan_kernel(kernel_spec(activation, backend, "bf16", "exact"), {}).supported
+                == !name.starts_with("gelu")
+            );
+            const std::string code = emit_launcher(activation, backend, "activation");
+            const bool cuda = backend == Backend::Cuda;
+            assert(code.contains(cuda ? "erff(" : "tl.erf(") == (name == "gelu"));
+            assert(code.contains(cuda ? "tanhf(" : "libdevice.tanh(") == (name == "gelu_tanh"));
+            // A half-precision activation rounds only the returned value.
+            const std::string_view cast = cuda ? " = rounded(" : ".to(out.dtype.element_ty)";
+            const std::size_t rounding = code.find(cast);
+            assert(rounding != code.npos && rounding == code.rfind(cast));
+        }
+        for (Op op : {Op::Maximum, Op::Minimum}) {
+            const KernelProgram pair{KernelFamily::Pointwise, 2, {{op, {0, 1}}}};
+            assert(plan_kernel(pair, backend, "fp32", "exact", {}).supported);
+        }
     }
 }
 
@@ -242,6 +402,9 @@ graph_launchers() {
 
 int
 main() {
+    library_product();
+    activation_modes();
+    normalized_suffix();
     graph_launchers();
     fixed_product();
     fixed_row_width();
@@ -264,7 +427,10 @@ main() {
         const std::vector<std::int64_t> shape{17, 127};
         const auto rows = emit_kernel(softmax, backend, "fp32", "algebraic", shape);
         assert(rows.guard.block == 128);
-        assert(rows.source.contains("static={(17,127,): (128, 4)}"));
+        assert(rows.guard.warps == (backend == Backend::Triton ? 1 : 4));
+        assert(rows.source.contains(
+            "static={(17,127,): (128, " + std::to_string(rows.guard.warps) + ")}"
+        ));
     }
     const auto rejects = [](const KernelProgram& program) {
         try {
@@ -287,12 +453,13 @@ main() {
     const auto linear = emit_tiled_gemm(affine, "gate", &gate);
     const auto loop = linear.find("for step in range");
     const auto compute = linear.find("v2 = (v0 * tl.sigmoid(v0))");
-    const auto masked = linear.find("tl.where(valid, v3, 0.0).to(x0.dtype.element_ty)");
+    const auto masked = linear.find("tl.where(valid, v3, 0.0)");
     assert(loop < compute && compute < masked && masked < linear.find("tl.dot("));
     assert(linear.contains("def _kernel_gate(x0, x1, x2, x3, out, m, n, k: tl.constexpr,"));
     assert(linear.contains("tl.load(x2 + col[None, :] * k + inner[:, None]"));
     assert(linear.contains("tl.load(x3 + col, mask=col < n"));
-    assert(linear.find("acc = acc + tl.load") < linear.find("tl.where(v0 < 0.0"));
+    const auto clamp = linear.find("tl.where(v0 <= 0.0");
+    assert(clamp != linear.npos && linear.find("acc = acc + (") < clamp);
     assert(linear.contains("n: int = args[2].shape[0]"));
     assert(linear.contains("tl.store(out +"));
     assert(linear.find("tl.store(") == linear.rfind("tl.store("));
@@ -303,12 +470,19 @@ main() {
     assert(plain.contains("n: int = args[2].shape[1]"));
     const auto direct = emit_tiled_gemm(matrix, "direct");
     assert(direct.contains("num_stages=3,"));
+    // A standalone program may receive the legacy 64-row output tile.
+    // Its reduction panel must remain bounded for IEEE and producer GEMMs.
+    assert(direct.contains("tl.cdiv(k, 32)"));
+    assert(plain.contains("tl.cdiv(k, 16)"));
+
     assert(direct.contains("def _kernel_direct(x0, x1, out, m, n, k: tl.constexpr,"));
     assert(direct.contains("n: int = args[1].shape[1]"));
     const auto packed = emit_tiled_gemm(affine, "packed", &gate, true);
     assert(packed.contains("num_stages=1,"));
+    assert(packed.contains("tl.cdiv(k, 16)"));
     assert(packed.contains("def _kernel_packed(x0, x1, x2, out, m, n, k: tl.constexpr,"));
-    assert(packed.contains("k: int = args[0].shape[1] // 2"));
+    assert(packed.contains("k: int = args[0].shape[-1] // 2"));
+    assert(packed.contains("m: int = args[0].numel() // args[0].shape[-1]"));
     assert(packed.contains("offsets = row[:, None] * 2 * k"));
     assert(packed.contains("tl.load(x0 + 1 * k + offsets"));
     assert(packed.contains("tl.load(x1 + col[None, :] * k + inner[:, None]"));
@@ -326,7 +500,15 @@ main() {
         assert(binding.source.contains("'a', _launch_b,"));
         const auto site = emit_site(pointwise, backend, "fp32", "exact", domain, "a");
         const auto own = emit_binding(pointwise, backend, "fp32", "exact", domain, "a", "a");
-        assert(site.source == emit_launcher(pointwise, backend, "a") + "\n\n" + own.source);
+        assert(site.source.ends_with("\n\n" + own.source));
+        const auto launcher = emit_launcher(pointwise, backend, "a");
+        if (backend == Backend::Triton) {
+            assert(site.source.contains("@_triton_definitions.append"));
+            assert(!site.source.contains("import triton"));
+            assert(launcher.contains("import triton"));
+            assert(kernel_preamble(backend).contains("def _load_triton()"));
+        } else
+            assert(site.source.starts_with(launcher));
     }
     const auto invalid = [](auto&& emit) {
         try {

@@ -13,6 +13,10 @@ using InputStrides = std::map<std::string, Strides>;
 [[nodiscard]] bool mixed_view_layouts(std::string_view left, std::string_view right);
 [[nodiscard]] std::optional<std::int64_t> stride_product(std::int64_t step, std::int64_t count);
 [[nodiscard]] std::optional<Strides> dense_strides(const ValueType& type);
+// Output axis i reads input axis order[i]. A tensor's shape and its
+// element-stride projection must use the exact same permutation.
+[[nodiscard]] std::optional<std::vector<std::size_t>>
+permutation(const Term& term, std::size_t rank, std::span<const TensorFacts> operands);
 [[nodiscard]] std::optional<std::vector<std::size_t>>
 squeezed_axes(const Shape& shape, std::span<const TensorFacts> axes);
 

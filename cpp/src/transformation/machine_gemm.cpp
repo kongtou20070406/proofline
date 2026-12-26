@@ -21,11 +21,14 @@ allocate(
     Count n,
     Count k,
     Count stages,
-    std::span<const Count> warp_counts
+    std::span<const Count> warp_counts,
+    std::size_t shared_bytes = 0
 ) {
     const auto& limits = target.limits;
-    const double element = static_cast<double>(target.element_bytes);
-    const double scratch = (double(m) + n) * k * stages * element;
+    // The CUDA scalar tile widens before staging and pads its transposed
+    // panel. Off-chip traffic still uses the original dtype.
+    const double element = shared_bytes ? sizeof(float) : target.element_bytes;
+    const double scratch = shared_bytes ? shared_bytes : (double(m) + n) * k * stages * element;
     const double capacity = target.shared_bytes > 0 ? target.shared_bytes : limits.smem_per_sm;
     if ((capacity > 0 && scratch > capacity)
         || (limits.smem_per_cta > 0 && scratch > limits.smem_per_cta))
@@ -295,8 +298,7 @@ price(
                 const double requested = a * cols + b * rows + c;
                 const double req_eff = split > 1. ? requested - c + workspace : requested;
                 const double dram_hk = std::min(requested, cache_bound);
-                const double hk_outer =
-                    split > 1. ? std::max(0., dram_hk - c + spill) : dram_hk;
+                const double hk_outer = split > 1. ? std::max(0., dram_hk - c + spill) : dram_hk;
                 double fill = 1.;
                 if (bytes_per_sm > 0.) {
                     const double panel =
@@ -516,21 +518,38 @@ tiled_gemm(
     std::size_t block,
     std::size_t warps,
     std::size_t max_stages,
-    bool scalar_alu
+    bool scalar_alu,
+    std::size_t columns,
+    std::size_t depth,
+    std::size_t shared_bytes
 ) {
     const auto& policy = kernels::builtin_gemm_policy();
     const Count warp_count = static_cast<Count>(warps);
-    const std::size_t stages = k ? std::min(max_stages, 1 + (k - 1) / block) : 1;
-    const auto tile = allocate(target, policy, block, block, block, stages, {&warp_count, 1});
+    const std::size_t panel = depth ? depth : block;
+    const std::size_t stages = k ? std::min(max_stages, 1 + (k - 1) / panel) : 1;
+    const auto tile = allocate(
+        target,
+        policy,
+        block,
+        columns ? columns : block,
+        panel,
+        stages,
+        {&warp_count, 1},
+        shared_bytes
+    );
     if (!tile)
         return {.us = std::numeric_limits<double>::infinity(), .peak_bytes = 0.};
     Tiles fixed;
     memory(fixed, target, policy);
-    fixed.depth = block;
+    fixed.depth = panel;
     const double peak =
         scalar_alu && target.scalar_flops > 0 ? target.scalar_flops : target.peak_flops;
     const Family family = scalar_alu ? Family::FixedScalar : Family::FixedMatrix;
-    return price(target, fixed, {&*tile, 1}, family, peak, m, k, n, 1);
+    Cost cost = price(target, fixed, {&*tile, 1}, family, peak, m, k, n, 1);
+    // Fixed launch storage is a property of the emitted tile, including
+    // when the target supplies storage widths but omits throughputs.
+    cost.scratch = tile->scratch;
+    return cost;
 }
 
 Cost

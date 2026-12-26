@@ -4,9 +4,74 @@
 #include "proofline/transformation/deployment.hpp"
 
 #include <algorithm>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace proofline::transformation::deploy::syntax {
 using semantics::Term;
+
+[[nodiscard]] inline bool
+load(const Node& name) {
+    const Node* context = name.child("ctx");
+    return context && context->kind == "Load";
+}
+
+// These are lexical facts, not another operator graph. Each definition
+// has one scope shared by expression, weight and device implementations.
+class Scope {
+public:
+    Scope(const Context&, const semantics::Function&);
+
+    [[nodiscard]] std::span<const Node* const> occurrences(std::string_view) const;
+    [[nodiscard]] bool mentions(std::string_view, SourceSpan) const;
+    [[nodiscard]] const Node* reaching_store(const Node& read) const;
+    [[nodiscard]] bool stable(
+        const Node& name,
+        std::size_t after,
+        std::size_t through,
+        const std::unordered_set<const Node*>& removed = {}
+    ) const;
+    [[nodiscard]] bool movable(SourceSpan expression, std::size_t through) const;
+
+    std::unordered_map<Id, std::string_view> locals;
+    std::unordered_map<Id, Id> aliases, inlined;
+    std::vector<const Term*> effects;
+
+private:
+    struct Store {
+        std::size_t position;
+        const Node* name;
+    };
+
+    struct Occurrences {
+        std::vector<const Node*> ordered;
+        std::vector<Store> stores;
+    };
+
+    std::unordered_map<std::string_view, Occurrences> bindings_;
+    std::vector<const Node*> names_;
+};
+
+// Thread a new keyword through a definition or a call. The edit retains
+// its identity until publication, where all winning keywords compose.
+[[nodiscard]] bool keyword(
+    const Context&,
+    const Node&,
+    const std::string& name,
+    const std::string& value,
+    Alternative&
+);
+
+[[nodiscard]] inline bool
+keyword(
+    const Context& ctx,
+    const Node* node,
+    const std::string& name,
+    const std::string& value,
+    Alternative& plan
+) {
+    return node && keyword(ctx, *node, name, value, plan);
+}
 
 inline bool
 contains(SourceSpan outer, SourceSpan inner) {
@@ -65,6 +130,20 @@ operands(const Node* n, const Term& t) {
     return result;
 }
 
+// This query returns the spelling at this use, not the term that defined
+// the operand. In particular 'alias = x; f(alias)' yields 'alias' for f.
+[[nodiscard]] inline const Node*
+operand(const Context& ctx, const Term& term, std::size_t position = 0) {
+    const auto uses = operands(ctx.node(term.location), term);
+    return position < uses.size() ? uses[position] : nullptr;
+}
+
+[[nodiscard]] inline std::string_view
+local_operand(const Context& ctx, const Term& term, std::size_t position = 0) {
+    const Node* use = operand(ctx, term, position);
+    return use && use->kind == "Name" ? use->text("id") : std::string_view{};
+}
+
 inline const Node*
 assigned(const Node* stmt) {
     if (!stmt)
@@ -95,53 +174,21 @@ splice(const Context& ctx, SourceSpan outer, std::vector<TextEdit> edits) {
     std::ranges::sort(edits, {}, [](const TextEdit& edit) { return edit.span.begin; });
     std::string text;
     std::size_t next = outer.begin;
-    for (const auto& [span, replacement] : edits) {
-        if (!contains(outer, span) || span.begin < next || replacement.empty())
+    for (const TextEdit& edit : edits) {
+        const SourceSpan span = edit.span;
+        if (!contains(outer, span) || span.begin < next || edit.replacement.empty())
             return {};
         text.append(ctx.text({outer.file, next, span.begin}));
-        text.append(replacement);
+        text.append(edit.replacement);
         next = span.end;
     }
     text.append(ctx.text({outer.file, next, outer.end}));
     return text;
 }
 
-inline TextEdit
-remove(const Context& ctx, const Node& statement) {
-    // Keep trailing comments outside the AST span. A one-line suite or an
-    // otherwise empty branch still needs a statement after dead code removal.
-    SourceSpan span = statement.location;
-    const auto& text = ctx.files[span.file].text;
-    const auto begin = text.find_last_of("\n\r", span.begin);
-    const auto start = begin == std::string::npos ? 0 : begin + 1;
-    const auto rest = text.find_first_not_of(" \t", span.end);
-    if (text.find_first_not_of(" \t", start) != span.begin
-        || (rest != std::string::npos && text[rest] == ';'))
-        return {span, "pass"};
-    const auto* parent = ctx.parent(&statement);
-    if (!parent || std::ranges::none_of(parent->fields, [&](const auto& field) {
-            const auto siblings = field.children();
-            return siblings.size() > 1
-                   && std::ranges::find(siblings, &statement) != siblings.end()
-                   && std::ranges::any_of(siblings, [](const auto* item) {
-                          return item
-                                 && item->kind != "Assign"
-                                 && item->kind != "Expr"
-                                 && item->kind != "AnnAssign";
-                      });
-        }))
-        return {span, "pass"};
-    if (rest != std::string::npos && text[rest] == '#')
-        return {{span.file, span.begin, rest}, ""};
-    span.begin = start;
-    span.end = rest == std::string::npos ? text.size() : rest + 1;
-    if (rest != std::string::npos
-        && text[rest] == '\r'
-        && span.end < text.size()
-        && text[span.end] == '\n')
-        ++span.end;
-    return {span, ""};
-}
+// Remove a contiguous range of private statements in a single suite.
+// A semicolon separating two retained expressions stays with the caller.
+[[nodiscard]] TextEdit remove(const Context&, const Node& first, const Node* through = nullptr);
 
 // AST locations end before a trailing comment but include comments inside
 // a parenthesized expression. Retain the latter in the replacement, treating

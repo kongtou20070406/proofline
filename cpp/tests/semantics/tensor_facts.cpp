@@ -148,6 +148,42 @@ main() {
     assert(feature.type.shape == Shape({"B", "16", "16", "16"}) && feature.flops == "294912*B");
     assert(feature.constraints.empty());
 
+    const auto direct = evaluate(
+        "conv2d",
+        {image, tensor({"16", "4", "3", "3"})},
+        {{"stride", "2"}, {"padding", "1"}, {"groups", "2"}}
+    );
+    assert(direct.type.shape == feature.type.shape && direct.flops == feature.flops);
+    const auto transposed = evaluate(
+        "conv_transpose2d",
+        {image, tensor({"8", "4", "3", "3"})},
+        {{"stride", "2"}, {"padding", "1"}, {"groups", "4"}, {"output_padding", "1"}}
+    );
+    assert(transposed.type.shape == up.type.shape && transposed.flops == up.flops);
+    const auto vector = tensor({"8"});
+    assert(evaluate("matmul", {vector, tensor({"8", "17"})}).type.shape == Shape({"17"}));
+    assert(evaluate("linear", {vector, tensor({"17", "8"})}).type.shape == Shape({"17"}));
+    const auto reversed =
+        evaluate("linear", {tensor({"17", "8"}), vector}, {{"keywords", "weight,input"}});
+    assert(reversed.type.shape == Shape({"17"}));
+    const auto broadcast =
+        evaluate("add", {tensor({"2", "8"}), vector}, {{"keywords", "other,input"}});
+    assert(broadcast.type.shape == Shape({"2", "8"}));
+    const auto ids = evaluate("arange", {scalar("8"), scalar("-3"), scalar("-3")});
+    assert(ids.type.shape == Shape({"4"}) && ids.type.dtype == "int64");
+    const auto words = evaluate("embedding", {ids, tensor({"10", "7"})});
+    assert(words.type.shape == Shape({"4", "7"}) && words.type.dtype == "bf16");
+    const auto fields = evaluate("list", {scalar("2"), scalar("3")});
+    assert(!evaluate("list", {fields}).dimensions);
+    assert(evaluate("cat", {words, words}, {{"dim", "-1"}}).type.shape == Shape({"4", "14"}));
+    assert(evaluate("stack", {words, words}, {{"dim", "-1"}}).type.shape == Shape({"4", "7", "2"}));
+    const auto tail = evaluate(
+        "slice",
+        {words},
+        {{"dim", "-1"}, {"start", "-3"}, {"end", "9223372036854775807"}}
+    );
+    assert(tail.type.shape == Shape({"4", "3"}));
+
     const auto opaque = evaluate("call", {x});
     assert(!opaque.type.shape && opaque.flops.empty());
     const auto branches = evaluate("phi", {scalar("dynamic"), x, feature});

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "proofline/semantics/semantic_program.hpp"
 #include "proofline/transformation/machine_plan.hpp"
 
 #include <compare>
@@ -7,6 +8,10 @@
 #include <optional>
 #include <span>
 #include <vector>
+
+namespace proofline::transformation::deploy {
+struct Analysis;
+}
 
 namespace proofline::transformation::train_memory {
 
@@ -39,6 +44,36 @@ struct Schedule {
     machine::Cost cost;
     double retained_bytes{}; // At the end of forward, before backward starts.
 };
+
+// A direct container call is its own invocation. In a loop, the carried
+// input belongs to the body and incoming/outgoing to the enclosing scope.
+struct Stack {
+    semantics::Id site, invoke, input, incoming, outgoing;
+    std::size_t depth;
+
+    [[nodiscard]] bool
+    direct() const {
+        return site == invoke;
+    }
+
+    bool operator==(const Stack&) const = default;
+};
+
+// Each cut represents either ordered containers (one block per iteration)
+// or explicit operations (one SSA exit per block). Alternatives begin with
+// the original forward. Different edge shapes may require per-visit prices
+// for the same set of schedules, in the order of Analysis::invocations.
+struct Cut {
+    std::string symbol;
+    std::vector<semantics::Id> origins;
+    std::vector<Stack> stacks;
+    std::vector<semantics::Id> exits;
+    std::vector<Schedule> alternatives;
+    std::vector<std::vector<machine::Cost>> visits;
+};
+
+using Plans = std::vector<Cut>;
+[[nodiscard]] Plans plan(const deploy::Analysis&);
 
 // Original schedule first, then the nondominated latency/peak alternatives.
 // Segments may abut. Each crosses only replayable blocks and replays at most once.

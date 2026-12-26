@@ -192,6 +192,7 @@ def _export(
     shape: list[int] | dict[str, list[int]],
     *,
     frozen: bool = False,
+    choices: dict[str, str] | None = None,
 ) -> tuple[nn.Module, nn.Module]:
     root: Path = directory / "original"
     root.mkdir()
@@ -207,6 +208,7 @@ def _export(
         semantics="numerical",
         inference=True,
         frozen=frozen,
+        profile={"choices": choices} if choices else None,
         emit_source=output,
     )
     assert path.read_text(encoding="utf-8") == source
@@ -343,7 +345,18 @@ class Vision(nn.Module):
 def test_reuse_then_reload_and_retrain(
     tmp_path: Path, entry: str, shape: list[int], products: list[tuple[int, int]]
 ) -> None:
-    reference, candidate = _export(tmp_path, _AFFINE, entry, shape, frozen=True)
+    # Exercise checkpoint replacement for the packed implementation even
+    # when three escaping slices make it more expensive than the original.
+    reference, candidate = _export(
+        tmp_path,
+        _AFFINE,
+        entry,
+        shape,
+        frozen=True,
+        choices={"pack_projections": "split_materialized"}
+        if entry == "Branches"
+        else None,
+    )
     x: Tensor = torch.randn(shape)
     with torch.inference_mode():
         torch.testing.assert_close(candidate(x), reference(x), rtol=1e-4, atol=1e-5)
@@ -354,6 +367,7 @@ def test_reuse_then_reload_and_retrain(
         if entry == "Vision":
             assert not any("batch_norm" in op for op in trace.ops)
         if entry == "Branches":
+            assert isinstance(output, tuple)
             assert all(t.is_contiguous() for t in output)
             assert len({t.untyped_storage().data_ptr() for t in output}) == 3
 
@@ -379,6 +393,33 @@ def test_reuse_then_reload_and_retrain(
     torch.testing.assert_close(candidate.state_dict(), reference.state_dict())
     with torch.inference_mode():
         torch.testing.assert_close(candidate.eval()(x), reference.eval()(x))
+
+
+def test_escaping_outputs_charge_the_work_of_independent_storage(
+    tmp_path: Path,
+) -> None:
+    source: Path = tmp_path / "affine.py"
+    source.write_text(_AFFINE, encoding="utf-8")
+    report: dict[str, Any] = compile_files(
+        source,
+        stage="optimize",
+        entry="Branches",
+        inputs={"x": [32, 16]},
+        inference=True,
+        frozen=True,
+        semantics="numerical",
+    )
+    pack: dict[str, Any] = next(
+        row
+        for row in report["deployment"]["decisions"]
+        if row["rule"] == "pack_projections"
+    )
+    before, after = pack["alternatives"]
+    assert before["cost"]["launches"] == 3
+    assert after["cost"]["launches"] == 4  # One product, then three copies.
+    assert before["cost"]["bytes"] < after["cost"]["bytes"]
+    assert before["peak_bytes"] < after["peak_bytes"]
+    assert pack["selected"] == "original"
 
 
 def test_sibling_projections_do_not_share_an_unexecuted_binding(tmp_path: Path) -> None:

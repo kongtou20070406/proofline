@@ -81,8 +81,9 @@ select(
             return op != "constant";
         })
     );
-    const std::size_t base_steps =
-        (kernel.family == "rmsnorm" || kernel.family == "softmax") ? 5 : 0;
+    const std::size_t base_steps = kernel.family == "layernorm"                                 ? 7
+                                   : (kernel.family == "rmsnorm" || kernel.family == "softmax") ? 5
+                                                                                                : 0;
     const std::size_t steps = std::max<std::size_t>(1, epilogue_ops + base_steps);
 
     double elem_bytes = target ? target->storage_bytes(kernel.dtype) : 0.;

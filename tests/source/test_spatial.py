@@ -449,11 +449,27 @@ def test_row_nonlocal_operations_keep_the_full_extent(
     tmp_path: Path, model: str
 ) -> None:
     path: Path = _source(tmp_path, model)
-    report: Record = _optimize(path, [1, 2, 47, 19], objective="memory")
-    assert not any(
-        row["selected"].startswith("strips_")
-        for row in report["deployment"]["decisions"]
+    deployed: Path = tmp_path / "nonlocal"
+    report: Record = _optimize(
+        path, [1, 2, 47, 19], objective="memory", emit_source=deployed
     )
+    # A full nonlocal result can feed a distinct, local suffix. The first
+    # convolution must see the whole image even when that suffix is tiled.
+    for cut in report["optimization"]["spatial_choices"]:
+        assert all(conv["member"] == "down" for conv in cut["convolutions"])
+    reference, candidate = _pair(path, deployed)
+    with torch.inference_mode():
+        image: Tensor = torch.randn(1, 2, 47, 19)
+        image[..., 0, :] = 4.0
+        image[..., -1, :] = -4.0
+        with _Convolutions() as original:
+            expected: Tensor = reference(image)
+        with _Convolutions() as calls:
+            result: Tensor = candidate(image)
+        torch.testing.assert_close(result, expected)
+        assert [shape for shape in calls.inputs if shape[1] == 2] == [
+            original.inputs[0]
+        ]
 
 
 def test_nested_sequential_has_one_parent_result_and_addressable_children(
@@ -542,3 +558,80 @@ def test_spatial_expression_preserves_python_bindings(
         if expect_strips:
             assert _site(report)["selected"].startswith("strips_")
             assert len(calls.inputs) > 2
+
+
+def test_module_and_functional_windows_share_geometry(tmp_path: Path) -> None:
+    path: Path = _source(
+        tmp_path,
+        """from torch import Tensor, nn
+from torch.nn import functional as F
+class Image(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.filters = nn.ModuleList([nn.Conv2d(2, 32, 3), nn.Conv2d(32, 2, 3)])
+
+    def forward(self, x):
+        z: Tensor = F.conv2d(x, self.filters[0].weight, self.filters[0].bias, padding=(1, 1))
+        return self.filters[1](F.leaky_relu(negative_slope=0.1, input=z))
+""",
+    )
+    output: Path = tmp_path / "strip"
+    report: Record = _optimize(
+        path, [2, 2, 49, 29], objective="memory", emit_source=output
+    )
+    (cut,) = report["optimization"]["spatial_choices"]
+    assert [entry["kind"] for entry in cut["convolutions"]] == ["functional", "module"]
+    assert _site(report)["selected"].startswith("strips_")
+    reference, candidate = _pair(path, output)
+    with torch.inference_mode():
+        image: Tensor = torch.randn(2, 2, 49, 29)
+        with _Convolutions() as calls:
+            actual: Tensor = candidate(image)
+        assert len(calls.inputs) > 2
+        torch.testing.assert_close(actual, reference(image))
+
+
+def test_composed_functional_windows_follow_live_parent_slots(tmp_path: Path) -> None:
+    source: Path = _source(
+        tmp_path,
+        """from torch import nn
+from torch.nn import functional as F
+
+class First(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weights = nn.Conv2d(3, 32, 3)
+        self.padding = 1
+        self.stride = 1
+
+    def forward(self, image):
+        return F.conv2d(image, self.weights.weight, padding=self.padding,
+                        stride=self.stride).relu()
+
+class Image(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.stem = First()
+        self.output = nn.Conv2d(32, 3, 3, padding=1)
+
+    def forward(self, x):
+        return self.output(self.stem(x))
+""",
+    )
+    deployed: Path = tmp_path / "composed"
+    report: Record = _optimize(
+        source, [1, 3, 65, 36], objective="memory", emit_source=deployed
+    )
+    site: Record = _site(report)
+    assert site["symbol"].endswith("Image.forward")
+    assert site["selected"].startswith("strips_")
+    reference, candidate = _pair(source, deployed)
+    with torch.inference_mode():
+        for pad, step in ((1, 1), ((0, 1), (2, 1)), ("valid", 3)):
+            reference.stem.padding = candidate.stem.padding = pad
+            reference.stem.stride = candidate.stem.stride = step
+            image: Tensor = torch.randn(1, 3, 65, 36)
+            with _Convolutions() as calls:
+                actual: Tensor = candidate(image)
+            torch.testing.assert_close(actual, reference(image))
+            assert max(shape[-2] for shape in calls.inputs if shape[1] == 3) < 65

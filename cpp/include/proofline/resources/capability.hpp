@@ -12,6 +12,8 @@ namespace proofline::resources {
 struct Atom {
     std::string family;
     occupancy::Count m, n, k;
+
+    bool operator==(const Atom&) const = default;
 };
 
 enum class Eligibility { Native, Scalar, Dequantize, Unknown, Unsupported };

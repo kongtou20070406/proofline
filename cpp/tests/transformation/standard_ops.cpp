@@ -1,10 +1,16 @@
-#include "../../src/transformation/standard_ops.hpp"
+#include "proofline/transformation/graph_fusion.hpp"
+#include "proofline/transformation/standard_pattern.hpp"
+
+#include <algorithm>
 
 #include <cassert>
 
 namespace {
 using namespace proofline::semantics;
-using proofline::transformation::deploy::is_last_axis_norm;
+namespace ir = proofline::transformation::tensor_ir;
+namespace fusion = proofline::transformation::graph_fusion;
+namespace rewrites = proofline::transformation::rewrites;
+using ir::is_last_axis_norm;
 
 Term
 literal(Id id, const char* type, const char* value) {
@@ -62,30 +68,108 @@ row_summary() {
               {7, "return", {6}, Effect::Host}},
          .outputs = {6}}
     );
+    const Modules modules(program);
     const Function& caller = program.functions[1];
     Function& helper = program.functions[0];
-    assert(is_last_axis_norm(program, caller));
-    assert(is_last_axis_norm(program, helper));
+    assert(is_last_axis_norm(modules, caller));
+    assert(is_last_axis_norm(modules, helper));
+
+    // The caller has no filename, AST, target hardware, or runtime. Its
+    // candidate must still include the helper and the learned scale.
+    const rewrites::RewritePolicy policy{.numerics = rewrites::Numerics::Numerical};
+    const ir::Module module = ir::optimize(program, policy);
+    const ir::Function& optimized = module.functions[1];
+    const auto choices = fusion::plan(optimized, {.numerics = policy.numerics});
+    const auto norm = std::ranges::find_if(choices, [](const auto& choice) {
+        return choice.pattern && choice.pattern->op == "rms_norm" && choice.root == 6;
+    });
+    assert(norm != choices.end());
+    assert(norm->members == std::vector<Id>({2, 3, 4, 6}));
+    const auto named = std::ranges::find(
+        norm->alternatives,
+        fusion::Strategy::NamedLibrary,
+        &fusion::Candidate::strategy
+    );
+    assert(named != norm->alternatives.end());
+    assert(named->library_call && named->launches.empty() && named->library == std::vector<Id>{6});
+    const auto generated =
+        std::ranges::find(norm->alternatives, fusion::Strategy::Fuse, &fusion::Candidate::strategy);
+    assert(generated != norm->alternatives.end());
+    const auto& kernel = generated->launches.front().kernel;
+    assert(kernel.inputs == std::vector<Id>({1, 5}));
+    assert(kernel.program.epsilon == 1e-6);
+    assert(kernel.program.bias);
+    assert(!norm->id.empty());
+    assert(optimized.patterns.back().absorbed_calls == std::vector<Id>({3}));
+    assert(optimized.patterns.back().fp32_only);
+
+    helper.terms[2].type.shape = Shape{"batch", "n"};
+    helper.terms[6].inputs.back() = 3; // Positive dim=1 rather than dim=-1.
+    assert(ir::last_axis_norm_rank(modules, helper) == 2);
+    assert(ir::last_axis_norm_rank(modules, caller) == 2);
+    assert(!is_last_axis_norm(modules, caller));
+    helper.terms[6].inputs.back() = 4;
+    helper.terms[2].type.shape.reset();
     helper.terms[3].attributes["value"] = "2";
-    assert(!is_last_axis_norm(program, caller));
+    assert(!is_last_axis_norm(modules, caller));
     helper.terms[3].attributes["value"] = "1";
     helper.terms[5].attributes["value"] = "False";
-    assert(!is_last_axis_norm(program, caller));
+    assert(!is_last_axis_norm(modules, caller));
     helper.terms[5].attributes["value"] = "True";
     helper.terms[2] = {2, "mul", {1, 1}};
-    assert(is_last_axis_norm(program, caller));
+    assert(is_last_axis_norm(modules, caller));
     helper.terms[2].inputs[1] = 0;
-    assert(!is_last_axis_norm(program, caller));
+    assert(!is_last_axis_norm(modules, caller));
     helper.terms[2].inputs[1] = 1;
     program.models.front().members.front().type.shape = Shape{"sequence", "n"};
-    assert(!is_last_axis_norm(program, caller));
+    assert(!is_last_axis_norm(modules, caller));
     program.models.front().members.front().type.shape = Shape{"n"};
     helper.terms.push_back({12, "callback", {1}, Effect::Opaque});
-    assert(!is_last_axis_norm(program, caller));
+    assert(!is_last_axis_norm(modules, caller));
+}
+
+void
+closed_cones() {
+    // IDs deliberately differ from execution order. This expression has a
+    // diamond-shaped region; naming the exponential leaves one definition.
+    Function fn{
+        .symbol = "distribution",
+        .terms =
+            {{.id = 20, .op = "argument", .type = {Shape{"n", "32"}}},
+             {.id = 9, .op = "exp", .inputs = {20}, .type = {Shape{"n", "32"}}},
+             {.id = 40,
+              .op = "sum",
+              .inputs = {9},
+              .attributes = {{"dim", "-1"}, {"keepdim", "true"}}},
+             {6, "div", {9, 40}}},
+        .outputs = {6}
+    };
+    const rewrites::RewritePolicy policy{.numerics = rewrites::Numerics::Numerical};
+    auto patterns = [&] { return ir::optimize_function(fn, policy).patterns; };
+    const auto result = patterns();
+    assert(result.size() == 1);
+    assert(result.front().op == "softmax");
+    assert(result.front().inputs == std::vector<Id>{20});
+    assert(result.front().members == std::vector<Id>({9, 40, 6}));
+    assert(ir::optimize_function(fn).patterns.empty());
+    fn.outputs.push_back(9);
+    assert(patterns().empty());
+    fn.outputs.pop_back();
+    fn.terms.back().attributes["rounding_mode"] = "floor";
+    assert(patterns().empty());
+    fn.terms.back().attributes.clear();
+    fn.terms[2].attributes["dim"] = "0";
+    assert(patterns().empty());
+    fn.terms[2].attributes["dim"] = "1";
+    assert(patterns().size() == 1);
+    assert(patterns().front().rank == 2);
+    fn.terms[2].dependencies = {9};
+    assert(patterns().empty());
 }
 } // namespace
 
 int
 main() {
     row_summary();
+    closed_cones();
 }

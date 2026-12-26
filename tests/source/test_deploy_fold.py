@@ -295,3 +295,106 @@ def test_static_fold_specializes_only_selected_layers(tmp_path: Path) -> None:
         reference.encoder.normalize.running_mean.fill_(0.75)
         candidate.load_state_dict(reference.state_dict(), strict=True)
         torch.testing.assert_close(compiled(x), reference(x))
+
+
+@pytest.mark.parametrize("dispatch", ["static", "multiversion"])
+@pytest.mark.parametrize(
+    ("filter_type", "moment_type", "operation", "shape"),
+    [
+        (
+            "nn.Linear(4, 6)",
+            "nn.BatchNorm1d(6)",
+            """return F.batch_norm(self.mix(x), self.bn.running_mean, self.bn.running_var,
+                            training=self.training)""",
+            (7, 4),
+        ),
+        (
+            "nn.Linear(4, 6, bias=False)",
+            "nn.BatchNorm1d(6)",
+            """return self.bn(F.linear(x, self.mix.weight, self.mix.bias))""",
+            (7, 4),
+        ),
+        (
+            "nn.Linear(4, 6)",
+            "nn.BatchNorm1d(6)",
+            """y = torch.addmm(self.mix.bias, x, self.mix.weight.T)
+        return F.batch_norm(y, self.bn.running_mean, self.bn.running_var,
+                            weight=self.bn.weight, bias=self.bn.bias, eps=0.01)""",
+            (7, 4),
+        ),
+        (
+            "nn.Conv2d(4, 6, 3)",
+            "nn.BatchNorm2d(6)",
+            """y = F.conv2d(x, self.mix.weight, self.mix.bias, padding=1, stride=2)
+        return self.bn(y)""",
+            (2, 4, 5, 6),
+        ),
+        (
+            "nn.ConvTranspose2d(4, 6, 3, groups=2)",
+            "nn.BatchNorm2d(6, affine=False)",
+            """return F.batch_norm(self.mix(x), self.bn.running_mean, self.bn.running_var)""",
+            (2, 4, 5, 6),
+        ),
+    ],
+)
+def test_folding_consumes_explicit_and_implicit_state_ports(
+    tmp_path: Path,
+    dispatch: Dispatch,
+    filter_type: str,
+    moment_type: str,
+    operation: str,
+    shape: tuple[int, ...],
+) -> None:
+    source: str = f"""import torch
+from torch import nn
+from torch.nn import functional as F
+class Network(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.mix = {filter_type}
+        self.bn = {moment_type}
+
+    def forward(self, x):
+        {operation}
+"""
+    reference, candidate = _export(tmp_path, source, folds=1, dispatch=dispatch)
+    sample: torch.Tensor = torch.randn(shape)
+    with torch.inference_mode():
+        for offset in (0.25, 1.0):
+            reference.bn.running_mean.fill_(offset)
+            reference.bn.running_var.uniform_(0.5, 1.5)
+            candidate.load_state_dict(reference.state_dict(), strict=True)
+            torch.testing.assert_close(candidate(sample), reference(sample))
+    if dispatch == "multiversion":
+        if reference.mix.bias is None:
+            for model in (candidate, reference):
+                model.mix.bias = torch.nn.Parameter(torch.ones(6))
+            with torch.inference_mode():
+                torch.testing.assert_close(candidate(sample), reference(sample))
+        for model in (candidate, reference):
+            model.train()(sample).sum().backward()
+        torch.testing.assert_close(candidate.mix.weight.grad, reference.mix.weight.grad)
+        torch.testing.assert_close(candidate.bn.running_mean, reference.bn.running_mean)
+
+
+@pytest.mark.parametrize("dispatch", ["static", "multiversion"])
+def test_sequential_uses_slots_at_the_splat(tmp_path: Path, dispatch: Dispatch) -> None:
+    source: str = """from torch import nn
+class Network(nn.Module):
+    def __init__(self):
+        super().__init__()
+        layers = [nn.Linear(8, 8), nn.BatchNorm1d(8)]
+        layers.append(nn.ReLU())
+        layers += [nn.Linear(8, 8)]
+        layers.extend((nn.BatchNorm1d(8), nn.Sigmoid()))
+        self.body = nn.Sequential(*layers)
+        layers.append(nn.Identity())
+
+    def forward(self, sample):
+        return self.body(sample)
+"""
+    reference, candidate = _export(tmp_path, source, folds=1, dispatch=dispatch)
+    sample: torch.Tensor = torch.randn((7, 8))
+    with torch.inference_mode():
+        torch.testing.assert_close(candidate(sample), reference(sample))
+        assert tuple(candidate.state_dict()) == tuple(reference.state_dict())

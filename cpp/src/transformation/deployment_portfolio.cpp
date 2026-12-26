@@ -1,13 +1,14 @@
 #include "deployment_portfolio.hpp"
 #include "demand_attention_cost.hpp"
 #include "deployment_selection.hpp"
-#include "proofline/transformation/edit_policy.hpp"
+#include "interval_schedule.hpp"
 #include "train_timeline.hpp"
 
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
 
 namespace proofline::transformation::deploy {
 namespace {
@@ -182,6 +183,98 @@ struct Original {
     bool priced;
 };
 
+// Native clients can submit regions without SSA members. An explicit
+// container range has an invocation-local axis. Plain edits retain the
+// older per-file convention, disjoint from any container's coordinates.
+struct UnboundRange {
+    std::string_view symbol;
+    std::optional<Id> call;
+    Index file, begin, end;
+
+    explicit UnboundRange(const Family& family)
+        : symbol(family.symbol),
+          file(family.anchor.file),
+          begin(family.anchor.begin),
+          end(family.anchor.end) {
+        if (!family.alternatives.empty() && family.alternatives.front().slots) {
+            const SlotRange& slots = *family.alternatives.front().slots;
+            call = slots.call;
+            file = 0;
+            begin = slots.begin;
+            end = slots.end;
+        }
+    }
+
+    auto operator<=>(const UnboundRange&) const = default;
+
+    bool
+    contains(const UnboundRange& other) const {
+        return symbol == other.symbol
+               && call == other.call
+               && file == other.file
+               && begin <= other.begin
+               && other.end <= end;
+    }
+};
+
+// A region's original quote can still be live when a narrower replacement
+// leaves a materialized boundary tensor. The selected implementation must
+// account for every operation in the quoted region, in the same function.
+// A source span can contain several Sequential slots, and a single fusion
+// can consume operations from several nonadjacent statements.
+std::vector<Original>
+original_regions(
+    const Families& families,
+    const CoverageIndex& coverage,
+    const std::vector<Offer>& offers,
+    const std::vector<Selection>& choices
+) {
+    std::map<UnboundRange, Indices> unbound;
+    std::vector<Original> result;
+    result.reserve(choices.size());
+    for (Index i = 0; i < choices.size(); ++i) {
+        const Selection& choice = choices[i];
+        const bool priced =
+            std::ranges::any_of(choice.decision.variants, [](const machine::Variant& variant) {
+                return variant.legal && machine::peak(variant);
+            });
+        result.push_back({i, {}, priced});
+        if (!coverage.covered(i).empty())
+            continue;
+        const UnboundRange range(families[i]);
+        if ((range.call || choice.anchor.known()) && range.begin < range.end)
+            unbound[range].push_back(i);
+    }
+
+    for (Index i = 0; i < offers.size(); ++i) {
+        const Offer& offer = offers[i];
+        const Indices& covered = coverage.covered(offer.family);
+        if (!covered.empty()) {
+            for (const Index other : covered)
+                result[other].covered_by.push_back(i);
+            continue;
+        }
+
+        const UnboundRange range(families[offer.family]);
+        const auto same = unbound.find(range);
+        if (same == unbound.end()) {
+            result[offer.family].covered_by.push_back(i);
+            continue;
+        }
+        for (const Index family : same->second)
+            result[family].covered_by.push_back(i);
+        for (const Index conflict : offer.conflicts) {
+            const Index other = offers[conflict].family;
+            Indices& replacements = result[other].covered_by;
+            if (coverage.covered(other).empty()
+                && range.contains(UnboundRange(families[other]))
+                && (replacements.empty() || replacements.back() != i))
+                replacements.push_back(i);
+        }
+    }
+    return result;
+}
+
 struct Problem {
     Indices offers;
     Indices originals;
@@ -192,66 +285,22 @@ constexpr Index absent = std::numeric_limits<Index>::max();
 class Planner {
 public:
     Planner(
+        const Families& families,
+        const CoverageIndex& coverage,
         const std::vector<Offer>& offers,
         const std::vector<Selection>& choices,
         const machine::Target* target,
         const TrainingTimeline& timeline
     )
-        : offers_(offers),
+        : families_(families),
+          coverage_(coverage),
+          offers_(offers),
           choices_(choices),
           timeline_(timeline),
           memory_(target && target->objective == machine::Objective::Memory),
           budget_(target ? target->memory_budget : std::nullopt),
           parent_(offers.size(), absent),
-          ids_(offers.size(), absent) {
-        // A nested, narrower cut may leave a materialized boundary tensor
-        // live for a larger one. Only a priced covering cut can retire that
-        // larger cut's original storage.
-        std::vector<Indices> coverage(choices.size());
-        // A latency query discards slower alternatives before conflict
-        // construction. The original workspace of a discarded family
-        // still belongs to the same output producer as a winning fusion.
-        // Resolve equal source cuts independently of the profitable offers.
-        using Producer = std::tuple<Index, Index, Index>;
-        std::map<Producer, Indices> owners;
-        for (Index i = 0; i < choices.size(); ++i) {
-            const auto span = choices[i].anchor;
-            if (span.known() && span.begin < span.end)
-                owners[{span.file, span.begin, span.end}].push_back(i);
-        }
-        for (Index i = 0; i < offers.size(); ++i) {
-            const auto& offer = offers[i];
-            coverage[offer.family].push_back(i);
-            if (!machine::peak(variant(i)))
-                continue;
-            const auto outer = choices[offer.family].anchor;
-            const auto same = owners.find({outer.file, outer.begin, outer.end});
-            if (same != owners.end())
-                for (const Index family : same->second)
-                    if (family != offer.family)
-                        coverage[family].push_back(i);
-            for (const Index other : offer.conflicts) {
-                const Index family = offers[other].family;
-                const auto inner = choices[family].anchor;
-                if (outer != inner
-                    && outer.file == inner.file
-                    && outer.begin <= inner.begin
-                    && inner.end <= outer.end)
-                    coverage[family].push_back(i);
-            }
-        }
-        for (Index i = 0; i < coverage.size(); ++i) {
-            auto& indices = coverage[i];
-            std::ranges::sort(indices);
-            const auto duplicates = std::ranges::unique(indices);
-            indices.erase(duplicates.begin(), duplicates.end());
-            const bool priced =
-                std::ranges::any_of(choices[i].decision.variants, [](const auto& variant) {
-                    return variant.legal && machine::peak(variant);
-                });
-            originals_.push_back({i, std::move(indices), priced});
-        }
-    }
+          ids_(offers.size(), absent) {}
 
     Indices
     run(double floor) {
@@ -280,14 +329,16 @@ public:
         for (Index i = 0; i < offers_.size(); ++i)
             if (!pinned[i] && !excluded[i])
                 work.offers.push_back(i);
-        if (memory_ || budget_)
+        if (memory_ || budget_) {
+            originals_ = original_regions(families_, coverage_, offers_, choices_);
             for (Index i = 0; i < originals_.size(); ++i) {
                 const auto& original = originals_[i];
                 if (original.priced && !std::ranges::any_of(original.covered_by, [&](Index j) {
-                        return pinned[j];
+                        return pinned[j] && machine::peak(variant(j));
                     }))
                     work.originals.push_back(i);
             }
+        }
         Frontier frontier = solve(work);
         for (auto& plan : frontier) {
             plan.add(fixed);
@@ -305,7 +356,7 @@ public:
     // Reconstruct from the installed cuts: an absorbed helper contributes
     // neither its fast implementation nor its original workspace.
     Storage
-    storage(const Indices& members, double floor) const {
+    storage(const Indices& members, double floor) {
         Schedule plan;
         plan.storage.workspace_bytes = floor;
         std::vector<bool> installed(offers_.size());
@@ -313,10 +364,21 @@ public:
             installed[i] = true;
             plan.include(choices_, offers_[i].family, offers_[i].variant);
         }
-        for (const Original& baseline : originals_)
-            if (choices_[baseline.family].calls
-                && !std::ranges::any_of(baseline.covered_by, [&](Index i) { return installed[i]; }))
-                plan.include(choices_, baseline.family, 0);
+        // A latency-only query needs a coverage index only for a mix of
+        // retained originals and installed replacements.
+        if (members.size() < choices_.size()) {
+            if (originals_.empty() && !members.empty())
+                originals_ = original_regions(families_, coverage_, offers_, choices_);
+            for (Index family = 0; family < choices_.size(); ++family) {
+                if (!choices_[family].calls)
+                    continue;
+                if (members.empty()
+                    || !std::ranges::any_of(originals_[family].covered_by, [&](Index i) {
+                           return installed[i];
+                       }))
+                    plan.include(choices_, family, 0);
+            }
+        }
         plan.price_tape(timeline_);
         return plan.storage;
     }
@@ -354,7 +416,136 @@ private:
 
     bool
     covered(Index original, Index offer) const {
-        return std::ranges::binary_search(originals_[original].covered_by, offer);
+        return machine::peak(variant(offer))
+               && std::ranges::binary_search(originals_[original].covered_by, offer);
+    }
+
+    bool
+    same_axis(Index first, Index other) const {
+        const Offer& a = offers_[first];
+        const Offer& b = offers_[other];
+        if (!a.interval || !b.interval)
+            return false;
+        if (a.slots || b.slots)
+            return a.slots
+                   && b.slots
+                   && a.slots->call == b.slots->call
+                   && choices_[a.family].symbol == choices_[b.family].symbol;
+        return choices_[a.family].anchor.file == choices_[b.family].anchor.file;
+    }
+
+    // With only temporary storage, a sequential plan's peak is one of
+    // the quoted peaks. At a given capacity every larger original must be
+    // retired. Intervals that can retire the same original must overlap,
+    // so the number retired is additive across a compatible selection.
+    // Keep the full frontier: another component may have a larger workspace
+    // floor or may retain snapshots that change the available capacity.
+    std::optional<Frontier>
+    workspace_frontier(
+        const Indices& group,
+        const Indices& active,
+        std::span<const rewrites::Site> sites,
+        const Schedule& constant
+    ) const {
+        std::vector<double> levels{0.};
+        std::vector<std::optional<double>> peaks;
+        std::unordered_map<Index, Index> position;
+        for (Index i : group) {
+            const machine::Variant& option = variant(i);
+            if (option.cost.retained_bytes
+                || choices_[offers_[i].family].rule == "activation_checkpoint")
+                return {};
+            position.emplace(i, peaks.size());
+            peaks.push_back(machine::peak(option));
+            if (peaks.back())
+                levels.push_back(*peaks.back());
+        }
+
+        struct Obligation {
+            double bytes;
+            Indices covers;
+        };
+
+        std::vector<Obligation> obligations;
+        Indices quantified(group.size());
+        Index unknown = 0;
+        for (Index j : active) {
+            const Original& original = originals_[j];
+            const Selection& site = choices_[original.family];
+            const machine::Variant& reference = site.decision.variants.front();
+            if (reference.cost.retained_bytes || site.rule == "activation_checkpoint")
+                return {};
+            const std::optional<double> peak = machine::peak(reference);
+            if (peak) {
+                levels.push_back(*peak);
+                obligations.emplace_back(*peak);
+            } else {
+                ++unknown;
+            }
+            Index begin = 0, end = absent;
+            for (Index offer : original.covered_by) {
+                const auto it = position.find(offer);
+                if (it == position.end() || !peaks[it->second])
+                    continue;
+                const Index pos = it->second;
+                if (peak)
+                    obligations.back().covers.push_back(pos);
+                else
+                    ++quantified[pos];
+                begin = std::max(begin, sites[pos].begin);
+                end = std::min(end, sites[pos].end);
+            }
+            if (begin >= end)
+                return {}; // Separate edits can jointly claim this producer.
+        }
+        std::ranges::sort(levels);
+        levels.erase(std::ranges::unique(levels).begin(), levels.end());
+        const rewrites::IntervalOrder order(sites);
+
+        // Within each capacity, mirror the global ranking: first satisfy
+        // all required replacements, then resolve as many unknown originals
+        // as possible, then maximize benefit. A symbolic variant may still
+        // improve latency but cannot retire a priced storage requirement.
+        struct Score {
+            Index required{}, quantified{};
+            double gain{};
+            auto operator<=>(const Score&) const = default;
+        };
+
+        Frontier frontier;
+        Indices credit(group.size());
+        for (double capacity : levels) {
+            std::ranges::fill(credit, 0);
+            Index required = 0;
+            for (const Obligation& obligation : obligations)
+                if (obligation.bytes > capacity) {
+                    ++required;
+                    for (Index i : obligation.covers)
+                        ++credit[i];
+                }
+            const auto [score, chosen] = order.best<Score>([&](Index i, Score& prefix) {
+                if (peaks[i] && *peaks[i] > capacity)
+                    return false;
+                prefix.required += credit[i];
+                prefix.quantified += quantified[i];
+                prefix.gain += sites[i].gain;
+                return true;
+            });
+            if (score.required != required)
+                continue;
+            const Index missing = constant.missing + unknown - score.quantified;
+            if (!frontier.empty() && missing < frontier.back().missing)
+                frontier.clear();
+            if (!frontier.empty() && constant.gain + score.gain <= frontier.back().gain)
+                continue;
+            Schedule& plan = frontier.emplace_back(constant);
+            plan.missing = missing;
+            plan.gain += score.gain;
+            plan.storage.workspace_bytes = std::max(plan.storage.workspace_bytes, capacity);
+            for (Index i : chosen)
+                plan.members.push_back(group[i]);
+        }
+        return frontier;
     }
 
     // Split on both conflicts and still-live original workspaces. Choices
@@ -394,8 +585,11 @@ private:
         Indices representatives;
         for (Index j : work.originals) {
             Index first = absent;
+            // Installation removes the old computation even when the new
+            // workspace is unknown. A budget search, however, can credit a
+            // storage saving only to an implementation with a quoted peak.
             for (Index i : originals_[j].covered_by)
-                if (parent_[i] != absent) {
+                if (parent_[i] != absent && machine::peak(variant(i))) {
                     if (first == absent)
                         first = i;
                     else
@@ -447,27 +641,31 @@ private:
             return result;
         }
 
-        // An ordinary connected run of one-span substitutions admits a
-        // weighted interval solution. Reserve branching for nonlocal edits
-        // or a genuine time/storage trade-off.
-        if ((!constrained
-             || (active.empty()
-                 && std::ranges::all_of(
-                     group,
-                     [&](Index i) {
-                         return !machine::peak(variant(i)) && !variant(i).cost.retained_bytes;
-                     }
-                 )))
-            && std::ranges::all_of(group, [&](Index i) { return offers_[i].interval; })) {
+        // A connected run of choices on one axis admits weighted interval
+        // scheduling. For a container, that axis is step order: every
+        // candidate can occupy the same source span.
+        if (std::ranges::all_of(group, [&](Index i) { return same_axis(group.front(), i); })) {
             std::vector<rewrites::Site> sites;
             sites.reserve(group.size());
             for (const Index i : group) {
-                const SourceSpan span = choices_[offers_[i].family].anchor;
-                sites.push_back({span.begin, span.end, offers_[i].gain});
+                const Offer& offer = offers_[i];
+                if (offer.slots)
+                    sites.push_back({offer.slots->begin, offer.slots->end, offer.gain});
+                else {
+                    const SourceSpan span = choices_[offer.family].anchor;
+                    sites.push_back({span.begin, span.end, offer.gain});
+                }
             }
-            for (const Index j : rewrites::select_edits(sites))
-                constant.add(take(group[j]));
-            return {std::move(constant)};
+            if (!constrained || (active.empty() && std::ranges::all_of(group, [&](Index i) {
+                                     return !machine::peak(variant(i))
+                                            && !variant(i).cost.retained_bytes;
+                                 }))) {
+                for (const Index j : rewrites::select_edits(sites))
+                    constant.add(take(group[j]));
+                return {std::move(constant)};
+            }
+            if (auto frontier = workspace_frontier(group, active, sites, constant))
+                return std::move(*frontier);
         }
         Problem take_branch, skip_branch;
         double competitors = 0.;
@@ -508,6 +706,8 @@ private:
         return result;
     }
 
+    const Families& families_;
+    const CoverageIndex& coverage_;
     const std::vector<Offer>& offers_;
     const std::vector<Selection>& choices_;
     const TrainingTimeline& timeline_;
@@ -521,8 +721,9 @@ private:
 
 Portfolio
 portfolio(
-    const Context& context,
+    const Analysis& context,
     const Families& families,
+    const CoverageIndex& coverage,
     const std::vector<Offer>& offers,
     std::vector<Selection>& choices
 ) {
@@ -530,7 +731,7 @@ portfolio(
     const bool streamed =
         std::ranges::any_of(families, [](const Family& f) { return f.rule == "row_stream"; });
     const double floor = streamed ? tail::prefix_workspace(context) : 0.;
-    Planner planner(offers, choices, context.target, timeline);
+    Planner planner(families, coverage, offers, choices, context.target, timeline);
     Indices members = planner.run(floor);
     for (const Index i : members)
         choices[offers[i].family].decision.selected = offers[i].variant;

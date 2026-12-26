@@ -1,4 +1,5 @@
 #include "proofline/transformation/edit_policy.hpp"
+#include "interval_schedule.hpp"
 #include "proofline/roofline.hpp"
 
 #include <algorithm>
@@ -272,43 +273,13 @@ plan_projection(const Projection& p, const graph::Machine& machine, const Rewrit
 
 std::vector<std::size_t>
 select_edits(std::span<const Site> sites) {
-    std::vector<std::size_t> order(sites.size());
-    std::iota(order.begin(), order.end(), 0);
-    for (const Site& site : sites) {
-        if (site.end <= site.begin || !std::isfinite(site.gain))
-            throw std::invalid_argument("edits require a nonempty source span and finite gain");
-    }
-    std::stable_sort(order.begin(), order.end(), [&](std::size_t left, std::size_t right) {
-        const Site& a = sites[left];
-        const Site& b = sites[right];
-        return std::tie(a.end, a.begin) < std::tie(b.end, b.begin);
-    });
-    // best[k] is the maximum gain among the first k intervals. Keep the
-    // earlier finishing selection on ties, preserving original request order.
-    std::vector<double> best(sites.size() + 1);
-    std::vector<std::size_t> previous(sites.size());
-    for (std::size_t i = 0; i < order.size(); ++i) {
-        const Site& next = sites[order[i]];
-        const auto boundary = std::upper_bound(
-            order.begin(),
-            order.begin() + i,
-            next.begin,
-            [&](std::size_t value, std::size_t j) { return value < sites[j].end; }
-        );
-        previous[i] = static_cast<std::size_t>(boundary - order.begin());
-        best[i + 1] = std::max(best[i], best[previous[i]] + next.gain);
-    }
-    std::vector<std::size_t> selected;
-    for (std::size_t k = order.size(); k > 0;) {
-        if (best[k] > best[k - 1]) {
-            selected.push_back(order[k - 1]);
-            k = previous[k - 1];
-        } else {
-            --k;
-        }
-    }
-    std::reverse(selected.begin(), selected.end());
-    return selected;
+    const IntervalOrder order(sites);
+    return order
+        .best<double>([&](std::size_t i, double& gain) {
+            gain += sites[i].gain;
+            return true;
+        })
+        .second;
 }
 
 } // namespace proofline::transformation::rewrites

@@ -528,6 +528,54 @@ Index::resolve(std::size_t file, const Node& expression) const {
     return bindings_->resolve(file, expression).symbol;
 }
 
+bool
+Index::builtin(const Node& expression, std::string_view name) const {
+    const Resolution resolved = bindings_->resolve(expression.location.file, expression);
+    if (resolved.dynamic)
+        return false;
+    if (resolved.symbol.empty())
+        return expression.kind == "Name" && expression.text("id") == name;
+    return resolved.symbol.starts_with("builtins.")
+           && std::string_view(resolved.symbol).substr(9) == name;
+}
+
+std::optional<std::string>
+Index::spelling(std::size_t file, std::string_view symbol) const {
+    if (symbol.empty() || file >= bindings_->roots.size())
+        return {};
+    const Scope& scope = *bindings_->roots[file];
+    Resolver resolver{bindings_->namespaces, {}};
+    const auto denotes = [&](const std::string& path) {
+        const auto result = resolver.lexical(scope, path, final);
+        return !result.dynamic && canonical_symbol(result.symbol) == symbol;
+    };
+    const std::string leaf(symbol.substr(symbol.rfind('.') + 1));
+    if (denotes(leaf))
+        return leaf;
+    std::optional<std::string> best;
+    for (const auto& [name, history] : scope.names) {
+        if (history.empty() || history.back().kind == BindingKind::Dynamic)
+            continue;
+        const auto binding = resolver.lexical(scope, name, final);
+        if (binding.dynamic || binding.symbol.empty())
+            continue;
+        std::string path = name;
+        if (canonical_symbol(binding.symbol) != symbol) {
+            if (!symbol.starts_with(binding.symbol + "."))
+                continue;
+            const auto suffix = symbol.substr(binding.symbol.size());
+            if (suffix.find_first_of("@<") != std::string_view::npos)
+                continue;
+            path += suffix;
+            if (!denotes(path))
+                continue;
+        }
+        if (!best || path.size() < best->size() || (path.size() == best->size() && path < *best))
+            best = std::move(path);
+    }
+    return best;
+}
+
 Index
 index_project(std::span<const SourceFile> files) {
     Index result;

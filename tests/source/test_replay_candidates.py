@@ -195,3 +195,73 @@ class Net(nn.Module):
 """
     )
     assert _entries(model, "Net") == ["model.Net.forward"]
+
+
+def test_replay_follows_borrow_through_custom_nested_modules(tmp_path: Path) -> None:
+    model: Path = tmp_path / "model.py"
+    source: str = """from torch import nn
+
+class First(nn.Module):
+    def forward(self, x):
+        return x
+
+class Net(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.pipeline = nn.Sequential(nn.Sequential(First()), nn.ELU(0.5, True))
+    def forward(self, x):
+        return self.pipeline(x).tanh().sin().cos()
+"""
+    model.write_text(source)
+    assert _entries(model, "Net") == []
+    model.write_text(source.replace("return x\n", "return x + 1\n"))
+    assert _entries(model, "Net") == ["model.Net.forward"]
+
+
+def test_folded_module_launches_drive_replay_admission(tmp_path: Path) -> None:
+    model: Path = tmp_path / "model.py"
+    model.write_text(
+        """from torch import nn
+class Net(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layers = nn.Sequential(nn.Linear(32, 32), nn.ReLU(), nn.Sigmoid())
+    def forward(self, x):
+        return self.layers(x)
+"""
+    )
+    opts: dict[str, Any] = {
+        "stage": "optimize",
+        "entry": "Net",
+        "inputs": {"x": [256, 32]},
+        "inference": True,
+        "semantics": "numerical",
+    }
+    direct: dict[str, Any] = compile_files(model, backend="torch", **opts)
+    fused: dict[str, Any] = compile_files(model, backend="triton", **opts)
+    assert direct["deployment"]["replay_entries"] == ["model.Net.forward"]
+    assert fused["deployment"]["device_regions"]
+    assert fused["deployment"]["replay_entries"] == []
+
+
+@pytest.mark.parametrize("condition", ["labels is not None", "None is not labels"])
+def test_optional_host_work_only_changes_the_supplied_argument_path(
+    tmp_path: Path, condition: str
+) -> None:
+    path: Path = tmp_path / "net.py"
+    source: str = f"""from torch import nn
+class Net(nn.Module):
+    def forward(self, features, labels=None):
+        value = features.sin().relu().cos()
+        if {condition}:
+            self.metric = record_metric(value, labels)
+        else:
+            self.metric = None
+        return value
+"""
+    path.write_text(source)
+    assert _entries(path, "Net") == ["net.Net.forward"]
+    path.write_text(source.replace("self.metric = None", "self.metric = log(value)"))
+    assert _entries(path, "Net") == []
+    path.write_text(source.replace(condition, "features is not None"))
+    assert _entries(path, "Net") == []

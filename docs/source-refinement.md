@@ -187,6 +187,40 @@ all six rank-three permutations and broadcast peers in both operand orders.
   of observed callers, member bindings and input profiles. Replaying a saved
   program rebuilds these projections from the original terms.
 
+## Type, demand and reachability
+
+The 2026-12-25 C++23 implementation (base `16073e8`) keeps three kinds of
+information separate on the linked projection:
+
+* [Value domains](../cpp/src/semantics/value_domains.cpp) track ordered
+  aggregate fields and the common element obtained by iteration. For example,
+  unpacking `enumerate(tensors)` gives a host index and a tensor element.
+  An unranked tensor remains eligible for device execution. A tensor with
+  shape `[]` also remains a tensor; `item()` produces a different, host
+  value. For untyped arithmetic, `host_use=only` describes exclusive demand
+  by scalar conversions. Returning that intermediate separately preserves
+  its ordinary use. Demand is a planning input, not a proof for erasing a
+  runtime type guard.
+* [Factory transfer](../cpp/src/semantics/tensor_factories.cpp) derives
+  [range cardinality](https://docs.pytorch.org/docs/2.11/generated/torch.arange.html)
+  independently of placement. [Selection](../cpp/src/semantics/selection_facts.cpp)
+  retains a partition rule for a tuple returned across a call. Selecting a
+  child specializes its extent and strides without allocating one fact per
+  possible child. [Chunk](https://docs.pytorch.org/docs/2.11/generated/torch.chunk.html)
+  can return fewer pieces than requested; [tensor_split](https://docs.pytorch.org/docs/2.11/generated/torch.tensor_split.html)
+  distributes the remainder among leading pieces.
+* A static composite call has one source term and distinct invocation
+  events. The event's `origin` identifies that term and its zero-based
+  `ordinal` identifies a flattened step. For runtime-selected children,
+  [constructor data flow](../cpp/src/semantics/link_workload.cpp) instead
+  supplies `possible` edges with an origin and no ordinal. These keep a
+  reachable implementation available without inventing a call count,
+  operand binding or speculative child body.
+
+Run `pytest tests/source/test_value_domains.py tests/source/test_shape_projection.py`
+for host loops and tuple unpacking, conditional and indexed module calls,
+static sequence composition, and factory/partition transfer across saved IR.
+
 ## Design background and reproducible cases
 
 2026-12-24, C++23 source compiler, `proofline.source.v1`. The distinction

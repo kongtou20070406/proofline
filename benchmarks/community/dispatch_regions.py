@@ -24,6 +24,7 @@ import torch
 from torch import Tensor, nn
 
 from benchmarks.community import decode, deploy, launches, run
+from benchmarks.community.compare_metrics import balanced_orders as _orders
 from benchmarks.community.compare_metrics import gpu_phase, ratio
 from benchmarks.community.dispatch_control import stage_control
 
@@ -216,16 +217,6 @@ def _stats(data: dict[str, list[float]], order: list[list[str]], seed: int) -> D
             for name, values in data.items()
         },
     }
-
-
-def _orders(routes: list[str], blocks: int, seed: int) -> list[list[str]]:
-    labels: list[str] = routes.copy()
-    rng: np.random.Generator = np.random.default_rng(seed)
-    rows: list[list[str]] = []
-    for _ in range(blocks):
-        rng.shuffle(labels)
-        rows.extend(labels[i:] + labels[:i] for i in range(len(labels)))
-    return rows
 
 
 def _run_case(

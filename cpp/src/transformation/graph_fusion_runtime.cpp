@@ -1,7 +1,5 @@
 #include "graph_fusion_runtime.hpp"
 
-#include <limits>
-
 #include "proofline/semantics/source_map.hpp"
 
 namespace proofline::transformation::graph_fusion {
@@ -56,17 +54,6 @@ loader(const Companion& site) {
 }
 
 std::string
-join(std::span<const std::string> expressions, std::string_view separator) {
-    std::string result;
-    for (const auto& expression : expressions) {
-        if (!result.empty())
-            result += separator;
-        result += expression;
-    }
-    return result;
-}
-
-std::string
 DeviceSite::original() const {
     return assignment + reference;
 }
@@ -78,11 +65,42 @@ DeviceSite::fast(std::string result) const {
     return assignment + result;
 }
 
+static std::string
+predicates(std::span<const std::string> guards, const std::string& newline) {
+    const auto continuation = newline + "    ";
+    return continuation + "(" + join(guards, ")" + continuation + "and (") + ")";
+}
+
+std::string
+module_conditions(std::span<const std::string> guards) {
+    return guards.empty() ? "True" : predicates(guards, "\n    ") + "\n    ";
+}
+
+std::string
+guarded_hit(
+    std::span<const std::string> guards,
+    const std::string& result,
+    const std::string& call,
+    const std::string& newline
+) {
+    const auto hit = "(" + result + " := " + call + ") is not None";
+    if (guards.empty())
+        return hit;
+    return "(" + predicates(guards, newline) + newline + "    and " + hit + newline + ")";
+}
+
+std::string
+DeviceSite::entry_arguments() const {
+    return join(arguments)
+           + (owner.empty() ? "" : ", " + owner)
+           + (live_suffix.empty() ? "" : ", " + live_suffix);
+}
+
 std::string
 DeviceSite::expression(const deploy::Context& ctx) const {
     const bool direct = ctx.settings.dispatch == deploy::Dispatch::Static;
     const std::string invoke =
-        alias + (direct ? ".run_" : ".region_") + key + "(" + join(arguments) + ")";
+        alias + (direct ? ".run_" : ".region_") + key + "(" + entry_arguments() + ")";
     if (direct)
         return fast(invoke);
     // The fallback stays in the caller's lexical scope, rather than a thunk
@@ -92,11 +110,9 @@ DeviceSite::expression(const deploy::Context& ctx) const {
            + "("
            + out
            + (reverse ? "[::-1]" : "")
-           + " if ("
-           + out
-           + " := "
-           + invoke
-           + ") is not None else "
+           + " if "
+           + guarded_hit(module_guards, out, invoke, "\n" + ctx.indent(span))
+           + " else "
            + reference
            + ")";
 }
@@ -109,51 +125,30 @@ device_site(
     const Kernel& kernel,
     const std::string& key,
     const kernels::KernelProgram* prelude,
-    bool dynamic_epsilon,
     bool packed,
     bool rotary = false
 ) {
-    using kernels::Backend;
-    using kernels::KernelFamily;
-    const auto selected = context.settings.backend;
-    if (selected == deploy::Backend::Inductor || selected == deploy::Backend::Torch)
-        return {};
-    const auto backend = selected == deploy::Backend::Cuda ? Backend::Cuda : Backend::Triton;
-    const auto dtype = semantics::element_name(context.settings.dtype);
-    const std::string_view numerics = contract(context.policy.numerics);
-    auto program = kernel.program;
-    // PyTorch reduces half and bfloat16 RMSNorm inputs in float32 and
-    // uses the epsilon of that operation type when none is specified.
-    if (program.family == KernelFamily::RmsNorm && !dynamic_epsilon && !program.epsilon)
-        program.epsilon = std::numeric_limits<float>::epsilon();
-    if (dynamic_epsilon
-        && (backend != Backend::Triton
-            || program.family != KernelFamily::RmsNorm
-            || program.epsilon))
-        return {};
-    if (prelude) {
-        if (backend != Backend::Triton
-            || program.family != KernelFamily::Gemm
-            || prelude->family != KernelFamily::Pointwise
-            || !prelude->broadcast_inputs.empty()
-            || (packed && prelude->input_count < 2))
-            return {};
-        const auto spec = kernels::kernel_spec(*prelude, backend, dtype, numerics);
-        if (!kernels::plan_kernel(spec, {}).supported)
+    // Pricing uses the workload shape. Generated code additionally needs
+    // an open-shape launch table; library providers own that decision.
+    kernels::Guard guard;
+    if (kernel.implementation == Implementation::Generated) {
+        guard = kernels::plan_kernel(
+            kernel.program,
+            context.settings.kernel_backend(),
+            kernel.effective_dtype(context.settings.dtype),
+            contract(context.policy.numerics),
+            {}
+        );
+        if (!guard.supported)
             return {};
     }
-    auto guard = kernels::plan_kernel(kernels::kernel_spec(program, backend, dtype, numerics), {});
-    if (!guard.supported)
-        return {};
     auto site = std::make_shared<DeviceSite>();
     static_cast<Companion&>(*site) = companion(context, file);
     site->key = key;
     site->kernel = kernel;
-    site->kernel.program = std::move(program);
     site->guard = std::move(guard);
     if (prelude)
         site->prelude = *prelude;
-    site->dynamic_epsilon = dynamic_epsilon;
     site->packed = packed;
     site->rotary = rotary;
     return site;
@@ -167,10 +162,9 @@ emit_site(
     std::size_t file,
     const Kernel& kernel,
     const std::string& key,
-    const kernels::KernelProgram* prelude,
-    bool dynamic_epsilon
+    const kernels::KernelProgram* prelude
 ) {
-    return device_site(context, file, kernel, key, prelude, dynamic_epsilon, false);
+    return device_site(context, file, kernel, key, prelude, false);
 }
 
 Device
@@ -181,22 +175,17 @@ emit_packed_site(
     const std::string& key,
     const kernels::KernelProgram& prelude
 ) {
-    return device_site(context, file, kernel, key, &prelude, false, true);
+    return device_site(context, file, kernel, key, &prelude, true);
 }
 
 Device
-emit_rotary_site(const deploy::Context& context, std::size_t file, const std::string& key) {
-    // Both results share the same four source ports and tile geometry.
-    using kernels::Op;
-    Kernel pair{
-        {kernels::KernelFamily::Pointwise,
-         4,
-         {{Op::Mul, {0, 2}}, {Op::Mul, {1, 3}}, {Op::Sub, {4, 5}}}},
-        {},
-        {}
-    };
-    pair.program.broadcast_inputs = {2, 3};
-    return device_site(context, file, pair, key, nullptr, false, false, true);
+emit_rotary_site(
+    const deploy::Context& context,
+    std::size_t file,
+    const Kernel& kernel,
+    const std::string& key
+) {
+    return device_site(context, file, kernel, key, nullptr, false, true);
 }
 
 } // namespace proofline::transformation::graph_fusion

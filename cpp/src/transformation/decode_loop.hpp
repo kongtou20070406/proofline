@@ -1,19 +1,13 @@
 #pragma once
 
-#include "proofline/transformation/deployment.hpp"
+#include "proofline/transformation/decode.hpp"
+#include "proofline/transformation/deployment_analysis.hpp"
 
 namespace proofline::transformation::deploy::decoding {
 
-// The original caller owns sampling and the full history. The decoder sees
-// either that history or a suffix, whose offset must be tracked separately.
-struct Generation {
-    const Node* loop;
-    const Node* call;
-    const Node* tokens;
-    std::string sequence, steps, window;
-    bool selects_last{};
-};
-
-[[nodiscard]] std::optional<Generation> generation(const Context&, const semantics::Function&);
+// The original caller owns sampling and cropping. The request owns only
+// the append-only interval witnessed by the loop-carried history.
+[[nodiscard]] std::vector<Generation>
+generations(const Analysis&, const semantics::Function& decoder);
 
 } // namespace proofline::transformation::deploy::decoding

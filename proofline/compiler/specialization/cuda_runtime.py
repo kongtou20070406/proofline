@@ -68,6 +68,8 @@ def _cuda_run(
     threads: int,
     tile: int = 0,
     shared_bytes: int = 0,
+    *,
+    scalar: float | None = None,
 ) -> torch.Tensor:
     driver: _CudaModule = _cuda_driver()
 
@@ -97,6 +99,11 @@ def _cuda_run(
         types: tuple[type, ...] = (_cuda_ct.c_void_p,) * len(pointers) + (
             _cuda_ct.c_int,
         ) * len(dims)
+        params: tuple[int | float, ...] = (*pointers, *dims)
+        # A live scalar is a launch argument, not a specialization key.
+        if scalar is not None:
+            params += (scalar,)
+            types += (_cuda_ct.c_float,)
         launch: tuple[_CudaAny, ...] = driver.cuLaunchKernel(
             _cuda_functions[key][1],
             grid,
@@ -107,7 +114,7 @@ def _cuda_run(
             1,
             shared_bytes,
             driver.CUstream(stream),
-            ((*pointers, *dims), types),
+            (params, types),
             0,
         )
         _cuda_value(launch, "launch region")

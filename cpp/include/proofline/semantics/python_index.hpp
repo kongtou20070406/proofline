@@ -3,6 +3,7 @@
 #include "proofline/semantics/python/syntax.hpp"
 
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -47,6 +48,13 @@ public:
     // Resolve a name or attribute chain at its use, following static aliases
     // and package re-exports. A runtime value has no static symbol.
     [[nodiscard]] std::string resolve(std::size_t file, const Node& expression) const;
+    // An unbound builtin and a dynamically rebound name both lack a static
+    // project symbol. Only the former has the builtin's operator contract.
+    [[nodiscard]] bool builtin(const Node& expression, std::string_view name) const;
+    // Choose a module-global expression for a resolved symbol. A helper
+    // defined outside a method cannot use that method's local aliases.
+    [[nodiscard]] std::optional<std::string>
+    spelling(std::size_t file, std::string_view symbol) const;
 
 private:
     Index() = default;

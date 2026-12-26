@@ -90,6 +90,17 @@ struct Code {
     Op op;
     std::uint32_t slot;
     double literal;
+
+    bool
+    operator==(const Code& other) const {
+        // A bound load may have moved to another column. Only literal
+        // instructions read their original operand as a floating value.
+        return op == other.op
+               && slot == other.slot
+               && (op != Op::literal
+                   || (literal == other.literal
+                       && std::signbit(literal) == std::signbit(other.literal)));
+    }
 };
 
 // Independent of the rounding mode of a calling numerical library.
@@ -125,6 +136,8 @@ struct Expression::Tape {
     std::vector<Code> code;
     std::size_t stack_size = 0;
     std::size_t read_width = 0;
+
+    bool operator==(const Tape&) const = default;
 
     Tape(std::string text, std::vector<std::string> symbols, std::span<const Instruction> program)
         : source(std::move(text)),
@@ -347,6 +360,11 @@ Expression::Expression(
     std::span<const Instruction> instructions
 )
     : tape_(std::make_shared<Tape>(std::move(source), std::move(names), instructions)) {}
+
+bool
+Expression::operator==(const Expression& other) const {
+    return tape_ == other.tape_ || (tape_ && other.tape_ && *tape_ == *other.tape_);
+}
 
 std::size_t
 Expression::read_width() const noexcept {

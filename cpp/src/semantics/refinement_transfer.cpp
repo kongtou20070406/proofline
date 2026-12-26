@@ -1,4 +1,8 @@
 #include "refinement_transfer.hpp"
+#include "placement_literals.hpp"
+#include "proofline/semantics/catalog.hpp"
+#include "proofline/semantics/computation.hpp"
+#include "proofline/semantics/literals.hpp"
 
 #include <algorithm>
 
@@ -24,6 +28,7 @@ one_of(std::string_view value, std::initializer_list<std::string_view> names) {
 struct Options {
     const Term& call;
     const Terms& terms;
+    const Refinements& facts;
 
     const Term*
     get(std::string_view key, std::size_t position = std::string_view::npos) const {
@@ -43,33 +48,56 @@ struct Options {
                 return text.substr(1, text.size() - 2);
             return text;
         }
-        if (arg.target == "torch.device" && arg.inputs.size() == 1) {
-            const Term& name = *terms.at(arg.inputs[0]);
-            if (name.op == "constant")
-                return symbol(name);
-        }
         return {};
+    }
+
+    std::string
+    device_name(const Term& arg) const {
+        if (arg.target != "torch.device")
+            return std::string(literal_device(symbol(arg), arg.op == "constant"));
+        const Options device{arg, terms, facts};
+        const Term* type = device.get("type", 0);
+        if (!type || type->op != "constant")
+            return {};
+        std::string name(literal_device(symbol(*type)));
+        if (const Term* index = device.get("index", 1); index && symbol(*index) != "None") {
+            if (attr(index->attributes, "kind") == "int" && !name.empty())
+                name += ":" + std::string(symbol(*index));
+        }
+        return name;
     }
 
     void
     dtype(ValueType& type, std::size_t position = std::string_view::npos) const {
-        if (const Term* arg = get("dtype", position)) {
-            if (arg->op == "dtype" && arg->inputs.size() == 1 && arg->inputs[0] == call.inputs[0])
+        const auto index =
+            position == std::string_view::npos
+                ? option_slot(call, "dtype")
+                : option_slot(call.inputs.size(), call.attributes, position, "dtype");
+        if (index) {
+            const Term* arg = terms.at(call.inputs[*index]);
+            if (arg->op == "dtype" && arg->inputs.size() == 1) {
+                const auto* source = facts.at_use(arg->id, arg->inputs.front());
+                type.dtype = source ? source->type.dtype : "";
                 return;
+            }
             const auto name = symbol(*arg);
             if (name != "None")
-                type.dtype = name.starts_with("torch.") ? element_name(name) : "";
-        }
+                type.dtype = name.starts_with("torch.") ? literal_dtype(name) : "";
+        } else if (const auto name = find_option(call, "dtype"); name && *name != "None")
+            type.dtype = literal_dtype(*name, false);
     }
 
     void
     device(RefinedType& out, std::size_t position = std::string_view::npos) const {
         if (const Term* arg = get("device", position)) {
-            if (arg->op == "device" && arg->inputs.size() == 1 && arg->inputs[0] == call.inputs[0])
+            if (arg->op == "device" && arg->inputs.size() == 1) {
+                const auto* source = facts.at_use(arg->id, arg->inputs.front());
+                out.type.device = source ? source->type.device : "";
+                out.cuda = source ? source->cuda : std::nullopt;
                 return;
-            const auto name = symbol(*arg);
-            if (name != "None") {
-                out.type.device = name.find_first_of("0123456789") == 0 ? "" : name;
+            }
+            if (symbol(*arg) != "None") {
+                out.type.device = device_name(*arg);
                 out.cuda.reset();
             }
         }
@@ -104,11 +132,11 @@ convert(RefinedType& out, Inputs inputs, const Options& options) {
         out.type.device = op;
         if (op == "cuda") {
             if (const auto* device = options.get("device", 1)) {
-                const auto name = options.symbol(*device);
+                const auto name = options.device_name(*device);
                 if (name.starts_with("cuda:"))
                     out.type.device = name;
                 else if (attr(device->attributes, "kind") == "int")
-                    out.type.device += ":" + std::string(name);
+                    out.type.device += ":" + std::string(options.symbol(*device));
             }
         }
     } else if (op == "to" || op == "type_as") {
@@ -160,10 +188,12 @@ operator_facts(
     const Term& term,
     Inputs inputs,
     const Terms& terms,
+    const Refinements& facts,
     const Member* member
 ) {
-    const auto& x = *inputs.front();
+    const auto& x = *inputs[data_slot(term)];
     const std::string_view op = term.op;
+    const std::string_view body = op == "call_module" && member ? module_op(member->target) : op;
     const bool cast = one_of(
         op,
         {"to",
@@ -179,9 +209,24 @@ operator_facts(
          "bool"}
     );
     const bool like = op.ends_with("_like");
-    if (cast || preserves_extents(op) || op == "isfinite" || op == "logical_not") {
+    if (factory(op)) {
+        const Options options{term, terms, facts};
+        out.tensor = true;
+        if (one_of(op, {"arange", "linspace", "logspace", "randperm"}))
+            out.rank = 1;
+        else if (op == "eye")
+            out.rank = 2;
+        if (op.starts_with("new_"))
+            out.cuda = x.cuda;
+        options.device(out);
+        options.dtype(out.type);
+        if (options.get("layout") || options.get("out"))
+            out.type.layout.clear();
+        if (options.get("memory_format"))
+            memory_format(out, x, options);
+    } else if (cast || preserves_extents(body) || op == "isfinite" || op == "logical_not") {
         same_shape(out, x);
-        const Options options{term, terms};
+        const Options options{term, terms, facts};
         if (cast)
             convert(out, inputs, options);
         if (like) {
@@ -190,17 +235,22 @@ operator_facts(
         }
         if (cast || like || op == "contiguous" || op == "clone")
             memory_format(out, x, options);
-        if (op == "detach") {
+        if (op == "detach" || body == "identity") {
             out.type.layout = x.type.layout;
             out.contiguous = x.contiguous;
         }
         if (op == "isfinite" || op == "logical_not")
             out.type.dtype = "bool";
         if (op == "softmax" || op == "log_softmax")
-            options.dtype(out.type, term.target.starts_with("torch.nn.functional.") ? 3 : 2);
+            options.dtype(out.type);
+        if (op == "cumsum") {
+            if (integer(out.type.dtype))
+                out.type.dtype = "int64";
+            options.dtype(out.type);
+        }
         if (integer(out.type.dtype)
             && one_of(
-                op,
+                body,
                 {"sin",
                  "cos",
                  "tan",
@@ -224,19 +274,49 @@ operator_facts(
                              : x.type.dtype == "complex64" ? "fp32"
                                                            : "fp16";
     } else if (
+        op == "view_as_real"
+        || op == "view_as_complex"
+        || op == "real"
+        || op == "imag"
+        || (op == "view" && one_of(attr(term.attributes, "name"), {"real", "imag"}))
+    ) {
+        out.tensor = true;
+        out.cuda = x.cuda;
+        if (x.rank) {
+            if (op == "view_as_real")
+                out.rank = *x.rank + 1;
+            else if (op == "view_as_complex" && *x.rank)
+                out.rank = *x.rank - 1;
+            else
+                out.rank = x.rank;
+        }
+    } else if (
         one_of(
-            op,
+            body,
             {"sum",
              "mean",
              "prod",
              "amax",
              "amin",
+             "argmax",
+             "argmin",
              "reshape",
+             "reshape_as",
+             "view_as",
              "view",
              "flatten",
+             "unflatten",
              "unsqueeze",
              "squeeze",
              "expand",
+             "expand_as",
+             "narrow",
+             "select",
+             "index_select",
+             "gather",
+             "repeat",
+             "repeat_interleave",
+             "movedim",
              "t",
              "transpose",
              "permute"}
@@ -246,45 +326,30 @@ operator_facts(
         out.type.device = x.type.device;
         out.cuda = x.cuda;
         out.type.dtype = x.type.dtype;
+        if (op == "argmax" || op == "argmin")
+            out.type.dtype = "int64";
         if (op == "sum" || op == "prod" || op == "mean") {
             if (op != "mean" && integer(x.type.dtype))
                 out.type.dtype = "int64";
-            Options{term, terms}.dtype(out.type);
+            Options{term, terms, facts}.dtype(out.type);
         }
-        if (one_of(op, {"t", "transpose", "permute"})
+        if (one_of(op, {"t", "transpose", "permute", "movedim", "narrow", "index_select"})
             || (op == "view" && term.attributes.contains("name")))
             out.rank = x.rank;
+        else if (op == "select" && x.rank && *x.rank)
+            out.rank = *x.rank - 1;
         else if (
             x.contiguous == true
             && one_of(op, {"reshape", "view", "flatten", "unsqueeze", "squeeze"})
         )
             out.type.layout = "contiguous";
-        if (op == "view" && one_of(attr(term.attributes, "name"), {"real", "imag"})) {
-            out.type.shape = x.type.shape;
-            if (x.type.dtype.starts_with("complex"))
-                out.type.dtype = x.type.dtype == "complex128"  ? "fp64"
-                                 : x.type.dtype == "complex64" ? "fp32"
-                                                               : "fp16";
-        }
-    } else if (
-        op == "call_module"
-        && member
-        && member->target.starts_with("torch.nn.")
-        && preserves_extents(member->target)
-    ) {
-        same_shape(out, x);
-        if (member->target == "torch.nn.Identity") {
-            out.contiguous = x.contiguous;
-            out.type.layout = x.type.layout;
-        }
-        if (integer(out.type.dtype)
-            && one_of(member->target, {"torch.nn.Sigmoid", "torch.nn.Tanh"}))
-            out.type.dtype.clear();
-    } else if (
-        op == "linear" || (op == "call_module" && member && member->target == "torch.nn.Linear")
-    ) {
+    } else if (body == "linear" || body == "lazy_linear") {
         out.tensor = true;
-        out.rank = x.rank;
+        const auto slot = option_slot(inputs.size(), term.attributes, 1, "weight");
+        const RefinedType* weight = slot ? inputs[*slot] : nullptr;
+        const bool scalar_projection = op == "linear" && weight && weight->rank == 1;
+        out.rank = scalar_projection && x.rank && *x.rank ? std::optional<std::size_t>(*x.rank - 1)
+                                                          : x.rank;
         if (out.type.device.empty())
             out.type.device = x.type.device;
         out.cuda = x.cuda;
@@ -296,31 +361,50 @@ operator_facts(
             for (const auto& [index, extent] : x.axes)
                 if (index < -1)
                     out.axes[index] = extent;
-            if (member && member->attributes.contains("out_features"))
+            if (member && !option(member->attributes, "out_features").empty())
                 out.axes[-1] = member->attributes.at("out_features");
-            else if (
-                inputs.size() > 1
-                && inputs[1]
-                && inputs[1]->type.shape
-                && inputs[1]->type.shape->size() == 2
-            )
-                out.axes[-1] = inputs[1]->type.shape->front();
+            else if (weight && weight->type.shape && weight->type.shape->size() == 2)
+                out.axes[-1] = weight->type.shape->front();
         }
-    } else if (op == "call_module" && member && member->target == "torch.nn.Embedding") {
+    } else if (body == "embedding") {
         out.tensor = true;
-        if (!out.type.shape && member->attributes.contains("embedding_dim"))
+        const auto indices = member ? std::optional<std::size_t>{0} : option_slot(term, "input");
+        if (indices && *indices < inputs.size() && inputs[*indices]) {
+            const auto& index = *inputs[*indices];
+            if (index.rank)
+                out.rank = *index.rank + 1;
+            if (out.type.device.empty())
+                out.type.device = index.type.device;
+            out.cuda = index.cuda;
+        }
+        if (!out.type.shape && member && !option(member->attributes, "embedding_dim").empty())
             out.axes[-1] = member->attributes.at("embedding_dim");
-        if (out.type.dtype.empty())
-            out.type.dtype = element_name(member->type.dtype);
-        if (out.type.device.empty())
-            out.type.device = member->type.device;
+        if (member)
+            if (auto weight = module_state(*member, "weight")) {
+                if (out.type.dtype.empty())
+                    out.type.dtype = element_name(weight->dtype);
+                if (out.type.device.empty())
+                    out.type.device = weight->device;
+            }
+    } else if (
+        body == "pixel_shuffle"
+        || body == "pixel_unshuffle"
+        || convolution_kind(body)
+        || pooling_kind(body)
+        || body == "convolution"
+    ) {
+        out.tensor = true;
+        out.rank = x.rank;
+        out.type.device = x.type.device;
+        out.type.dtype = x.type.dtype;
+        out.cuda = x.cuda;
     } else if (
         one_of(op, {"mm", "bmm", "matmul", "addmm", "baddbmm", "scaled_dot_product_attention"})
     ) {
         out.tensor = true;
         const auto index = op == "scaled_dot_product_attention"
                                ? option_slot(inputs.size(), term.attributes, 0, "query")
-                               : std::optional<std::size_t>{0};
+                               : std::optional<std::size_t>{data_slot(term)};
         if (index && inputs[*index]) {
             const auto& query = *inputs[*index];
             if (out.type.device.empty())
@@ -336,6 +420,17 @@ operator_facts(
     } else if (op == "div" && integer(out.type.dtype)) {
         out.type.dtype.clear();
     }
+    if (member
+        && out.tensor == true
+        && (out.type.device.empty() || out.type.dtype.empty())
+        && (body == "linear" || body == "lazy_linear" || convolution_kind(body))) {
+        if (const auto weight = module_state(*member, "weight")) {
+            if (out.type.device.empty())
+                out.type.device = weight->device;
+            if (out.type.dtype.empty())
+                out.type.dtype = weight->dtype;
+        }
+    }
 }
 
 } // namespace
@@ -346,6 +441,7 @@ transfer(
     const TensorFacts& result,
     Inputs operands,
     const Terms& terms,
+    const Refinements& facts,
     const Member* member
 ) {
     RefinedType out{.type = result.type};
@@ -353,7 +449,7 @@ transfer(
         out.tensor = true;
     } else if (term.op == "constant") {
         out.tensor = false;
-        out.none = attr(term.attributes, "kind") == "NoneType";
+        out.none = none(term);
     } else if (
         !operands.empty()
         && operands.front()
@@ -362,7 +458,7 @@ transfer(
         && !result.dimensions
         && term.effect != Effect::Write
     ) {
-        operator_facts(out, term, operands, terms, member);
+        operator_facts(out, term, operands, terms, facts, member);
     }
 
     // Workload bindings replace argument declarations. A Python annotation

@@ -17,6 +17,8 @@ class KernelProgram:
         transpose_b: bool = False,
         bias: bool = False,
         broadcast_inputs: Sequence[int] = (),
+        normalized_shape: Sequence[int] = (),
+        weight: bool = False,
     ) -> None: ...
     def spec(self, backend: str, dtype: str, semantics: str) -> KernelSpec: ...
 

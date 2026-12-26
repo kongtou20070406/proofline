@@ -95,6 +95,7 @@ Python source ranges ───────────────────�
 | [Linkage](../cpp/include/proofline/semantics/linkage.hpp) | Root closure, ordinary call edges and one fact summary per definition | Shape queries, cross-file reasoning and joint optimization |
 | [Math](../cpp/include/proofline/performance/semantic_analysis.hpp) | Symbolic work and requirements, optionally compiled to the expression VM | Parameter sweeps and per-site evaluations |
 | [Tensor SSA](../cpp/include/proofline/transformation/tensor_ir.hpp) | Replacement instructions, storage versions, ordering fences, origins, inlining and GPU placements | Rewrite inspection and lowering choices |
+| [Computation](../cpp/include/proofline/semantics/computation.hpp) | Ordered module applications, typed parameter and buffer reads, execution options and the mapping back to observable calls | Physical planning, shared state and operator analyses |
 | [Deployment](../cpp/include/proofline/transformation/deployment.hpp) | Competing physical implementations, source ranges, helper definitions and groups of edits that must travel together | [Project and patch publication](source-deployment.md) |
 
 These are different views of the same facts. The analysis and optimization
@@ -108,6 +109,53 @@ them to sequential loads and stores. The native implementation draws on
 [multi-level GPU rewriting](https://arxiv.org/abs/2005.13014) and
 [ThinLTO's separation of linking and body import](https://clang.llvm.org/docs/ThinLTO.html);
 the build requires no LLVM installation.
+
+### One call, two questions
+
+Consider a model assigning `self.body = nn.Sequential(nn.Linear(16, 32),
+nn.GELU(approximate="tanh"))`. A caller executes `self.body(x)` once.
+The framework can observe that invocation and the calls to its children.
+The kernel planner needs a different view:
+
+```text
+logical                                      computational
+%y = call_module @body(%x)                   %w = parameter @body[0].weight
+                                             %b = parameter @body[0].bias
+                                             %t = linear(%x, %w, %b)
+                                             %y = gelu(%t, approximate=tanh)
+```
+
+The last result keeps `%y`. New intermediate and state IDs occupy the
+same function-local namespace, disjoint from original values (including
+erased ones). Each step records the original invocation and its position;
+each nested container records its arity and the half-open interval of
+steps it owns. A registered state address belongs to an instance slot,
+even when several slots share a single class definition. An explicit
+read of a disabled optional parameter remains an observable binding to
+`None`, distinct from a missing argument or a symbolic constructor flag.
+The [native contract](../cpp/tests/transformation/tensor_ir.cpp) exercises
+nested containers inherited from a base and repeated declarations.
+
+This separation is analogous to lifting state into the inputs of a
+[functional export graph](https://docs.pytorch.org/docs/main/user_guide/torch_compiler/export/api_reference.html#torch.export.graph_signature.ExportGraphSignature).
+Proofline constructs it from linked declarations, retaining the original
+call, effect and source range. A conditional mathematical operation can
+therefore be pure while a hook on the corresponding module still needs
+to run. The [module catalog](../cpp/src/semantics/module_catalog.cpp)
+distinguishes consuming, aliasing and writing an input from mutating
+module state. An in-place operation following a view can affect the
+caller; after an allocating operation it affects a temporary. Training
+and evaluation can have different answers.
+
+Native clients use `tensor_ir::Function::compute_blocks()` for this view
+and `Function::blocks` for the logical instructions. In a report, use
+`fn["computation"].get("blocks", fn["blocks"])` to read the computational
+instructions, and index `calls`, `steps` and `states` by their IDs rather
+than by array position. `calls[].steps` records execution order. The
+[operator signatures](../cpp/include/proofline/semantics/operators.hpp)
+map ordered occurrences to formal parameters for different spellings of
+the same operation. For example, tensor-method `x.where(mask, y)` binds
+the same roles as `torch.where(mask, x, y)`, not `torch.where(x, mask, y)`.
 
 ### Native consumer
 
@@ -159,7 +207,7 @@ int main() {
   with the image. A synthetic value can have a null location.
 - `index` lists all classes with `static_model`, `static_other`,
   `unresolved_base` or `dynamic_base`. `extract` emits the static models
-  and their original text. The [framework catalog](../cpp/src/semantics/python/catalog.cpp)
+  and their original text. The [framework catalog](../cpp/src/semantics/catalog.cpp)
   supplies known PyTorch module identities. The resolver follows aliases,
   relative imports, package re-exports, static wildcard exports, lexical
   bindings and transitive inheritance. C3 orders supplied bases; external
@@ -182,6 +230,13 @@ The portable input to a second study is the **original** `program` plus
 its file table and source declarations. Replaying a report reads that
 input, not its derived metrics or proposed edits.
 
+Older images may store a constructor option only in the initializer
+body. The [image reader](../cpp/src/semantics/interchange.cpp) follows
+stored call and assignment edges to recover it. In particular a saved
+approximate GELU keeps its mode even when its original directory is
+unavailable. A source-backed publication can additionally bind lexical
+facts against the matching checkout.
+
 - `program.models` owns members, including symbolic constructor defaults;
   `program.functions` owns the bodies. A term can produce an aggregate.
   `inputs` is ordered and preserves repetition. `dependencies` is for
@@ -193,6 +248,20 @@ input, not its derived metrics or proposed edits.
   function has one summary. At two sites with shapes `[8,16]` and
   `[256,16]`, the shared axis can be `x_axis0` while the edges retain both
   actual sizes. There is no call-string dimension on program identity.
+  Method symbols identify definitions. Field lookup follows the receiver:
+  an inherited `Base.forward` selected through `Derived` uses the latter's
+  members, including through a helper or a sequential slot. If several
+  subclasses share that body, constructor state remains on each edge. A
+  fresh study can choose a different receiver from the same saved image.
+  A user-defined layer invoked inside a static sequence has its own
+  invocation event. In that case `origin` identifies the outer call and
+  `ordinal` identifies the child in its flattened step order. In C++,
+  `edge.source_site()` gives the lexical origin for either form; `site`
+  identifies the invocation event, not an array index.
+  An indirect call can also have several `possible` edges. These preserve
+  dependencies on reachable implementations, not a promise that every
+  listed implementation runs. Filter on `possible` when counting static
+  invocations, and use `origin` to group possible targets of a single call.
   Recursive calls stay edges. Select a model, qualified function or
   unambiguous suffix using `--entry`. Repeat `--input x=B,S,512:bf16` for
   other named tensors, or use positional shapes. Bind a member with
@@ -242,6 +311,14 @@ Use `--from spec` with that JSON object. Types can have `shape`, `dtype`,
 `device`, `layout`; a dimension list is shorthand. `null` rank differs from
 the scalar shape `[]`. Named operands refer to earlier values. Nodes may
 also name `attributes`, `effect`, `alias`, `writes` and `dependencies`.
+Declare state in `parameters` or `buffers` and pass it as ordinary
+operands. For example, a linear projection uses `[input, weight, bias]`
+with weight shaped `[out, in]`; omit the bias operand for a biasless
+projection. The [operator schema](../cpp/include/proofline/semantics/operators.hpp)
+gives `linear`, `torch.nn.functional.linear`, `torch.nn.Linear` with
+explicit state, and `aten.linear.default` the same computation. The
+original target and effects remain available. An ATen `.out` overload
+writes its destination; `vendor.linear` has its own contract.
 
 `from_trace` accepts an existing `ComputeDAG`, a trace or a document
 with `nodes` and optional `notes`. The latter also works with `--from trace`.
@@ -252,3 +329,21 @@ retains observed views, writes, inferred source metadata and explicit
 outputs. A partial trace retains its observed prefix, `trace.scope=prefix`
 and the host's error on the function. A trace describes the path that ran;
 it cannot recover untaken branches. See [the interchange examples](../tests/source/test_exchange.py).
+
+The [live trace adapter](../proofline/graph/metadata.py) records scalar
+arguments using the dispatched [ATen schema](https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/native/README.md).
+An observed `x + 2` gets a constant operand; a GELU approximation mode
+is an option. Equal storage roots identify one input only when their
+view geometry also agrees. A tuple-returning normalization can become
+an ordinary layer normalization when only the first output is observed.
+Readers of the saved mean or reciprocal standard deviation retain
+distinct result slots.
+
+Compare `program.functions[].terms` with the optimized function's
+`computation.blocks` for a traced linear layer. The former can contain
+an `addmm` with a transposed parameter and a folded view. The
+[computational projection](../cpp/src/transformation/tensor_views.cpp)
+recovers the leading axes when the observed dimensions, strides and
+other uses agree. If the function already uses the computational form,
+read its ordinary `blocks` instead. [Cross-frontend cases](../tests/source/test_operator_exchange.py)
+exercise output views, shared weights, optional slots and detached replay.

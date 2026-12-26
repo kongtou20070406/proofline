@@ -1,4 +1,6 @@
 #include "proofline/transformation/tensor_launch.hpp"
+#include "proofline/semantics/placement.hpp"
+#include "proofline/semantics/value_kind.hpp"
 #include "proofline/transformation/fx_partition.hpp"
 #include "proofline/transformation/tensor_ir.hpp"
 
@@ -13,49 +15,16 @@ namespace proofline::transformation::tensor_ir {
 
 Operator
 classify(std::string_view op) {
-    if (op == "matmul" || op == "mm" || op == "bmm" || op == "linear" || op == "addmm")
-        return Operator::Product;
-    if (op == "scaled_dot_product_attention")
-        return Operator::Attention;
-    if (op == "softmax" || op == "rms_norm" || op == "layer_norm" || op == "sum" || op == "mean")
-        return Operator::Reduction;
-    static constexpr std::string_view elementwise[]{
-        "add",
-        "sub",
-        "mul",
-        "div",
-        "true_divide",
-        "pow",
-        "neg",
-        "abs",
-        "square",
-        "sqrt",
-        "rsqrt",
-        "relu",
-        "relu6",
-        "hardswish",
-        "hardsigmoid",
-        "silu",
-        "gelu",
-        "sigmoid",
-        "tanh",
-        "exp",
-        "log",
-        "sin",
-        "cos",
-        "maximum",
-        "minimum",
-        "gt",
-        "ge",
-        "lt",
-        "le",
-        "eq",
-        "ne",
-        "where"
-    };
-    if (std::ranges::find(elementwise, op) != std::end(elementwise))
-        return Operator::Pointwise;
-    return Operator::Other;
+    return semantics::classify_operator(op);
+}
+
+Operator
+classify(const semantics::Term& term) {
+    if (term.effect != semantics::Effect::Pure || term.alias || !term.writes.empty())
+        return Operator::Other;
+    if (!semantics::is_tensor_operand(term) || semantics::host_only(term))
+        return Operator::Other;
+    return classify(term.op);
 }
 
 std::string_view
@@ -109,36 +78,21 @@ using semantics::Term;
 std::optional<Mapping>
 mapping(const Term& term, Devices& devices) {
     std::string_view& device = devices.emplace(term.id, term.type.device).first->second;
-    if (const auto it = term.attributes.find("value_kind");
-        it != term.attributes.end() && (it->second == "scalar" || it->second == "dimensions"))
-        return {};
-    if (term.effect != semantics::Effect::Pure || term.alias || !term.writes.empty())
-        return {};
-    const Operator kind = classify(term.op);
+    const Operator kind = classify(term);
     if (kind == Operator::Other)
         return {};
     for (const Id input : term.inputs) {
         const auto it = devices.find(input);
-        if (it == devices.end() || it->second.empty())
+        if (it == devices.end())
             continue;
-        if (device.empty())
-            device = it->second;
-        else if (device != it->second) {
-            // "cuda" admits a specific "cuda:N"; two different explicit
-            // ordinals require a transfer, not a single-device kernel.
-            const auto generic = [](std::string_view name, std::string_view candidate) {
-                return candidate.starts_with(name)
-                       && candidate.size() > name.size()
-                       && candidate[name.size()] == ':';
-            };
-            if (generic(device, it->second))
-                device = it->second;
-            else if (!generic(it->second, device))
-                return {};
-        }
+        const auto joined = semantics::common_device(device, it->second);
+        if (!joined)
+            return {};
+        device = *joined;
     }
-    if (device == "cpu" || device.starts_with("cpu:") || device == "meta")
-        return {};
+    // Workload placement is not a request to execute during compilation.
+    // A consistently placed region admits the same offline schedule from a
+    // host example, a meta tensor or a future accelerator deployment.
     switch (kind) {
     case Operator::Pointwise:
         return Mapping::Element;
@@ -226,8 +180,14 @@ cooperate(Launch& launch, const Term& anchor) {
                               : launch.mapping == Mapping::Matrix  ? 2
                                                                    : 1;
     // addmm(input, mat1, mat2) stages the two factors, not the bias.
-    const auto offset = anchor.op == "addmm" ? 1 : 0;
-    for (const Id value : anchor.inputs | std::views::drop(offset) | std::views::take(count)) {
+    const auto names = semantics::parameter_names(anchor);
+    const std::size_t offset =
+        launch.mapping == Mapping::Matrix && semantics::input_prefix(anchor.op) == 3 ? 1 : 0;
+    for (std::size_t i = offset; i < offset + count && i < names.size(); ++i) {
+        const auto slot = semantics::option_slot(anchor, names[i]);
+        if (!slot)
+            continue;
+        const Id value = anchor.inputs[*slot];
         if (std::ranges::find(launch.scratch, value, &Placement::value) == launch.scratch.end())
             launch.scratch.push_back({value, AddressSpace::Workgroup});
     }

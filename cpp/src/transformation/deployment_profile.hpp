@@ -1,18 +1,31 @@
 #pragma once
 
-#include "proofline/transformation/deployment.hpp"
+#include "proofline/transformation/deployment_choices.hpp"
+
+#include <algorithm>
 
 namespace proofline::transformation::deploy::detail {
 
-// Observations and experiment pins name a source cut, not an individual
-// kernel. Resolve each channel independently in decreasing order of scope.
+// One evidence domain per channel. Exact source sites supersede the
+// portable cut ID, which supersedes defaults for a definition or rule.
+// Mixing measured times across those domains would lose the paired
+// reference and can turn a losing alternative into a winning one.
 class SourceProfile {
 public:
-    SourceProfile(const machine::Target& target, const Family& family)
+    SourceProfile(const machine::Target& target, const Family& family, std::string_view suffix = {})
         : target_(target),
-          rule_(family.rule),
+          family_(family),
           group_(family.symbol + ":" + family.rule),
-          site_(group_ + ":" + std::to_string(family.anchor.begin)) {}
+          site_(group_ + ":" + std::to_string(family.anchor.begin)) {
+        // A single call can own several physical cuts. Preserve profiles
+        // keyed by the original source address while allowing slot overrides.
+        if (!suffix.empty()) {
+            anchor_ = site_;
+            site_ += suffix;
+        }
+        if (family.choice_ids.size() == 1)
+            physical_ = &family.choice_ids.front();
+    }
 
     [[nodiscard]] const std::string&
     site() const {
@@ -21,80 +34,90 @@ public:
 
     [[nodiscard]] std::optional<std::string_view>
     requested() const {
-        if (const auto* name = lookup(target_.choices))
-            return *name;
-        return {};
+        const auto [value, physical] = lookup(target_.choices, physical_);
+        if (!value)
+            return {};
+        if (!physical || *value == "original")
+            return *value;
+        // The graph query already resolved the requested strategy. A
+        // provider can be absent in this projection (e.g. an explicit
+        // CPU export). Preserve the reference rather than silently using
+        // a different strategy.
+        for (const Alternative& alternative : family_.alternatives)
+            if (alternative.strategy && graph_fusion::name(*alternative.strategy) == *value)
+                return alternative.name;
+        return "original";
+    }
+
+    [[nodiscard]] const std::string*
+    physical_id() const {
+        return family_.boundary == PhysicalBoundary::Whole ? physical_ : nullptr;
+    }
+
+    [[nodiscard]] bool
+    source_evidence() const {
+        const auto supplied = [&](const auto& channel) {
+            const auto [value, physical] = lookup(channel, physical_id());
+            return value && !physical;
+        };
+        return supplied(target_.choices)
+               || supplied(target_.measurements)
+               || supplied(target_.peak_measurements);
     }
 
     [[nodiscard]] bool
     pinned_definition() const {
-        return target_.choices.contains(site_) || target_.choices.contains(group_);
+        return target_.choices.contains(site_)
+               || target_.choices.contains(group_)
+               || (physical_ && target_.choices.contains(*physical_))
+               || (!anchor_.empty() && target_.choices.contains(anchor_));
     }
 
     [[nodiscard]] bool
     calibrated() const {
-        return lookup(target_.measurements) || lookup(target_.peak_measurements);
+        return lookup(target_.measurements, physical_id()).first
+               || lookup(target_.peak_measurements, physical_id()).first;
     }
 
     void
     observe(std::vector<machine::Variant>& variants) const {
         const auto apply = [&](const auto& channel,
                                std::optional<double> machine::Variant::* field) {
-            if (const auto* values = lookup(channel))
-                for (auto& variant : variants)
-                    if (const auto value = values->find(variant.name); value != values->end())
-                        variant.*field = value->second;
+            const auto [values, physical] = lookup(channel, physical_id());
+            if (!values)
+                return;
+            for (machine::Variant& variant : variants) {
+                const std::string& key = physical && !variant.physical_name.empty()
+                                             ? variant.physical_name
+                                             : variant.name;
+                if (const auto value = values->find(key); value != values->end())
+                    variant.*field = value->second;
+            }
         };
         apply(target_.measurements, &machine::Variant::measured_us);
         apply(target_.peak_measurements, &machine::Variant::measured_peak_bytes);
     }
 
-    [[nodiscard]] bool
-    compares(
-        const std::string& name,
-        const std::optional<machine::Cost>& base,
-        const std::optional<machine::Cost>& cost
-    ) const {
-        const bool memory =
-            target_.objective == machine::Objective::Memory || target_.memory_budget;
-        if (base
-            && cost
-            && ((base->us > 0. && cost->us > 0.)
-                || (memory && base->peak_bytes && cost->peak_bytes)))
-            return true;
-        const auto paired = [&](const auto& channel) {
-            const auto* row = lookup(channel);
-            return row && row->contains("original") && row->contains(name);
-        };
-        return requested() == name
-               || paired(target_.measurements)
-               || (memory && paired(target_.peak_measurements));
-    }
-
 private:
     template <class Map>
-    [[nodiscard]] const typename Map::mapped_type*
-    lookup(const Map& data) const {
-        if (!data.empty())
-            for (const std::string* key : {&site_, &group_, &rule_})
-                if (const auto entry = data.find(*key); entry != data.end())
-                    return &entry->second;
-        return nullptr;
+    [[nodiscard]] std::pair<const typename Map::mapped_type*, bool>
+    lookup(const Map& data, const std::string* cut) const {
+        if (data.empty())
+            return {};
+        for (const std::string* key : {&site_, &anchor_, cut, &group_, &family_.rule}) {
+            if (!key || key->empty())
+                continue;
+            if (const auto entry = data.find(*key); entry != data.end())
+                return {&entry->second, key == cut};
+        }
+        return {};
     }
 
     const machine::Target& target_;
-    const std::string& rule_;
-    const std::string group_, site_;
+    const Family& family_;
+    const std::string* physical_{};
+    const std::string group_;
+    std::string site_, anchor_;
 };
-
-// A structural match alone is useful for a requested physical backend.
-// Automatic deployment also needs a comparison on that region's boundary.
-[[nodiscard]] inline bool
-offer_device(const Context& context, const Family& family, const Alternative& candidate) {
-    return context.settings.backend != Backend::Auto
-           || (context.target
-               && SourceProfile(*context.target, family)
-                      .compares(candidate.name, family.original, candidate.cost));
-}
 
 } // namespace proofline::transformation::deploy::detail

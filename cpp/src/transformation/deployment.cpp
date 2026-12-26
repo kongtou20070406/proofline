@@ -2,6 +2,7 @@
 #include "deployment_selection.hpp"
 #include "dispatch_regions.hpp"
 #include "forward_replay.hpp"
+#include "graph_fusion_binding.hpp"
 #include "source_syntax.hpp"
 
 #include <algorithm>
@@ -9,11 +10,65 @@
 #include <set>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace proofline::transformation::deploy {
 namespace {
 
 using Helpers = std::map<std::string, std::string, std::less<>>;
+
+// Placement and physical discovery answer different questions. A single
+// region may contain several choices, and several launches may implement
+// one choice. Neither the kernel count nor a source span identifies a cut.
+void
+record_placements(const Context& context, const Families& families, Plan& result) {
+    using State = PlacementResult::State;
+    std::unordered_set<std::string_view> installed;
+    std::unordered_map<std::string_view, std::size_t> offered;
+    for (const DeviceRegion& region : result.device_regions)
+        installed.insert(region.choice_ids.begin(), region.choice_ids.end());
+    for (std::size_t index = 0; index < result.decisions.size(); ++index) {
+        const Selection& selection = result.decisions[index];
+        for (const std::string& id : selection.choice_ids) {
+            const auto [it, inserted] = offered.try_emplace(id, index);
+            if (!inserted && selection.decision.selected)
+                it->second = index;
+        }
+    }
+    for (const auto& [symbol, choices] : *context.graph_plans)
+        for (const graph_fusion::Choice& choice : choices) {
+            const std::string& id = choice.id;
+            if (installed.contains(id))
+                result.placements.push_back({id, State::Installed, {}});
+            else if (const auto it = offered.find(id); it != offered.end()) {
+                const Selection& selection = result.decisions[it->second];
+                const std::size_t selected = selection.decision.selected;
+                // A named implementation can include a second public
+                // operator, e.g. the all-masked-rows correction for SDPA.
+                const bool named = selected
+                                   && families[it->second].alternatives[selected - 1].strategy
+                                          == graph_fusion::Strategy::NamedLibrary;
+                result.placements.push_back(
+                    {id, named ? State::Library : State::Offered, selection.reason}
+                );
+            } else if (!context.settings.allows_device_kernels())
+                result.placements.push_back(
+                    {id,
+                     State::Disabled,
+                     "Execution policy: " + std::string(name(context.settings.device_policy()))}
+                );
+            else {
+                const std::string_view reason = context.placement_reason(id);
+                result.placements.push_back(
+                    {id,
+                     State::Unplaced,
+                     reason.empty() ? "No source binding for this physical choice"
+                                    : std::string(reason)}
+                );
+            }
+        }
+}
 
 struct Changes {
     bool import_torch{};
@@ -134,9 +189,21 @@ materialize(Plan& plan, const Context& context, std::size_t file, Changes& edits
     std::string updated;
     updated.reserve(text.size());
     std::size_t cursor = 0;
+    std::size_t delimiter = std::string::npos;
+    std::unordered_set<std::string_view> keywords;
     for (auto& modification : edits.edits) {
         TextEdit& edit = modification.edit;
         const auto span = edit.span;
+        if (edit.keyword) {
+            if (span.begin != delimiter) {
+                keywords.clear();
+                delimiter = span.begin;
+            }
+            if (!keywords.insert(edit.keyword->name).second)
+                continue;
+            if (keywords.size() > 1)
+                edit.replacement = edit.keyword->continuation;
+        }
         edit.replacement = lines(edit.replacement, ending);
         if (!plan.changes.empty()
             && span == plan.changes.back().edit.span
@@ -168,14 +235,29 @@ select(const Context& context, Families families) {
     Plan result;
     detail::specialize(context, families);
     detail::schedule(context, families, result);
+    for (std::size_t i = 0; i < families.size(); ++i) {
+        Selection& selection = result.decisions[i];
+        selection.choice_ids = families[i].choice_ids;
+        if (const std::size_t index = selection.decision.selected)
+            selection.paired_saving_us = families[i].alternatives.at(index - 1).saving_us;
+    }
+    graph_fusion::realize_sequences(context, families, result);
     detail::route(context, families, result);
+    record_placements(context, families, result);
     std::map<std::size_t, Changes> files;
     for (std::size_t i = 0; i < families.size(); ++i) {
         const auto& choice = result.decisions[i].decision;
         if (choice.selected)
             add(files, context, choice.site, families[i].alternatives.at(choice.selected - 1));
     }
-    auto playback = detail::forward_replay(context, result);
+    auto playback = detail::forward_replay(
+        context,
+        result,
+        [&](std::size_t file) -> std::span<const Modification> {
+            const auto it = files.find(file);
+            return it == files.end() ? std::span<const Modification>{} : it->second.edits;
+        }
+    );
     add(files, context, "forward_replay", playback);
     for (auto& [file, changes] : files)
         materialize(result, context, file, changes);
@@ -190,14 +272,13 @@ optimize(const Context& context) {
             candidates.push_back(std::move(family));
     };
     auto ssa = ssa_source(context);
-    append(standard_ops(context));
     append(weights(context));
     append(demand(context));
     append(row_stream(context));
     append(decode(context));
     append(spatial(context));
     append(train_memory(context));
-    auto kernels = graph_fusion(context, ssa);
+    auto kernels = implementations(context, ssa);
     // Some GPU offers also contain the standalone product tree. Retire
     // its smaller cut once both implementations share the epilogue quote.
     std::set<std::pair<std::string_view, Id>> expanded;

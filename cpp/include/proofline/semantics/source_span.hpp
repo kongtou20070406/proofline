@@ -19,4 +19,11 @@ struct SourceSpan {
     bool operator==(const SourceSpan&) const = default;
 };
 
+struct SourceSpanHash {
+    std::size_t
+    operator()(SourceSpan key) const noexcept {
+        return (key.file * 65537 + key.begin) * 131 + key.end;
+    }
+};
+
 } // namespace proofline::semantics

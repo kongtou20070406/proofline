@@ -32,11 +32,11 @@ struct ProjectionKey {
 
 // Keep first-use order independently of the numeric identity of a root.
 // In particular, output split widths are ordered by the original calls.
-template <typename Id>
+template <typename Id, typename Key = ProjectionKey>
 class ProjectionGroups {
 public:
     void
-    append(ProjectionKey key, Id id) {
+    append(Key key, Id id) {
         const auto [it, fresh] = index_.try_emplace(std::move(key), groups_.size());
         if (fresh)
             groups_.emplace_back();
@@ -49,7 +49,7 @@ public:
     }
 
 private:
-    std::map<ProjectionKey, std::size_t> index_;
+    std::map<Key, std::size_t> index_;
     std::vector<std::vector<Id>> groups_;
 };
 

@@ -107,7 +107,10 @@ class Layer(nn.Module):
     )
     assert "torch.rms_norm" in selected
     generated: str = (tmp_path / "published" / "network.py").read_text()
-    assert ".rms_norm(x, x.shape[-1:], self.gain" in generated
+    # The shared binder gives each nontrivial incoming read a single
+    # evaluation, including when both the library call and fallback use it.
+    assert ".rms_norm(x, x.shape[-1:]," in generated
+    assert generated[generated.index("def forward(") :].count("self.gain") == 1
     assert "tmp = self.unit" not in generated
     expected: Any = source["Layer"]()
     actual: Any = target["Layer"]()
@@ -394,7 +397,10 @@ class Layer(torch.nn.Module):
         assert named["saved_activation_bytes"] == 0
 
 
-def test_auto_prices_symbolic_sites_only_with_evidence(tmp_path: Path) -> None:
+@pytest.mark.parametrize("vendor", ["", "nvidia"])
+def test_symbolic_auto_offers_devices_without_fabricated_timing(
+    tmp_path: Path, vendor: str
+) -> None:
     text: str = """
 class Layer(torch.nn.Module):
     def forward(self,x):
@@ -408,13 +414,21 @@ class Layer(torch.nn.Module):
             {},
             backend="auto",
             inference=True,
-            profile={"vendor": "nvidia", **profile},
+            profile=({"vendor": vendor, **profile} if vendor else profile or None),
         )
         return next(row for row in decisions if row["rule"] == "silu")
 
     symbolic: dict[str, Any] = selection()
-    assert [v["name"] for v in symbolic["alternatives"]] == ["original", "torch.silu"]
-    assert all(v.get("cost") is None for v in symbolic["alternatives"])
+    assert {v["name"] for v in symbolic["alternatives"]} == {
+        "original",
+        "torch.silu",
+        "triton.silu",
+    }
+    assert symbolic["selected"] == "torch.silu"
+    assert all(
+        v.get("cost") is None and v["score_us"] is None
+        for v in symbolic["alternatives"]
+    )
     assert selection(choices={"silu": "triton.silu"})["selected"] == "triton.silu"
     measured: dict[str, Any] = selection(
         measurements={"silu": {"original": 6, "torch.silu": 3, "triton.silu": 2}}

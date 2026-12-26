@@ -56,6 +56,9 @@ Pass files or directories to the [static frontend](docs/source-ir.md).
 CPython parses them; C++ resolves inheritance and calls, optimizes the graph
 and [writes the edited project and Git patch](docs/source-deployment.md).
 This path needs neither PyTorch nor model initialization at build time.
+The [physical planning guide](docs/physical-planning.md) follows the same
+computation from standalone IR through library and kernel selection to a
+portable project, including builds on a host with no accelerator.
 
 ```bash
 proofline source extract examples/source_ir

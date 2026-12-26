@@ -46,6 +46,9 @@ _UNARY: frozenset[str] = frozenset(
 _BINARY_NAMES: frozenset[str] = frozenset(
     {"add", "sub", "mul", "div", "maximum", "minimum"}
 )
+_INPLACE_ACTIVATIONS: frozenset[str] = frozenset(
+    {"relu", "silu", "relu6", "hardswish", "hardsigmoid"}
+)
 _F: str = "torch.nn.functional."
 
 
@@ -112,9 +115,7 @@ class _Expression:
         root: str = path.partition(".")[0]
         if root in self.names:
             name: str = self.names[root] + path[len(root) :]
-            if name.startswith(_F) and name.removeprefix(_F) in {
-                "silu",
-                "relu",
+            if name.startswith(_F) and name.removeprefix(_F) in _INPLACE_ACTIVATIONS | {
                 "gelu",
                 "softmax",
                 "linear",
@@ -264,19 +265,18 @@ class _Expression:
             return self._operand(node)
         op, args, kw = self._call(node)
         if (
-            op in {"relu", "silu"}
+            op in _INPLACE_ACTIVATIONS
             and set(kw) == {"inplace"}
             and isinstance(kw["inplace"], ast.Constant)
             and kw["inplace"].value is False
         ):
             kw.clear()
-        if (
-            op == "gelu"
-            and set(kw) == {"approximate"}
-            and isinstance(kw["approximate"], ast.Constant)
-            and kw["approximate"].value == "none"
-        ):
-            kw.clear()
+        if op == "gelu" and set(kw) == {"approximate"}:
+            mode: ast.expr = kw.pop("approximate")
+            if not isinstance(mode, ast.Constant) or mode.value not in ("none", "tanh"):
+                raise _OutsideRegion
+            if mode.value == "tanh":
+                op = "gelu_tanh"
         if kw:
             raise _OutsideRegion
         if op.startswith("self.") and len(args) == 1:
@@ -292,7 +292,10 @@ class _Expression:
             if op == "mm":
                 self.guards.append(f"{self.inputs[0]}.ndim == 2")
             return result
-        if op in _UNARY | {"silu", "gelu"} and len(args) == 1:
+        if (
+            op in _UNARY | _INPLACE_ACTIVATIONS | {"gelu", "gelu_tanh"}
+            and len(args) == 1
+        ):
             return self._append(op, self._visit(args[0]))
         if op in _BINARY_NAMES and len(args) == 2:
             if op in {"maximum", "minimum"} and any(

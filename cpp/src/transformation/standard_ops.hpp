@@ -2,37 +2,25 @@
 
 #include "proofline/transformation/deployment.hpp"
 
+namespace proofline::transformation::graph_fusion {
+struct Binding;
+}
+
 namespace proofline::transformation::deploy {
 
-// Matches describe a semantic operation, independently of whether it is
-// ultimately emitted as a library call or incorporated into a device kernel.
-struct StandardOp {
-    std::string op, symbol;
-    semantics::Id root{};
-    semantics::SourceSpan location;
-    std::vector<semantics::Id> members, inputs;
-    std::vector<std::string> operands;
-    std::optional<double> epsilon;
-    std::string expression;
-    std::vector<TextEdit> consumed;
-    std::string epsilon_expression;
-    bool fp32_only{};
-    // A module hook, an in-place gate or a boundary-specific derivative
-    // requires dispatch at the original call site even on a device backend.
-    bool requires_module_dispatch{};
-    std::vector<Id> absorbed_calls;
-    // Original expression with any private temporary bindings restored.
-    std::string reference;
-};
+[[nodiscard]] std::optional<Family> bind_standard(
+    const graph_fusion::Binding&,
+    const graph_fusion::Choice&,
+    bool include_library,
+    bool emit_device
+);
 
-[[nodiscard]] std::vector<StandardOp> recognize_standard(const Context&);
-[[nodiscard]] Family
-library_family(const Context&, const StandardOp&, const graph_fusion::Kernel* kernel = nullptr);
-// A concrete, unsupported device geometry rules out that launch. Symbolic
-// geometry instead retains the shape-polymorphic, unpriced implementation.
-[[nodiscard]] bool
-price_standard(const Context&, const StandardOp&, const graph_fusion::Kernel*, Family&);
-[[nodiscard]] bool
-is_last_axis_norm(const semantics::Program& program, const semantics::Function& function);
+[[nodiscard]] bool bind_linear(
+    const graph_fusion::Binding&,
+    const graph_fusion::Candidate&,
+    semantics::SourceSpan anchor,
+    const std::optional<Product>& product,
+    Alternative& result
+);
 
 } // namespace proofline::transformation::deploy

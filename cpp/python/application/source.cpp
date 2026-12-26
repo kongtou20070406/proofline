@@ -240,10 +240,14 @@ build(
 
 struct Reuse {
     std::size_t parsed{}, reused{};
-    bool image{}, linkage{};
+    bool image{}, linkage{}, query{};
 };
 
 struct Workspace {
+    explicit Workspace(const py::function& parse)
+        : parser(parse) {}
+
+    py::function parser;
     Project project;
     Detail detail{};
     app::View view{};
@@ -251,11 +255,7 @@ struct Workspace {
     std::optional<app::Revision> revision;
 
     Reuse
-    refresh(
-        const std::vector<app::File>& files,
-        const py::function& parse,
-        const Options& options
-    ) {
+    refresh(const std::vector<app::File>& files, const Options& options) {
         Reuse reuse;
         const Detail requested = syntax_detail(options);
         const app::View next = options.request.view;
@@ -299,7 +299,7 @@ struct Workspace {
                     append(
                         changed,
                         file,
-                        parse(file.absolute, py::bytes(bytes)),
+                        parser(file.absolute, py::bytes(bytes)),
                         requested,
                         id,
                         true
@@ -363,15 +363,17 @@ public:
         const Options options(args);
         // The GIL protects acquisition, not native execution. An overlapping
         // query owns a fresh workspace instead of waiting with the GIL held.
-        if (current_.use_count() != 1)
-            current_ = std::make_shared<Workspace>();
+        if (current_.use_count() != 1 || !current_->parser.is(parse))
+            current_ = std::make_shared<Workspace>(parse);
         const auto active = current_;
         auto& project = active->project;
         const auto files = selection(paths, root, options, project.root);
-        const Reuse reuse = active->refresh(files, parse, options);
+        Reuse reuse = active->refresh(files, options);
         const app::Study& result = [&]() -> const app::Study& {
             py::gil_scoped_release release;
-            return active->revision->query(options.request);
+            const app::Study& study = active->revision->query(options.request);
+            reuse.query = active->revision->reused_query();
+            return study;
         }();
         py::object output = finish(options, result, project);
         if (active == current_)
@@ -390,6 +392,11 @@ public:
         );
     }
 
+    bool
+    reused_query() const {
+        return last_.query;
+    }
+
     void
     clear() {
         current_.reset();
@@ -399,7 +406,6 @@ public:
 
 py::object
 project(const std::string& frontend, py::object data, const py::dict& args) {
-    const Options options(args);
     app::Image image;
     if (frontend == "ir" && (PyList_Check(data.ptr()) || PyTuple_Check(data.ptr()))) {
         std::vector<app::Image> images;
@@ -415,6 +421,7 @@ project(const std::string& frontend, py::object data, const py::dict& args) {
         image.program = read_trace(std::move(data));
     else
         throw std::invalid_argument("Unknown frontend: " + frontend);
+    const Options options(args, &image);
     Project checkout;
     const bool preview = options.request.view == app::View::Optimize
                          && frontend == "ir"
@@ -464,6 +471,7 @@ bind_source(pybind11::module_& module) {
         .def(pybind11::init<>())
         .def("build", &source::Session::build)
         .def("clear", &source::Session::clear)
+        .def_property_readonly("reused_query", &source::Session::reused_query)
         .def_property_readonly("stats", &source::Session::stats);
     module.def("build", &source::build);
     module.def("project", &source::project);

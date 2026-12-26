@@ -1,19 +1,19 @@
 #include "decode_graph.hpp"
+#include "source_text.hpp"
+#include "torch_runtime.hpp"
+
+#include <algorithm>
 
 namespace proofline::transformation::deploy::decoding {
 
 std::string
-graph_runtime(std::string_view prefix, std::string_view dtype) {
+graph_runtime(std::string_view prefix, std::string_view dtype, const Request& request) {
     // Capture only the deterministic projection/attention step. The author's
     // sampling code, RNG, stop conditions and context cropping remain outside.
-    std::string source = R"PY(
+    std::string source = compiler_binding("@P@compiling_decode", "@P@torch") + R"PY(
 import threading as @P@threading
 
 @P@streams = @P@threading.local()
-if hasattr(@P@torch.compiler, 'is_compiling'):
-    @P@compiling_decode = @P@torch.compiler.is_compiling
-else:
-    @P@compiling_decode = @P@torch._utils.is_compiling
 
 
 def @P@arena(cuda, device, request):
@@ -47,10 +47,7 @@ class @P@@CLASS@(@P@Decode):
         with @P@torch.cuda.device(prompt.device):
             if @P@torch.cuda.is_current_stream_capturing():
                 return
-        hooks = @P@torch.nn.modules.module
-        self.enabled = not (hooks._global_forward_hooks or hooks._global_forward_pre_hooks or
-                            any(m.training or m._forward_hooks or m._forward_pre_hooks
-                                or 'forward' in vars(m) for m in owner.modules()))
+        self.enabled = True
 
     def discard(self):
         super().discard()
@@ -64,24 +61,34 @@ class @P@@CLASS@(@P@Decode):
         b, _, groups, width = tensor.shape
         return tensor.new_zeros((b, groups, self.capacity, width)).transpose(1, 2)
 
-    def offset(self, table, length):
+    def update(self, column, tensor):
         if self.stream is None:
-            return super().offset(table, length)
-        return table.index_select(0, self.cursor)
-
-    def append(self, key, value):
-        if self.stream is None:
-            return super().append(key, value)
-        keys, values = self.slots[self.slot]
+            return super().update(column, tensor)
+        history = self.slots[self.slot // 2][column]
         self.slot += 1
-        keys.index_copy_(1, self.cursor, key)
-        values.index_copy_(1, self.cursor, value)
-        return keys, values
+        history.index_copy_(1, self.cursor, tensor)
+        return history
 
     @property
     def mask(self):
         return self.bias
-
+)PY";
+    if (std::ranges::contains(request.positions, Coordinate::Table, &Position::kind))
+        source += R"PY(
+    def offset(self, table, length, axis):
+        if self.stream is None:
+            return super().offset(table, length, axis)
+        return table.index_select(axis, self.cursor)
+)PY";
+    if (std::ranges::contains(request.positions, Coordinate::Range, &Position::kind))
+        source += R"PY(
+    def positions(self, *args, **options):
+        if self.stream is None:
+            return super().positions(*args, **options)
+        return self.cursor.to(dtype=options.get('dtype'), device=options.get('device'))
+)PY";
+    if (request.attention.grouped)
+        source += R"PY(
     @property
     def fast(self):
         return self.stream is not None
@@ -104,6 +111,8 @@ class @P@@CLASS@(@P@Decode):
             out = @P@torch.nn.functional.scaled_dot_product_attention(q, key, value, attn_mask=self.bias)
         return out.reshape(b, heads, 1, dv)
 
+)PY";
+    source += R"PY(
     def _advance(self, owner):
         self.bias.index_fill_(1, self.cursor, 0.)
         logits = super().decode(owner, self.token)
@@ -147,7 +156,7 @@ class @P@@CLASS@(@P@Decode):
         output.record_stream(caller)
         return output
 )PY";
-    const bool half = dtype == "fp16" || dtype == "bf16";
+    const bool half = request.attention.grouped && (dtype == "fp16" || dtype == "bf16");
     source.replace(source.find("@GROWTH@"), 8, std::to_string(graph_min_growth));
     source.replace(source.find("@CLASS@"), 7, half ? "MaskedDecode" : "GraphDecode");
     // FlashAttention's variable-length interface separates fixed storage
@@ -202,9 +211,7 @@ class @P@GraphDecode(@P@MaskedDecode):
             return output.unsqueeze(2)
         return super().attend(query, key, value)
 )PY";
-    for (std::size_t pos = 0; (pos = source.find("@P@", pos)) != source.npos; pos += prefix.size())
-        source.replace(pos, 3, prefix);
-    return source;
+    return syntax::prefixed(source, prefix);
 }
 
 } // namespace proofline::transformation::deploy::decoding

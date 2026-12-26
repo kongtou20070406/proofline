@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from proofline.source import compile_files
+from proofline.source import compile_files, from_ir, from_spec, from_trace
 
 torch: Any = pytest.importorskip("torch")
 
@@ -150,3 +150,134 @@ def test_unknown_width_keeps_a_structural_candidate(tmp_path: Path) -> None:
     with torch.inference_mode():
         for keep in (1, 0, 7):
             torch.testing.assert_close(after(x, keep), before(x, keep))
+
+
+def test_saved_nested_sequence_prices_every_leaf_after_removing_the_checkout(
+    tmp_path: Path,
+) -> None:
+    path: Path = tmp_path / "chain.py"
+    path.write_text(
+        """from torch import nn
+class Project(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.net = nn.Sequential(nn.Sequential(nn.Linear(4, 17), nn.GELU()),
+                                 nn.Sequential(nn.Linear(17, 7), nn.Identity()))
+    def forward(self, x):
+        return self.net(x)[..., -2:, :]
+""",
+        encoding="utf-8",
+    )
+    options: dict[str, Any] = {
+        "entry": "Project",
+        "inputs": {"x": [2, 31, 4]},
+        "stage": "optimize",
+        "inference": True,
+        "semantics": "algebraic",
+        "backend": "torch",
+    }
+    original: dict[str, Any] = compile_files(path, **options)
+    image: dict[str, Any] = compile_files(path)
+    path.unlink()
+    restored: dict[str, Any] = from_ir(image, **options)
+    (proposal,) = restored["optimization"]["row_choices"]
+    assert proposal == original["optimization"]["row_choices"][0]
+    assert proposal["kind"] == "demand"
+    assert proposal["original"]["peak_bytes"] == 2 * 31 * 17 * 2 * 4
+    assert proposal["pushdown_cost"]["peak_bytes"] == 2 * 2 * 17 * 2 * 4
+
+
+def test_tensor_selection_has_the_same_demand_on_spec_trace_and_saved_ir() -> None:
+    shape: list[int] = [2, 37, 8]
+    attrs: dict[str, int] = {"dim": -2, "start": -3, "end": 2**63 - 1}
+    spec: dict[str, Any] = {
+        "inputs": {"x": shape},
+        "nodes": [
+            {"name": "y", "op": "relu", "inputs": ["x"]},
+            {"name": "z", "op": "slice", "inputs": ["y"], "attributes": attrs},
+        ],
+        "outputs": ["z"],
+    }
+    trace: dict[str, Any] = {
+        "nodes": [
+            {
+                "id": 31,
+                "name": "aten.relu.default",
+                "attrs": {
+                    "input_parents": [None],
+                    "in_shapes": [shape],
+                    "out_shape": shape,
+                },
+            },
+            {
+                "id": 83,
+                "name": "aten.slice.Tensor",
+                "attrs": {
+                    "input_parents": [31],
+                    "in_shapes": [shape],
+                    "out_shape": [2, 3, 8],
+                    **attrs,
+                },
+            },
+        ],
+        "notes": {"output_node_ids": [83]},
+    }
+    settings: dict[str, Any] = {
+        "stage": "optimize",
+        "inference": True,
+        "semantics": "algebraic",
+    }
+    for report in (
+        from_spec(spec, **settings),
+        from_trace(trace, **settings),
+        from_ir(from_trace(trace), **settings),
+    ):
+        (proposal,) = report["optimization"]["row_choices"]
+        assert proposal["kind"] == "demand"
+        assert proposal["rows"]["start"] == -3 and proposal["rows"]["axis"] == -2
+        assert proposal["original"]["work"] == 2 * 37 * 8
+        assert proposal["pushdown_cost"]["work"] == 2 * 3 * 8
+
+    # Both values are public results. A graph may express this through
+    # its result list rather than through an explicit return terminator.
+    spec["outputs"] = ["y", "z"]
+    assert from_spec(spec, **settings)["optimization"]["row_choices"] == []
+
+
+def test_custom_sequential_child_keeps_its_physical_width(tmp_path: Path) -> None:
+    path: Path = tmp_path / "nested.py"
+    path.write_text(
+        """from torch import nn
+class Expand(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.proj = nn.Linear(4, 17)
+    def forward(self, x):
+        return nn.functional.gelu(self.proj(x))
+
+class Project(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.net = nn.Sequential(nn.Identity(), nn.Sequential(Expand(), nn.Linear(17, 7)))
+    def forward(self, x):
+        return self.net(x)[..., -2:, :]
+""",
+        encoding="utf-8",
+    )
+    report: dict[str, Any] = compile_files(
+        path,
+        entry="Project",
+        inputs={"x": [2, 31, 4]},
+        stage="optimize",
+        inference=True,
+        semantics="algebraic",
+        backend="torch",
+    )
+    (proposal,) = (
+        choice
+        for choice in report["optimization"]["row_choices"]
+        if choice["kind"] == "demand"
+    )
+    assert proposal["original"]["peak_bytes"] == 2 * 31 * 17 * 2 * 4
+    assert proposal["pushdown_cost"]["peak_bytes"] == 2 * 2 * 17 * 2 * 4
+    assert proposal["original"]["work"] * 2 == proposal["pushdown_cost"]["work"] * 31

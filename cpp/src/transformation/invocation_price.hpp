@@ -4,8 +4,36 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
-namespace proofline::transformation::deploy {
+namespace proofline::transformation::machine {
+
+// Demand is a sequence of resource walls. Scale every wall of each
+// step, leaving its per-launch base latency and regime intact.
+inline void
+scale_demand(Cost& cost, double factor) {
+    if (cost.demand)
+        for (auto& step : cost.demand->steps) {
+            step.t_compute_us *= factor;
+            for (double& tier : step.tier_t_us)
+                tier *= factor;
+            step.t_span_us *= factor;
+            step.t_reduction_us *= factor;
+            step.launches *= factor;
+            step.triton_wrapper_us *= factor;
+        }
+}
+
+// Sequential visits reuse the same scratch. Only the owner of saved
+// activations and prepared state knows how many snapshots coexist.
+inline void
+scale_execution(Cost& cost, std::size_t visits) {
+    cost.work *= visits;
+    cost.bytes *= visits;
+    cost.us *= visits;
+    cost.launches *= visits;
+    scale_demand(cost, static_cast<double>(visits));
+}
 
 // One decision per definition. Work, time and traffic are means over
 // visits. Distinct receivers own their snapshots; every invocation owns
@@ -13,30 +41,16 @@ namespace proofline::transformation::deploy {
 class InvocationPrice {
 public:
     void
-    add(const machine::Cost& cost, std::size_t visits, std::size_t owners = 0) {
+    add(const Cost& cost, std::size_t visits, std::size_t owners = 0) {
         if (!visits)
             return;
         visits_ += visits;
         launches_ += double(cost.launches) * visits;
-        machine::Cost run = cost;
-        run.work *= visits;
-        run.bytes *= visits;
-        run.us *= visits;
+        Cost run = cost;
+        scale_execution(run, visits);
         run.launches = 0;
         run.setup_us *= owners;
         run.retained_bytes *= owners;
-        if (run.demand) {
-            const double factor = static_cast<double>(visits);
-            for (auto& step : run.demand->steps) {
-                step.t_compute_us *= factor;
-                for (double& t : step.tier_t_us)
-                    t *= factor;
-                step.t_span_us *= factor;
-                step.t_reduction_us *= factor;
-                step.launches *= factor;
-                step.triton_wrapper_us *= factor;
-            }
-        }
         if (run.peak_bytes)
             *run.peak_bytes += run.retained_bytes
                                - cost.retained_bytes
@@ -45,7 +59,7 @@ public:
             priced_ = false;
         if (run.saved_activation_bytes)
             *run.saved_activation_bytes *= visits;
-        total_ = machine::sequence(total_, run);
+        total_ = sequence(std::move(total_), run);
     }
 
     [[nodiscard]] bool
@@ -53,36 +67,26 @@ public:
         return visits_ == 0.;
     }
 
-    [[nodiscard]] machine::Cost
+    [[nodiscard]] Cost
     mean() const {
         if (empty())
             return {};
-        machine::Cost mean = total_;
+        Cost mean = total_;
         mean.work /= visits_;
         mean.bytes /= visits_;
         mean.us /= visits_;
         mean.setup_us /= visits_;
         mean.launches = static_cast<std::size_t>(std::round(launches_ / visits_));
-        if (mean.demand) {
-            for (auto& step : mean.demand->steps) {
-                step.t_compute_us /= visits_;
-                for (double& t : step.tier_t_us)
-                    t /= visits_;
-                step.t_span_us /= visits_;
-                step.t_reduction_us /= visits_;
-                step.launches /= visits_;
-                step.triton_wrapper_us /= visits_;
-            }
-        }
+        scale_demand(mean, 1. / visits_);
         if (!priced_)
             mean.peak_bytes.reset();
         return mean;
     }
 
 private:
-    machine::Cost total_;
+    Cost total_;
     double visits_{}, launches_{};
     bool priced_{true};
 };
 
-} // namespace proofline::transformation::deploy
+} // namespace proofline::transformation::machine

@@ -1,6 +1,5 @@
 #include "train_regions.hpp"
 #include "source_syntax.hpp"
-#include "train_retention.hpp"
 
 #include <algorithm>
 #include <unordered_map>
@@ -16,19 +15,18 @@ using semantics::Function;
 using semantics::Id;
 using semantics::SourceSpan;
 using semantics::Term;
-using semantics::ValueType;
 using Names = std::unordered_set<std::string_view>;
 namespace syntax = deploy::syntax;
 
-// A cut may fall inside a nested Python expression. Only peel the first
-// operand: later arguments stay on the original side of its evaluation.
+// One source occurrence can house several consecutive activation exits.
+// Keep their nested bindings until checkpoint placement is selected.
 struct Step {
     const Node* statement;
     const Node* value;
     const Node* inner;
     std::string_view target;
     std::vector<std::string_view> reads;
-    std::vector<Id> terms;
+    std::vector<const Term*> terms;
 };
 
 bool
@@ -36,22 +34,49 @@ expression(const Node* node) {
     return node && (node->kind == "Call" || node->kind == "BinOp" || node->kind == "UnaryOp");
 }
 
+using Occurrences = std::unordered_map<const Node*, std::vector<const Term*>>;
+
 const Node*
-leading(const Node& value) {
+leading(const Node& value, const Occurrences& occurrences) {
+    // Residual branches often appear after a read of the skip value,
+    // e.g. x + g(f(x)) or add(x, g(f(x))). Peel the first expression
+    // requiring evaluation, leaving other effectful operands in place.
+    const auto read = [](const Node* node) {
+        return node->kind == "Name" || node->kind == "Constant";
+    };
+    if (value.kind == "BinOp") {
+        const Node* left = value.child("left");
+        return read(left) ? value.child("right") : left;
+    }
     if (value.kind == "Call") {
         const Node* callee = value.child("func");
         if (callee->kind == "Attribute" && expression(callee->child("value")))
             return callee->child("value");
-        if (!callee->dotted().empty())
-            return value.child("args");
+        // The frontend has already resolved static receiver paths. A
+        // subscripted module and a named member bind operands identically.
+        const auto it = occurrences.find(&value);
+        const bool bound =
+            it != occurrences.end() && std::ranges::any_of(it->second, [](const Term* term) {
+                return term->op == "call_module";
+            });
+        if (!callee->dotted().empty() || bound) {
+            for (const Node* arg : value.children("args"))
+                if (!read(arg))
+                    return arg;
+            for (const Node* kw : value.children("keywords"))
+                if (!read(kw->child("value")))
+                    return kw->child("value");
+        }
     }
-    return value.child(value.kind == "BinOp" ? "left" : "operand");
+    return value.child("operand");
 }
 
 bool
-reads(const Node& node, Step& step) {
+reads(const Node& node, Step& step, const Occurrences& occurrences) {
     if (&node == step.inner)
         return true;
+    if (const auto it = occurrences.find(&node); it != occurrences.end())
+        step.terms.insert(step.terms.end(), it->second.begin(), it->second.end());
     if (node.kind == "Name")
         step.reads.push_back(node.text("id"));
     // Lifting a closure or a binding expression changes its lexical scope.
@@ -71,7 +96,7 @@ reads(const Node& node, Step& step) {
         return false; // These names depend on the class body or method frame.
     for (const auto& field : node.fields)
         for (const Node* child : field.children())
-            if (child && !reads(*child, step))
+            if (child && !reads(*child, step, occurrences))
                 return false;
     return true;
 }
@@ -109,7 +134,9 @@ struct Scope {
 struct Source {
     std::string owner;
     std::vector<Step> steps;
-    std::vector<std::size_t> cuts{0};
+    // A block ending inside an unsplittable Python operand has no
+    // standalone occurrence. Longer checkpoint intervals can still bind it.
+    std::vector<std::optional<std::size_t>> cuts{0};
 
     // Pass the actual activation values to checkpoint, never a closure over
     // names which can be rebound by the remainder of forward.
@@ -162,14 +189,16 @@ struct Source {
         return prefix + "checkpoint(" + owner + ", " + name + arguments + ")";
     }
 
-    void
+    bool
     render(const Context& ctx, const Schedule& schedule, Alternative& out) const {
         // Adjacent checkpoint intervals can share a statement. Compose the
         // earlier call into the next input before publishing one source edit.
         const Step* previous = nullptr;
         std::string call;
         for (const Segment& segment : schedule.segments) {
-            const std::size_t begin = cuts[segment.begin], end = cuts[segment.end];
+            if (!cuts[segment.begin] || !cuts[segment.end])
+                return false;
+            const std::size_t begin = *cuts[segment.begin], end = *cuts[segment.end];
             const Step& first = steps[begin];
             const Step& last = steps[end - 1];
             SourceSpan span = last.statement->location;
@@ -190,53 +219,67 @@ struct Source {
             );
             previous = &last;
         }
+        return true;
     }
 };
 
-class Discovery {
+class Bindings {
 public:
-    Discovery(
-        const Context& context,
-        const Function& function,
-        const OverwrittenInputs& overwritten,
-        const std::unordered_set<Id>& claimed,
-        const std::map<Id, ValueType>& actuals
-    )
+    Bindings(const Context& context, const Function& function, const Cut& choice)
         : ctx(context),
           fn(function),
-          overwritten(overwritten),
-          claimed(claimed),
-          actuals(actuals) {
+          cut(choice) {
         for (const Term& term : fn.terms)
-            terms.emplace(term.id, &term);
+            if (const Node* source = ctx.node(term.location))
+                occurrences[source].push_back(&term);
         scope.locals.insert(fn.parameters.begin(), fn.parameters.end());
     }
 
-    std::vector<Region>
+    std::optional<Region>
     run(const Node& body) {
         scope.visit(body);
-        std::vector<Step> run;
-        for (const Node* statement : body.children("body")) {
-            const auto start = run.size();
-            if (!append(*statement, run)) {
-                run.resize(start);
-                partition(run);
-                run.clear();
+        const auto first = ctx.definitions(fn).at(cut.origins.front());
+        // A lexical suite can be an arm of a conditional or loop body.
+        // Start from the chosen SSA origin; a return nested in an if and
+        // one after an early return expose the same checkpoint placement.
+        for (const Node* cursor = ctx.node(first->location); cursor && cursor != &body;) {
+            const Node* parent = ctx.parent(cursor);
+            if (!parent)
+                break;
+            if (cursor->kind == "Return" || syntax::assigned(cursor)) {
+                for (const auto& field : parent->fields) {
+                    const auto children = field.children();
+                    if (std::ranges::find(children, cursor) != children.end())
+                        return suite(children);
+                }
+                break;
             }
+            cursor = parent;
         }
-        partition(run);
-        return std::move(regions);
+        return {};
     }
 
 private:
+    std::optional<Region>
+    suite(std::span<const Node* const> body) {
+        std::vector<Step> run;
+        for (const Node* statement : body) {
+            const auto start = run.size();
+            if (!append(*statement, run)) {
+                run.resize(start);
+                if (auto result = bind(run))
+                    return result;
+                run.clear();
+            }
+        }
+        return bind(run);
+    }
+
     const Context& ctx;
     const Function& fn;
-    const OverwrittenInputs& overwritten;
-    const std::unordered_set<Id>& claimed;
-    const std::map<Id, ValueType>& actuals;
+    const Cut& cut;
     Scope scope;
-    std::unordered_map<Id, const Term*> terms;
-    std::vector<Region> regions;
+    Occurrences occurrences;
 
     bool
     append(const Node& statement, std::vector<Step>& run) const {
@@ -248,29 +291,22 @@ private:
             return false;
         const auto begin = run.size();
         for (const Node* node = value; expression(node);) {
-            const Node* inner = leading(*node);
+            const Node* inner = leading(*node, occurrences);
             if (!expression(inner))
                 inner = nullptr;
             Step step{&statement, node, inner};
             if (node == value && target)
                 step.target = target->text("id");
-            if (!reads(*node, step))
+            if (!reads(*node, step, occurrences))
                 return false;
             std::erase_if(step.reads, [&](std::string_view name) {
                 return !scope.locals.contains(name);
             });
-            for (const Term& term : fn.terms) {
-                if (!syntax::contains(node->location, term.location)
-                    || (inner && syntax::contains(inner->location, term.location)))
-                    continue;
-                // A Sequential already priced at its internal cuts must not
-                // contribute a second, coarser tape in the expression pass.
-                if (claimed.contains(term.id))
-                    return false;
-                step.terms.push_back(term.id);
-            }
+            // The input order in a call may differ from Python keyword
+            // order. Terms all belong to the same contiguous function body.
             if (step.terms.empty())
                 return false;
+            std::ranges::sort(step.terms);
             run.push_back(std::move(step));
             node = inner;
         }
@@ -278,165 +314,66 @@ private:
         return true;
     }
 
-    ValueType
-    input(std::span<const Id> members) const {
-        const std::unordered_set<Id> internal(members.begin(), members.end());
-        for (const Id id : members)
-            for (const Id arg : terms.at(id)->inputs)
-                if (!internal.contains(arg) && terms.contains(arg)) {
-                    const auto it = actuals.find(arg);
-                    const ValueType& type = it == actuals.end() ? terms.at(arg)->type : it->second;
-                    if (type.shape)
-                        return type;
-                }
-        return {};
-    }
+    std::optional<Region>
+    bind(std::span<Step> steps) const {
+        std::unordered_map<Id, std::size_t> positions;
+        for (std::size_t i = 0; i < steps.size(); ++i)
+            for (const Term* term : steps[i].terms)
+                positions.emplace(term->id, i);
+        for (Id origin : cut.origins)
+            if (!positions.contains(origin))
+                return {};
+        const auto begin = positions.at(cut.origins.front());
+        const auto end = positions.at(cut.origins.back()) + 1;
+        if (begin >= end)
+            return {};
 
-    void
-    publish(Region& region, Source& source) {
-        if (region.blocks.size() > 1) {
-            region.anchor = source.steps.front().statement->location;
-            region.anchor.end = source.steps.back().statement->location.end;
-            source.owner = fn.parameters.front();
-            region.render = [&context = ctx,
-                             code = std::move(source)](const Schedule& schedule, Alternative& out) {
-                code.render(context, schedule, out);
-            };
-            regions.push_back(std::move(region));
-        }
-        region = {};
-        source = {};
-    }
-
-    void
-    partition(std::span<const Step> steps) {
-        if (steps.size() < 2)
-            return;
-        // A legal chain boundary exports exactly one activation. Merge a
-        // branch and its join into a single block while other locals are live.
-        const std::size_t n = steps.size();
-        std::vector<std::size_t> last(n);
-        std::unordered_map<std::string_view, std::size_t> bindings;
-        for (std::size_t i = 0; i < n; ++i) {
-            const Step& step = steps[i];
-            last[i] = i;
-            if (step.inner)
-                last[i - 1] = i;
-            for (const auto name : step.reads)
-                if (const auto it = bindings.find(name); it != bindings.end())
-                    last[it->second] = i;
-            if (!step.target.empty())
-                bindings[step.target] = i;
-        }
-        for (const auto& [name, index] : bindings)
-            if (scope.last[name] > steps.back().statement->location.end)
-                last[index] = n;
-
-        Region region;
         Source source;
-        std::size_t live_until = 0;
-        ValueType previous;
-        bool modified = false;
-        std::vector<Id> members;
-        for (std::size_t i = 0; i < n; ++i) {
-            const Step& step = steps[i];
-            source.steps.push_back(step);
-            members.insert(members.end(), step.terms.begin(), step.terms.end());
-            // Independent siblings can have different shapes. Delay the cut
-            // until the next expression actually consumes our output.
-            if (live_until > i
-                || (last[i] > i + 1
-                    && last[i] < n
-                    && std::ranges::find(steps[i + 1].reads, step.target)
-                           == steps[i + 1].reads.end())) {
-                live_until = std::max(live_until, last[i]);
-                continue;
-            }
-            const ValueType type = previous.shape ? previous : input(members);
-            const auto summary = summarize(ctx, fn, members, type);
-            if (summary) {
-                region.blocks.push_back(summary->block);
-                if (modified || std::ranges::any_of(members, [&](Id id) {
-                        return overwritten.contains(id);
-                    })) {
-                    region.blocks.back().eligible = false;
-                    modified = summary->block.aliases_input;
-                }
-                region.origins.insert(region.origins.end(), members.begin(), members.end());
-                source.cuts.push_back(source.steps.size());
-                previous = summary->output;
-            }
-            members.clear();
-            if (!summary || last[i] == n || last[i] == i) {
-                publish(region, source);
-                previous = {};
-                modified = false;
-                live_until = 0;
-            } else {
-                live_until = last[i];
-            }
+        source.owner = fn.parameters.front();
+        for (const Id exit : cut.exits) {
+            const std::size_t i = positions.at(exit);
+            if (i < begin || i >= end)
+                return {};
+            source.cuts.push_back(
+                steps[i].terms.back()->id == exit ? std::optional{i - begin + 1} : std::nullopt
+            );
         }
-        publish(region, source);
+        // Tensor uses are handled by the planner. Here a lexical read, e.g.
+        // an assignment alias without its own IR term, can outlive the edit.
+        Names bound;
+        const auto last = steps[end - 1].statement->location.end;
+        for (std::size_t i = end; i-- > begin;) {
+            const auto name = steps[i].target;
+            if (name.empty() || !bound.insert(name).second || i == end - 1)
+                continue;
+            const auto use = scope.last.find(name);
+            if (use != scope.last.end() && use->second > last)
+                return {};
+        }
+        SourceSpan anchor = steps[begin].statement->location;
+        anchor.end = last;
+        source.steps.reserve(end - begin);
+        for (Step& step : steps.subspan(begin, end - begin)) {
+            step.terms.clear();
+            source.steps.push_back(std::move(step));
+        }
+        return Region{
+            anchor,
+            [&context = ctx, code = std::move(source)](const Schedule& schedule, Alternative& out) {
+                return code.render(context, schedule, out);
+            }
+        };
     }
 };
 
 } // namespace
 
-OverwrittenInputs
-overwritten_inputs(const Function& fn) {
-    // Saving a checkpoint input can introduce a version dependency absent
-    // from the ordinary backward (e.g. ReLU needs only its output). Follow
-    // known storage aliases, including both alternatives at a control join.
-    const auto writes = [](const Term& term) {
-        return term.effect == semantics::Effect::Write || !term.writes.empty();
-    };
-    if (std::ranges::none_of(fn.terms, writes))
-        return {};
-    using Storage = std::unordered_set<Id>;
-    std::unordered_map<Id, Storage> roots;
-    for (const Term& term : fn.terms) {
-        Storage& storage = roots[term.id];
-        if (term.alias)
-            storage = roots.at(*term.alias);
-        else if (term.op == "loop_arg" || term.op == "loop_result" || term.op == "phi") {
-            for (std::size_t i = 1; i < term.inputs.size(); ++i) {
-                const Storage& incoming = roots.at(term.inputs[i]);
-                storage.insert(incoming.begin(), incoming.end());
-            }
-        } else
-            storage.insert(term.id);
-    }
-    OverwrittenInputs result;
-    Storage modified;
-    for (auto it = fn.terms.rbegin(); it != fn.terms.rend(); ++it) {
-        for (const Id input : it->inputs)
-            if (std::ranges::any_of(roots.at(input), [&](Id id) { return modified.contains(id); }))
-                result[it->id].insert(input);
-        if (writes(*it)) {
-            const auto mark = [&](Id id) {
-                const Storage& storage = roots.at(id);
-                modified.insert(storage.begin(), storage.end());
-            };
-            mark(it->id);
-            for (const Id id : it->writes)
-                mark(id);
-        }
-    }
-    return result;
-}
-
-std::vector<Region>
-explicit_regions(
-    const Context& ctx,
-    const Function& fn,
-    const OverwrittenInputs& overwritten,
-    const std::unordered_set<Id>& claimed,
-    const std::map<Id, ValueType>& actuals
-) {
+std::optional<Region>
+explicit_region(const Context& ctx, const Function& fn, const Cut& cut) {
     const Node* body = ctx.node(fn.location, "FunctionDef");
-    if (!body || fn.owner.empty() || fn.parameters.empty())
+    if (!body)
         return {};
-    return Discovery(ctx, fn, overwritten, claimed, actuals).run(*body);
+    return Bindings(ctx, fn, cut).run(*body);
 }
 
 } // namespace proofline::transformation::train_memory

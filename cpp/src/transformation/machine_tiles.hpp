@@ -38,7 +38,10 @@ struct Tiles {
     std::size_t block,
     std::size_t warps,
     std::size_t max_stages,
-    bool scalar_alu
+    bool scalar_alu,
+    std::size_t columns = 0,
+    std::size_t depth = 0,
+    std::size_t shared_bytes = 0
 );
 
 } // namespace proofline::transformation::machine

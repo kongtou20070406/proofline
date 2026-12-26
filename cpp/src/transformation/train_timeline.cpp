@@ -43,7 +43,7 @@ visit(const Selection& site, Index index, const ActivationUse* use, bool linked)
 }
 
 Index
-visits(const Context& context, std::string_view symbol) {
+visits(const Analysis& context, std::string_view symbol) {
     Index total = 0;
     for (const Invocation& call : context.invocations(symbol))
         total += std::min(call.count, absent - total);
@@ -53,7 +53,7 @@ visits(const Context& context, std::string_view symbol) {
 } // namespace
 
 TrainingTimeline::TrainingTimeline(
-    const Context& context,
+    const Analysis& context,
     const Families& families,
     const std::vector<Selection>& choices
 )
@@ -62,6 +62,7 @@ TrainingTimeline::TrainingTimeline(
     struct Event {
         Id origin;
         Step step;
+        std::size_t ordinal{};
     };
 
     using Events = std::vector<Event>;
@@ -69,16 +70,30 @@ TrainingTimeline::TrainingTimeline(
     for (Index i = 0; i < families.size(); ++i) {
         const auto& family = families[i];
         if (family.rule == "activation_checkpoint") {
-            const Id origin = family.origins.empty() ? static_cast<Id>(family.anchor.begin)
-                                                     : std::ranges::min(family.origins);
+            const Id origin = family.origins.empty() ? static_cast<Id>(i) : family.origins.front();
             phases[family.symbol].push_back({origin, {i, 1, true}});
         }
     }
     if (phases.empty())
         return;
 
-    const auto publish = [&](Events& events, bool root) {
-        std::ranges::stable_sort(events, {}, &Event::origin);
+    // Locations and numeric IDs can both be out of execution order in
+    // a linked image. Call edges and local cuts share the original terms.
+    const auto order = [&](std::string_view symbol, Events& events) {
+        if (events.size() < 2)
+            return;
+        std::unordered_map<Id, Id> positions;
+        if (const auto* body = context.function(symbol)) {
+            positions.reserve(body->terms.size());
+            for (const auto& term : body->terms)
+                positions.emplace(term.id, static_cast<Id>(positions.size()));
+        }
+        std::ranges::stable_sort(events, {}, [&](const Event& e) {
+            const auto found = positions.find(e.origin);
+            return std::pair{found == positions.end() ? e.origin : found->second, e.ordinal};
+        });
+    };
+    const auto publish = [&](const Events& events, bool root) {
         std::vector<Step>& steps = sequences_.emplace_back(std::vector<Step>{}, root).steps;
         steps.reserve(events.size());
         for (const Event& event : events)
@@ -88,8 +103,10 @@ TrainingTimeline::TrainingTimeline(
     if (!linked_) {
         // A library query lists independent entry points, not a series
         // of calls in one autograd step.
-        for (auto& [symbol, events] : phases)
+        for (auto& [symbol, events] : phases) {
+            order(symbol, events);
             publish(events, true);
+        }
         return;
     }
     // The linker emits callees before callers. A caller references the
@@ -100,6 +117,7 @@ TrainingTimeline::TrainingTimeline(
         if (where == phases.end())
             continue;
         Events& events = where->second;
+        order(fn.symbol, events);
         if (fn.symbol == context.linked.roots.front()) {
             publish(events, true);
             continue;
@@ -122,7 +140,9 @@ TrainingTimeline::TrainingTimeline(
             if (varying || sequence == absent)
                 sequence = publish(events, false);
             const Index repeats = std::max(Index{1}, call.count / visits(context, edge->caller));
-            phases[edge->caller].push_back({edge->site, {sequence, repeats, false}});
+            phases[edge->caller].push_back(
+                {edge->source_site(), {sequence, repeats, false}, edge->ordinal.value_or(0)}
+            );
         }
     }
 }

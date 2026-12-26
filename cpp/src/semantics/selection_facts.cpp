@@ -1,42 +1,32 @@
 #include "link_workload.hpp"
 #include "proofline/semantics/dimension.hpp"
+#include "proofline/semantics/literals.hpp"
+#include "proofline/semantics/selection.hpp"
+#include "refinement_transfer.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <cstdint>
-#include <stdexcept>
+#include <limits>
 
 namespace proofline::semantics::workload {
+
+bool
+section_source(std::string_view op) {
+    return op == "unbind"
+           || op == "chunk"
+           || op == "split"
+           || op == "split_with_sizes"
+           || op == "tensor_split";
+}
+
 namespace {
 
 using Table = std::map<Id, TensorFacts>;
 
-const Term&
-definition(const Function& fn, Id id) {
-    // Python and spec importers assign dense IDs. Reopened programs also
-    // permit a producer's original non-dense SSA identity.
-    if (static_cast<std::size_t>(id) < fn.terms.size() && fn.terms[id].id == id)
-        return fn.terms[id];
-    const auto it = std::ranges::find(fn.terms, id, &Term::id);
-    if (it == fn.terms.end())
-        throw std::invalid_argument("Unknown selection operand in " + fn.symbol);
-    return *it;
-}
-
-std::optional<std::int64_t>
-integer(std::string_view text) {
-    if (text.empty())
-        return {};
-    std::int64_t value{};
-    const auto end = text.data() + text.size();
-    const auto [pos, error] = std::from_chars(text.data(), end, value);
-    if (error == std::errc{} && pos == end)
-        return value;
-    return {};
-}
+using selection::definition;
 
 std::optional<std::size_t>
-axis(const std::string& value, std::size_t rank) {
+axis(std::string_view value, std::size_t rank) {
     auto index = integer(value);
     if (!index)
         return {};
@@ -56,7 +46,7 @@ component(const Term& selector, const Table& facts, std::string_view name, std::
     const auto attr = selector.attributes.find(name);
     if (attr == selector.attributes.end())
         return fallback;
-    const auto pos = axis(attr->second, selector.inputs.size());
+    const auto pos = selection::bound_position(selector, name);
     return pos ? integer(facts.at(selector.inputs[*pos]).scalar.value_or("")) : std::nullopt;
 }
 
@@ -77,36 +67,13 @@ std::optional<std::string>
 slice_extent(const Term& selector, const Table& facts, const std::string& extent) {
     if (selector.inputs.empty())
         return extent;
-    if (const auto size = integer(extent)) {
-        const auto range = slice(selector, facts, *size);
-        if (!range)
-            return {};
-        const auto count =
-            range->stop <= range->start ? 0 : 1 + (range->stop - range->start - 1) / range->step;
-        return std::to_string(count);
-    }
     const auto lower = component(selector, facts, "lower", 0);
-    const auto upper = component(selector, facts, "upper", 0);
+    const auto upper =
+        component(selector, facts, "upper", std::numeric_limits<std::int64_t>::max());
     const auto step = component(selector, facts, "step", 1);
     if (!lower || !upper || !step || *step <= 0)
         return {};
-    // Python clips bounds even when the sequence is shorter than a
-    // requested decode window. Express that clipping on the symbolic axis.
-    const auto clipped = [&](std::int64_t k) {
-        return k < 0 ? "max(0, (" + extent + ")" + std::to_string(k) + ")"
-                     : "min(" + extent + ", " + std::to_string(k) + ")";
-    };
-    const bool tail = !selector.attributes.contains("upper");
-    std::string count;
-    if (*lower == 0)
-        count = tail ? extent : clipped(*upper);
-    else if (tail && *lower < 0)
-        count = "min(" + extent + ", " + std::to_string(*lower).substr(1) + ")";
-    else {
-        const std::string end = tail ? extent : clipped(*upper);
-        count = "max(0, (" + end + ")-" + clipped(*lower) + ")";
-    }
-    return *step == 1 ? count : "ceildiv(" + count + ", " + std::to_string(*step) + ")";
+    return refinement::Slice{0, *lower, *upper, *step}.length(extent);
 }
 
 std::optional<Shape>
@@ -118,17 +85,11 @@ selected_shape(
     const std::optional<refinement::Strides>& strides,
     std::optional<refinement::Strides>& steps
 ) {
-    std::span<const Id> selectors =
-        index.op == "tuple" ? std::span<const Id>(index.inputs) : std::span<const Id>(&index.id, 1);
-    const auto kind = [](const Term& term) {
-        return term.op == "constant" && term.attributes.contains("kind")
-                   ? std::string_view(term.attributes.at("kind"))
-                   : std::string_view{};
-    };
+    const std::span<const Id> selectors = selection::axes(index);
     std::size_t consumed = 0;
     for (const Id id : selectors) {
-        const auto item = kind(definition(fn, id));
-        if (item != "NoneType" && item != "ellipsis")
+        const Term& item = definition(fn, id);
+        if (!none(item) && !selection::ellipsis(item))
             ++consumed;
     }
     if (consumed > source.size())
@@ -145,7 +106,7 @@ selected_shape(
     bool ellipsis = false, gathered = false;
     for (const Id id : selectors) {
         const Term& item = definition(fn, id);
-        if (kind(item) == "NoneType") {
+        if (none(item)) {
             result.push_back("1");
             if (steps) {
                 if (current == source.size())
@@ -162,7 +123,7 @@ selected_shape(
             }
             continue;
         }
-        if (kind(item) == "ellipsis") {
+        if (selection::ellipsis(item)) {
             if (ellipsis)
                 return {};
             ellipsis = true;
@@ -205,6 +166,164 @@ selected_shape(
     return result;
 }
 
+std::optional<Sections>
+sections(
+    const Term& producer,
+    const Table& facts,
+    const Refinements& refinements,
+    const Aggregates& returned
+) {
+    if (const auto it = returned.find(producer.id); it != returned.end()) {
+        if (const auto* result = std::get_if<Sections>(&it->second))
+            return *result;
+        return {};
+    }
+    if (!section_source(producer.op) || producer.inputs.empty())
+        return {};
+    const auto source = option_slot(producer, "input");
+    if (!source)
+        return {};
+    const Id id = producer.inputs[*source];
+    const auto* read = refinements.at_use(producer.id, id);
+    const auto& type = read ? read->type : facts.at(id).type;
+    if (!type.shape)
+        return {};
+    const auto index = option_slot(producer, "dim");
+    const auto dim = axis(
+        index ? facts.at(producer.inputs[*index]).scalar.value_or("")
+              : find_option(producer, "dim").value_or("0"),
+        type.shape->size()
+    );
+    if (!dim)
+        return {};
+    using Rule = Sections::Rule;
+    Sections result{Rule::Unbind, type, *dim};
+    if (read)
+        result.strides = read->dense_input_strides;
+    if (producer.op == "unbind")
+        return result;
+    const std::string_view key = parameter_names(producer)[1];
+    bool list = false;
+    if (const auto amount = option_slot(producer, key)) {
+        const auto& value = facts.at(producer.inputs[*amount]);
+        if (value.dimensions) {
+            list = true;
+            result.amounts = *value.dimensions;
+        } else if (value.scalar)
+            result.amounts.push_back(*value.scalar);
+        else
+            return {};
+    } else {
+        const auto amounts = option(producer, key);
+        const auto sizes = dimension_list(amounts);
+        if (!sizes)
+            return {};
+        list = amounts.starts_with('[') || amounts.starts_with('(');
+        result.amounts = *sizes;
+    }
+    if (producer.op == "tensor_split")
+        result.rule = list ? Rule::Indices : Rule::Balanced;
+    else if (producer.op == "chunk")
+        result.rule = Rule::Chunks;
+    else
+        result.rule = list ? Rule::Sizes : Rule::Width;
+    return result;
+}
+
+std::optional<std::string>
+width(const Sections& group, std::string_view index) {
+    using Rule = Sections::Rule;
+    const auto& extent = group.source.shape->at(group.dim);
+    if (group.rule == Rule::Sizes) {
+        const auto i = axis(index, group.amounts.size());
+        return i ? std::optional{group.amounts[*i]} : std::nullopt;
+    }
+    if (group.rule == Rule::Indices) {
+        const auto i = axis(index, group.amounts.size() + 1);
+        if (!i)
+            return {};
+        // tensor_split accepts repeated, unsorted and negative boundaries.
+        const auto point = [&](std::size_t n) {
+            if (n == 0)
+                return std::string("0");
+            if (n > group.amounts.size())
+                return extent;
+            const auto& item = group.amounts[n - 1];
+            return item.starts_with('-') ? "max(0,(" + extent + ")+(" + item + "))"
+                                         : "min(" + extent + "," + item + ")";
+        };
+        return simplify_dimension("max(0,(" + point(*i + 1) + ")-(" + point(*i) + "))");
+    }
+    if (group.amounts.size() != 1)
+        return {};
+    const auto units = integer(group.amounts.front());
+    const auto offset = integer(index);
+    if (!offset || !units || *units < 0)
+        return {};
+    if (!*units)
+        return group.rule == Rule::Width && extent == "0" && (*offset == 0 || *offset == -1)
+                   ? std::optional<std::string>{"0"}
+                   : std::nullopt;
+    const auto n = integer(extent);
+    if (n && *n >= 0) {
+        if (group.rule == Rule::Balanced) {
+            const auto i = axis(index, *units);
+            if (!i)
+                return {};
+            return std::to_string(*n / *units + (static_cast<std::int64_t>(*i) < *n % *units));
+        }
+        // torch.chunk can return fewer than the requested number of chunks;
+        // empty tensors are the exception and expose all requested slots.
+        const auto ceil = [](std::int64_t a, std::int64_t b) { return a / b + (a % b != 0); };
+        const auto length = group.rule == Rule::Chunks ? ceil(*n, *units) : *units;
+        const auto count = *n ? ceil(*n, length) : group.rule == Rule::Chunks ? *units : 1;
+        const auto i = axis(index, count);
+        if (!i)
+            return {};
+        return std::to_string(std::min(length, *n - static_cast<std::int64_t>(*i) * length));
+    }
+    const std::string divisor = std::to_string(*units);
+    const std::string size = "(" + extent + ")";
+    if (group.rule == Rule::Balanced) {
+        const auto i = axis(index, *units);
+        if (!i)
+            return {};
+        return size
+               + "//"
+               + divisor
+               + "+min(1,max(0,"
+               + size
+               + "%"
+               + divisor
+               + "-"
+               + std::to_string(*i)
+               + "))";
+    }
+    const std::string length =
+        group.rule == Rule::Chunks ? "ceildiv(" + size + "," + divisor + ")" : divisor;
+    std::string slot(index);
+    if (*offset < 0)
+        slot = "(ceildiv(" + size + ",max(1," + length + "))" + slot + ")";
+    return "min(" + length + ",max(0," + size + "-" + slot + "*" + length + "))";
+}
+
+std::optional<refinement::Strides>
+project(Sections group, std::string_view index, TensorFacts& result) {
+    if (group.rule == Sections::Rule::Unbind) {
+        group.source.shape->erase(group.source.shape->begin() + group.dim);
+        if (group.strides && group.dim < group.strides->size())
+            group.strides->erase(group.strides->begin() + group.dim);
+    } else {
+        auto extent = width(group, index);
+        if (!extent)
+            return {};
+        group.source.shape->at(group.dim) = std::move(*extent);
+    }
+    result.type = std::move(group.source);
+    result.type.layout = "strided";
+    return std::move(group.strides);
+}
+
 // Local tuples borrow existing definitions. Across a call boundary the
 // elements have already been specialized by the edge's axis bindings.
 class Elements {
@@ -217,7 +336,8 @@ public:
         : producer_(producer),
           facts_(facts) {
         if (const auto it = returned.find(producer.id); it != returned.end())
-            returned_ = it->second;
+            if (const auto* elements = std::get_if<std::vector<TensorFacts>>(&it->second))
+                returned_ = *elements;
     }
 
     std::size_t
@@ -236,52 +356,50 @@ void
 combine(const Term& term, const Elements& group, const Table& facts, TensorFacts& result) {
     if (!group.size())
         return;
-    const auto& first = group[0].type;
-    if (!first.shape)
-        return;
-    const bool stack = term.op == "stack";
-    Shape shape = *first.shape;
-    const auto dim = axis(
-        term.inputs.size() > 1 ? facts.at(term.inputs[1]).scalar.value_or("") : "0",
-        shape.size() + stack
-    );
-    if (!dim)
-        return;
-    for (std::size_t i = 1; i < group.size(); ++i) {
-        const auto& other = group[i].type.shape;
-        if (!other || other->size() != shape.size())
-            return;
-        for (std::size_t j = 0; j < shape.size(); ++j) {
-            if (!stack && j == *dim)
-                shape[j] = simplify_dimension(shape[j] + "+" + (*other)[j]);
-            else if (shape[j] != (*other)[j])
-                return;
-        }
-    }
-    if (stack)
-        shape.insert(shape.begin() + *dim, std::to_string(group.size()));
-    result.type = {std::move(shape), first.dtype, first.device, "contiguous"};
+    const auto index = option_slot(term, "dim");
+    const std::string dim = index ? facts.at(term.inputs[*index]).scalar.value_or("")
+                                  : std::string(find_option(term, "dim").value_or("0"));
+    std::vector<TensorFacts> values;
+    values.reserve(group.size());
+    for (std::size_t i = 0; i < group.size(); ++i)
+        values.push_back({.type = group[i].type});
+    result = infer_tensor(Term{.op = term.op, .attributes = {{"dim", dim}}}, values);
 }
 
 } // namespace
 
 void
 join_value(TensorFacts& common, const TensorFacts& incoming) {
-    if (common.type != incoming.type)
-        common.type = {};
+    if (common.type.shape != incoming.type.shape)
+        common.type.shape.reset();
+    if (common.type.dtype != incoming.type.dtype)
+        common.type.dtype.clear();
+    if (common.type.device != incoming.type.device)
+        common.type.device.clear();
+    if (common.type.layout != incoming.type.layout)
+        common.type.layout.clear();
     if (common.dimensions != incoming.dimensions)
         common.dimensions.reset();
     if (common.scalar != incoming.scalar)
         common.scalar.reset();
 }
 
-std::vector<TensorFacts>
+std::optional<Aggregate>
 returned_elements(
     const Function& function,
     std::span<const Id> outputs,
     const FunctionFacts& summary,
     const Aggregates& returned
 ) {
+    if (outputs.size() == 1) {
+        if (auto slices = sections(
+                definition(function, outputs.front()),
+                summary.facts,
+                summary.refinements,
+                returned
+            ))
+            return std::move(*slices);
+    }
     std::vector<TensorFacts> elements;
     for (const Id output : outputs) {
         const Elements values(definition(function, output), summary.facts, returned);
@@ -307,6 +425,7 @@ std::optional<refinement::Strides>
 project_selection(
     const Function& function,
     const Table& facts,
+    const Refinements& refinements,
     const Aggregates& returned,
     const Term& term,
     std::span<const TensorFacts> operands,
@@ -315,9 +434,37 @@ project_selection(
 ) {
     if (term.inputs.empty() || term.type.shape)
         return {};
-    const auto& producer = definition(function, term.inputs.front());
+    const bool concatenate = term.op == "stack" || term.op == "cat";
+    const std::size_t source = concatenate ? option_slot(term, "tensors").value_or(0) : 0;
+    const auto& producer = definition(function, term.inputs[source]);
     const Elements group(producer, facts, returned);
-    if (term.op == "stack" || term.op == "cat") {
+    if (concatenate) {
+        if (auto pieces = sections(producer, facts, refinements, returned)) {
+            const auto idx = option_slot(term, "dim");
+            const auto dim = axis(
+                idx ? facts.at(term.inputs[*idx]).scalar.value_or("")
+                    : find_option(term, "dim").value_or("0"),
+                pieces->source.shape->size()
+            );
+            // These compositions preserve the extent, independent of how
+            // many pieces the workload produces. Arbitrary split indices
+            // may overlap and are not such a partition.
+            if (dim && pieces->rule == Sections::Rule::Unbind && term.op == "stack") {
+                Shape& shape = *pieces->source.shape;
+                std::string width = std::move(shape[pieces->dim]);
+                shape.erase(shape.begin() + pieces->dim);
+                shape.insert(shape.begin() + *dim, std::move(width));
+            } else if (
+                term.op != "cat"
+                || dim != pieces->dim
+                || pieces->rule == Sections::Rule::Indices
+                || pieces->rule == Sections::Rule::Unbind
+            )
+                return {};
+            result.type = std::move(pieces->source);
+            result.type.layout = "contiguous";
+            return {};
+        }
         combine(term, group, facts, result);
         return {};
     }
@@ -337,19 +484,9 @@ project_selection(
             result.scalar = entry.scalar;
             result.dimensions = entry.dimensions;
         }
-    } else if (producer.op == "unbind" && index.scalar && !producer.inputs.empty()) {
-        const auto& type = facts.at(producer.inputs.front()).type;
-        if (!type.shape)
-            return {};
-        const auto dim = axis(
-            producer.inputs.size() == 1 ? "0" : facts.at(producer.inputs[1]).scalar.value_or(""),
-            type.shape->size()
-        );
-        if (dim) {
-            result.type = type;
-            result.type.shape->erase(result.type.shape->begin() + *dim);
-            result.type.layout = "strided";
-        }
+    } else if (index.scalar && (section_source(producer.op) || returned.contains(producer.id))) {
+        if (auto slices = sections(producer, facts, refinements, returned))
+            return project(std::move(*slices), *index.scalar, result);
     } else if (value.dimensions && selector.op == "slice") {
         const auto range =
             slice(selector, facts, static_cast<std::int64_t>(value.dimensions->size()));

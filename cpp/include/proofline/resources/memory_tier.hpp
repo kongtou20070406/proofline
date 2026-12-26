@@ -36,6 +36,8 @@ struct MemoryTier {
     double latency_s{};                 // L2 latency span tau_{lat,l} [s]
     double q_half_bytes{};              // L2 Hockney cold saturation knee Q_{l,1/2} [bytes]
     std::size_t sub_ports_per_domain{1};// L2 active-domain bandwidth scaling ports per domain
+
+    bool operator==(const MemoryTier&) const = default;
 };
 
 // Resolved physical interface l >= 1: crossing into tiers[l] from tiers < l.
@@ -74,6 +76,8 @@ default_unified_l1_smem_bytes(std::string_view arch, double shared_bytes, double
 
 struct MemoryHierarchy {
     std::vector<MemoryTier> tiers;
+
+    bool operator==(const MemoryHierarchy&) const = default;
 
     [[nodiscard]] bool
     empty() const noexcept {

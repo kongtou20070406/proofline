@@ -1,9 +1,51 @@
 # Choose activation recomputation by peak storage
 
 The static source compiler can spend time to save device memory during
-training. It reads syntax, links definitions, estimates tensor lifetimes and
-selects checkpoint intervals in C++. The exported model uses ordinary PyTorch;
-planning needs neither a live model nor an FX trace.
+training. It links definitions, estimates tensor lifetimes and plans checkpoint
+intervals in C++. The same planner accepts a source project, saved IR, Model
+Spec or Runtime Trace. A Python source projection can publish the selected
+intervals as ordinary PyTorch checkpoint calls.
+
+## Plan before publication
+
+The [native contract](../cpp/include/proofline/transformation/train_memory.hpp)
+distinguishes an activation cut from its Python placement. For a targetless
+query, the cut still carries replay work, traffic, launches and storage.
+`optimization.training_choices` lists the alternatives before source binding:
+
+* `symbol` and `origins` address the original operations. `stacks` records
+  the call or loop, its invocation and its incoming, carried and outgoing
+  values. `exits` identifies block boundaries for an explicit graph.
+* `alternatives` starts with the original forward. Each additional schedule
+  lists half-open `segments`, retained bytes and a cost. `visits` records
+  per-edge prices when calls to the same body have different shapes.
+* A source-backed query also exposes `activation_checkpoint` under
+  `deployment.decisions`. The publisher binds feasible boundaries to
+  expressions or statements and installs the chosen edits. For instance,
+  a whole expression can be replayed when cutting it inside a later
+  operand would change Python evaluation order.
+* A parent cut and cuts in its callees are alternatives, not additive
+  savings. The source publisher considers the parent first. If the
+  surrounding loop also performs an assertion per iteration, it preserves
+  that loop and can instead replay intervals inside the child definition.
+
+The [cross-frontend fixture](../tests/source/test_train_plans.py) compares
+the entire activation frontier for named and nested expressions, a saved
+image without a checkout, a specification, and a trace with sparse IDs.
+An example for inspecting choices without importing the application:
+
+```python
+from typing import Any
+from proofline.source import compile_files, from_ir
+
+image: dict[str, Any] = compile_files("examples/source_export.py", stage="compile")
+plan: dict[str, Any] = from_ir(
+    image, stage="optimize", entry="TrainingStack", inputs={"x": [8192, 256]},
+    bindings={"depth": 8, "width": 256}, training=True, objective="memory",
+)
+for cut in plan["optimization"]["training_choices"]:
+    print(cut["symbol"], [s["retained_bytes"] for s in cut["alternatives"]])
+```
 
 ## Try a budget
 
@@ -51,7 +93,7 @@ show why counting host-side operator entries gives a different answer.
 
 The [scheduler](../cpp/src/transformation/train_schedule.cpp) charges a full
 interior plus the recognized replay prefix of the last block. The
-[candidate builder](../cpp/src/transformation/train_memory.cpp) also keeps
+[candidate builder](../cpp/src/transformation/train_planning.cpp) also keeps
 cuts found by full-replay pricing, deduplicates interval lists and reprices
 them under the active profile. Read `alternatives[].pareto` for the current
 frontier. Other legal cuts remain available for measurement and host-bound
@@ -77,12 +119,13 @@ deployments.
 
 ## What the planner prices
 
-1. [Region discovery](../cpp/src/transformation/train_regions.cpp) walks
-   assignments and nested expressions. A use crossing a prospective cut can
+1. [Chain discovery](../cpp/src/transformation/train_chain.cpp) follows
+   SSA operands, users and storage versions. A use crossing a prospective cut can
    keep a whole residual branch and its join in one block.
-   [Container discovery](../cpp/src/transformation/train_memory.cpp) also
-   reads direct Sequential calls and loops carrying one activation through
-   a Sequential or ModuleList. Repeated slots share one linked definition.
+   The [shared module catalog](../cpp/include/proofline/semantics/computation.hpp)
+   and [linker](../cpp/include/proofline/semantics/linkage.hpp) supply each
+   receiver's constructor arguments and ordered children, including nested
+   containers and inherited modules. Repeated slots share one definition.
    PyTorch's built-in [TransformerEncoderLayer](https://github.com/pytorch/pytorch/blob/v2.11.0/torch/nn/modules/transformer.py)
    has a tape summary for pre- and post-normalization, packed QKV,
    fused attention and the feed-forward path with ReLU or GELU.
@@ -95,7 +138,12 @@ deployments.
    Invariant operands such as rotary frequency tensors travel with the
    activation. Bind input dimensions and constructor values for the workload.
 2. The [storage analysis](../cpp/src/transformation/train_retention.cpp)
-   follows views, tuples and calls. Last use releases a private allocation
+   follows views, tuples and calls. A call retains Python argument evaluation
+   order. [Formal bindings](../cpp/include/proofline/semantics/call_arguments.hpp)
+   identify which tensor a derivative reads, even when keyword arguments
+   appear in the reverse order. Thus `gate(skip=x[:, :1], main=y)` saves the
+   same allocation as `gate(y, x[:, :1])` for `gelu(main) + skip`.
+   Last use releases a private allocation
    unless a derivative needs it. For instance, GELU saves its input; ReLU
    saves its output. Their boundary can share one physical allocation. The
    model uses a byte per element for native dropout masks and a row statistic
@@ -114,9 +162,10 @@ deployments.
    A uniform stack admits a faster exact partition by balancing interval
    heights. A machine profile supplies projection and operation prices;
    otherwise the ordering uses work, traffic, then launches.
-4. The winning intervals become edits at the original byte offsets. Explicit
-   expressions become functions with explicit operands. A loop passes frozen
-   layer slices to [non-reentrant checkpoint](https://docs.pytorch.org/docs/stable/checkpoint.html)
+4. The winning intervals become edits at the original byte offsets.
+   [Explicit expressions](../cpp/src/transformation/train_regions.cpp) become
+   functions with explicit operands. A [loop](../cpp/src/transformation/train_memory.cpp)
+   passes frozen layer slices to [non-reentrant checkpoint](https://docs.pytorch.org/docs/stable/checkpoint.html)
    with RNG preservation. Evaluation, disabled gradients and module hooks
    use ordinary execution. Writes, training BatchNorm updates and inputs
    overwritten before backward bound replayable regions. PyTorch preserves
@@ -135,22 +184,25 @@ The search space is a chain of complex blocks with disjoint single-replay
 intervals. [Heterogeneous chain checkpointing](https://arxiv.org/abs/1911.13214)
 and [Rockmate](https://arxiv.org/abs/2307.01236) motivate separating block
 structure from scheduling. [Checkmate](https://arxiv.org/abs/1910.02653)
-studies schedules on more general graphs. Here the original Python
-evaluation order and source-representable cuts define the search space.
+studies schedules on more general graphs. The planner uses semantic
+execution order. Python binding then preserves the original operand order,
+lexical scopes, hook behavior and observable calls.
 
 ## One definition, multiple visits
 
 Calling the same module twice shares parameters and code. Its first call's
 private activations stay live during the second. For `n` equal visits with
 local peak `P` and saved tape `S`, the site reports **nS saved** and
-**P + (n−1)S peak**. Its [invocation price](../cpp/src/transformation/deployment_cost.hpp)
+**P + (n−1)S peak**. Its [invocation price](../cpp/src/transformation/invocation_price.hpp)
 still averages arithmetic, traffic and time per visit. A wrapper or a
 ModuleList can multiply visits. A library query with independent roots
 does not imply a joint training step.
 
-For differing input dimensions, the compiler prices the same source cuts
-on the [linked call edges](../cpp/src/transformation/train_memory.cpp)
-where the dimensions resolve. One schedule is installed in the original
+For differing input dimensions or receiver state, the compiler prices the
+same cuts on the [linked call edges](../cpp/src/transformation/train_planning.cpp)
+where the dimensions resolve. For example, two instances with input width
+8 and hidden widths 16 and 32 retain different projection sizes even on the
+same input tensor. One schedule is installed in the original
 definition. The [training timeline](../cpp/src/transformation/train_timeline.cpp)
 evaluates each visit in program order: a visit's peak includes the saved
 tapes of its predecessors, not their transient workspaces. A whole-region
@@ -202,3 +254,35 @@ See the [measured time and memory trade-off](../benchmarks/community/README.md#t
 [benchmark driver](../benchmarks/community/rematerialize.py),
 [source journeys](../tests/source/test_train_memory.py) and
 [exhaustive schedule comparison](../cpp/tests/transformation/train_memory.cpp).
+
+### Separating replay from a numerical substitution
+
+On 2026-12-26 we compared the original and the published
+`--training --semantics exact --objective memory` programs on an RTX
+3070 Ti Laptop GPU. FP32, PyTorch 2.11.0+cu128, CPython 3.13.15; four
+sequences of 128 tokens each. The two columns measure different quantities:
+the unique storage of private forward saves (with hooks) and the peak
+allocated by PyTorch during forward, loss and backward (without hooks).
+
+| Model | Private saves, bytes | Allocated peak, MiB | Peak reduction |
+|---|---:|---:|---:|
+| Stories260K, dropout 0.05 | 15,505,492 → 2,131,972 | 35.06 → 22.60 | 35.5% |
+| GPT-2, four layers, width 128 | 17,896,516 → 6,050,836 | 39.10 → 29.95 | 23.4% |
+
+Use the [community peak instrument](../benchmarks/community/rematerialize.py)
+in a fresh process for each variant, one resident model, five warm-ups
+and seven observations with seeds 1223 through 1229. The table includes
+weights, inputs, visible outputs, gradients and replay temporaries. It
+excludes the optimizer update, allocator reserves and other processes.
+SGD (learning rate 0.01) was exercised separately: logits, loss, gradients,
+updated parameters and RNG state matched bit for bit over two steps.
+
+For the same Stories program, algebraic mode can also replace a handwritten
+RMS formula with the framework implementation. This changes rounding.
+With a strict comparison (`rtol=1e-4, atol=1e-6`), 206 and 230 logits
+respectively exceeded tolerance on those steps. The largest relative
+gradient L2 error was 1.72e-6. A control that changed only RMS normalization
+to the library formula matched both algebraic exports bit for bit.
+Retaining the original formula while enabling checkpointing matched the
+unmodified model. Use the arithmetic contract to distinguish these two
+effects when measuring a new workload.

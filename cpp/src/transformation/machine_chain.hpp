@@ -1,5 +1,6 @@
 #pragma once
 
+#include "proofline/transformation/products.hpp"
 #include "proofline/transformation/rewrites.hpp"
 
 namespace proofline::transformation::machine {
@@ -7,15 +8,16 @@ namespace proofline::transformation::machine {
 // Generic dispatchers can share one target-specific definition per file.
 [[nodiscard]] bool chain_has_profile(const Target* target, const std::string& site);
 
-// Compile a triple's observed shape domain to a predicate over (batch, m,
-// k, n, p). An empty predicate retains the source. An open, inexpensive
-// arithmetic query can instead use the ordinary shape-only selector.
-[[nodiscard]] std::optional<std::string> chain_predicate(
+// A concrete observation on (batch, m, k, n, p) overrides the fallback
+// rule. An unbounded memory decision instead needs a runtime comparison.
+[[nodiscard]] std::optional<products::Predicate> chain_predicate(
     const Target* target,
     const std::string& site,
     const rewrites::RewritePolicy& policy,
     bool left
 );
+
+[[nodiscard]] std::string render_chain_predicate(const products::Predicate&, bool left);
 
 [[nodiscard]] bool price_profile_shape(
     const Target& target,
@@ -35,6 +37,15 @@ namespace proofline::transformation::machine {
     std::span<const semantics::Id> operands,
     std::span<const compiler::Dimension> dimensions,
     std::span<const compiler::Edge> original
+);
+
+// Price the same tree on a linked shape without rebuilding a function,
+// re-running rewrites or allocating a second copy of the program.
+[[nodiscard]] rewrites::ProductChoice price_linked_chain(
+    const rewrites::ProductStudy& study,
+    const rewrites::RewritePolicy& policy,
+    const products::Tree& tree,
+    const products::ShapeKey& shapes
 );
 
 } // namespace proofline::transformation::machine

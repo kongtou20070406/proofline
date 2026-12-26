@@ -36,5 +36,5 @@ when reporting how often the fast path actually ran.
 
 Test a changed branch, new shape, noncontiguous input and a backward call.
 Hotness requires repeated calls in **one process**. With Triton installed,
-set `TRITON_INTERPRET=1` before import for supported FP32 paths on CPU.
+set `TRITON_INTERPRET=1` before import for supported FP32, FP16 and BF16 paths on CPU.
 Look for `triton_interpreter:...`; GPU speed requires target-device timings.
