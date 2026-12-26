@@ -297,10 +297,55 @@ class _DefaultArgMeterLoop(nn.Module):
         return h
 
 
+class _EvilInt(int):
+    calls: int = 0
+
+    def __mul__(self, other: Any) -> Any:
+        _EvilInt.calls += 1
+        return super().__mul__(other)
+
+    def __rmul__(self, other: Any) -> Any:
+        _EvilInt.calls += 1
+        return other * int(self)
+
+
+_EVIL_SCALE = _EvilInt(2)
+
+
+class _DefaultSubclassCore(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.up = nn.Linear(16, 32)
+        self.down = nn.Linear(32, 16)
+
+    def forward(
+        self, h: torch.Tensor, anchor: torch.Tensor, scale: Any = _EVIL_SCALE
+    ) -> torch.Tensor:
+        return self.down(torch.relu(self.up(h * scale))) + anchor
+
+
+class _DefaultSubclassLoop(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.core = _DefaultSubclassCore()
+
+    def forward(self, h: torch.Tensor, anchor: torch.Tensor) -> torch.Tensor:
+        for _ in range(4):
+            h = self.core(h, anchor)
+        return h
+
+
 def test_checkpoint_rejects_stateful_member_method_and_accounts_distinct_anchor() -> None:
-    # P0-3a: self.meter.log(h), local alias `meter = self.meter`, and stateful default arg must ALL be rejected with 0 calls!
+    # P0-3a: self.meter.log(h), local alias `meter = self.meter`, stateful default arg,
+    # and primitive subclass default arg must ALL be rejected with 0 side-effect calls!
     _DEFAULT_METER.count = 0
-    for bad_model in (_StatefulRecurrentLoop(), _StatefulAliasLoop(), _DefaultArgMeterLoop()):
+    _EvilInt.calls = 0
+    for bad_model in (
+        _StatefulRecurrentLoop(),
+        _StatefulAliasLoop(),
+        _DefaultArgMeterLoop(),
+        _DefaultSubclassLoop(),
+    ):
         plan_bad = plan_source(
             bad_model,
             (torch.randn(8, 16), torch.randn(8, 16)),
@@ -312,6 +357,7 @@ def test_checkpoint_rejects_stateful_member_method_and_accounts_distinct_anchor(
         assert dec_bad["status"] == "skipped"
         assert "pure" in dec_bad["reason"]
     assert _DEFAULT_METER.count == 0
+    assert _EvilInt.calls == 0
 
     # P1: Static purity inspection must NEVER evaluate @property on arbitrary globals!
     _GLOBAL_SPY.reads = 0

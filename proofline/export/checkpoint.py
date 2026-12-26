@@ -296,6 +296,13 @@ def _trusted_torch_module(receiver: ast.expr, fn_globals: dict[str, Any]) -> boo
     return False
 
 
+def _is_exact_primitive(val: Any) -> bool:
+    """Exact built-in primitive check (rejects int/float/str subclasses with overridden operators)."""
+    if type(val) in _SAFE_PRIMITIVES:
+        return True
+    return type(val) is tuple and all(type(v) in _SAFE_PRIMITIVES for v in val)
+
+
 def _is_safe_owner_attr(child: nn.Module, attr: str) -> bool:
     """Allow read-only parameters or plain primitive instance fields, never properties or stateful objects."""
     if attr in child._parameters:
@@ -306,10 +313,7 @@ def _is_safe_owner_attr(child: nn.Module, attr: str) -> bool:
     static_attr: Any = inspect.getattr_static(type(child), attr, None)
     if isinstance(static_attr, (property, types.GetSetDescriptorType, types.MemberDescriptorType)):
         return False
-    val: Any = child.__dict__[attr]
-    if isinstance(val, _SAFE_PRIMITIVES):
-        return True
-    return isinstance(val, tuple) and all(isinstance(v, _SAFE_PRIMITIVES) for v in val)
+    return _is_exact_primitive(child.__dict__[attr])
 
 
 def _check_replay_expr(
@@ -322,7 +326,7 @@ def _check_replay_expr(
 ) -> tuple[bool, bool]:
     """Validate an AST expression is pure & side-effect-free. Returns `(is_safe, produces_tensor)`."""
     if isinstance(expr, ast.Constant):
-        return isinstance(expr.value, _SAFE_PRIMITIVES), False
+        return type(expr.value) in _SAFE_PRIMITIVES, False
     if isinstance(expr, ast.Name):
         if expr.id in tensor_locals:
             return True, True
@@ -333,7 +337,7 @@ def _check_replay_expr(
         val: Any = fn_globals.get(expr.id)
         if val is torch or val is torch.nn or val is torch.nn.functional:
             return True, False
-        if isinstance(val, _SAFE_PRIMITIVES) or isinstance(val, torch.dtype):
+        if _is_exact_primitive(val) or type(val) is torch.dtype:
             return True, False
         return False, False
     if isinstance(expr, ast.Attribute):
@@ -471,11 +475,11 @@ def _replayable(module: nn.Module) -> bool:
         kw_defaults: dict[str, Any] = getattr(fwd_fn, "__kwdefaults__", None) or {}
         if len(pos_defaults) > len(non_self_pos):
             return False
-        # Default-valued params may hold arbitrary stateful objects (e.g. logger=meter):
-        # allow only immutable primitive defaults and never classify them as tensor_locals.
-        if any(not isinstance(val, _SAFE_PRIMITIVES) for val in pos_defaults):
+        # Default-valued params may hold arbitrary stateful objects or int/float subclasses:
+        # allow only exact built-in primitives and never classify them as tensor_locals.
+        if any(not _is_exact_primitive(val) for val in pos_defaults):
             return False
-        if any(not isinstance(val, _SAFE_PRIMITIVES) for val in kw_defaults.values()):
+        if any(not _is_exact_primitive(val) for val in kw_defaults.values()):
             return False
         n_req_pos: int = len(non_self_pos) - len(pos_defaults)
         tensor_locals: set[str] = {p.arg for p in non_self_pos[:n_req_pos]}

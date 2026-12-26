@@ -606,3 +606,31 @@ def test_chunked_ce_regression_counterexamples() -> None:
     t_nc = torch.arange(8, dtype=torch.long).reshape(2, 4).t()
     with pytest.raises(RuntimeError):
         cand_v(torch.randn(4, 2, 8), t_nc)
+
+    # FP16 large mean-reduced batch must scale BEFORE GEMM (no -inf overflow when sum exceeds 65504)!
+    body_fp16 = f"""
+        import torch.nn.functional as F
+
+        class Network(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lm_head = nn.Linear(1, {vocab}, bias=False)
+                with torch.no_grad():
+                    self.lm_head.weight.zero_()
+
+            def forward(self, x, targets):
+                return F.cross_entropy(self.lm_head(x), targets, reduction="mean")
+    """
+    x16 = torch.full((1024, 1), 128.0, dtype=torch.float16)
+    t16 = torch.zeros(1024, dtype=torch.long)
+    base_16, cand_16, res_16 = _edit(body_fp16, x16, t16, semantics="numerical", mode="training")
+    assert any(d["kind"] == "chunked_linear_ce" and d["status"] == "applied" for d in res_16.decisions)
+    base_16 = base_16.half()
+    cand_16 = cand_16.half()
+    cand_16.load_state_dict(base_16.state_dict())
+    l16_r = base_16(x16, t16)
+    l16_c = cand_16(x16, t16)
+    l16_r.backward()
+    l16_c.backward()
+    assert torch.isfinite(cand_16.lm_head.weight.grad).all()
+    torch.testing.assert_close(cand_16.lm_head.weight.grad[0], base_16.lm_head.weight.grad[0], atol=0.5, rtol=1e-2)
