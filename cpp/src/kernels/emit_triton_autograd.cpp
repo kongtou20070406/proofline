@@ -611,7 +611,6 @@ triton_autograd(
 
     std::string bwd_indent = "        ";
     std::string bwd_mask = "mask";
-    std::string row_valid_expr;
 
     if (is_pointwise) {
         kernels_code +=
@@ -645,11 +644,11 @@ triton_autograd(
             "        for step in range(n_iters):\n"
             "            row_id = pid + step * stride\n"
             "            row_valid = row_id < rows\n"
-            "            row_mask = mask & row_valid\n"
+            "            safe_row = tl.where(row_valid, row_id, 0)\n"
+            "            row_mask = tl.where(row_valid, mask, False)\n"
             "            offsets = row_id * " + width_expr + " + col\n";
         bwd_indent = "            ";
         bwd_mask = "row_mask";
-        row_valid_expr = "row_valid";
     }
 
     const auto bline = [&](std::string_view text) {
@@ -676,7 +675,7 @@ triton_autograd(
         bline(g_out + " = tl.where(" + bwd_mask + ", y_sm * (dy - dot_sm), 0.0)");
     } else if (is_rmsnorm) {
         if (has_affine)
-            bline("rstd_val = tl.load(rstd_ptr + row_id, mask=" + row_valid_expr + ", other=0.0)");
+            bline("rstd_val = tl.load(rstd_ptr + safe_row)");
         else
             bline("rstd_val = tl.load(rstd_ptr + row_id)");
         bline("u_row = tl.where(" + bwd_mask + ", " + slot(plan.out_slot) + ", 0.0)");
@@ -692,15 +691,15 @@ triton_autograd(
         bline(g_out + " = tl.where(" + bwd_mask + ", rstd_val * (dy_w - xhat * mean_dot), 0.0)");
     } else if (is_layernorm) {
         if (has_affine) {
-            bline("mean_shifted = tl.load(mean_ptr + row_id, mask=" + row_valid_expr + ", other=0.0)");
-            bline("rstd_val = tl.load(rstd_ptr + row_id, mask=" + row_valid_expr + ", other=0.0)");
+            bline("mean_shifted = tl.load(mean_ptr + safe_row)");
+            bline("rstd_val = tl.load(rstd_ptr + safe_row)");
         } else {
             bline("mean_shifted = tl.load(mean_ptr + row_id)");
             bline("rstd_val = tl.load(rstd_ptr + row_id)");
         }
         if (kernel.program.empty()) {
             if (has_affine)
-                bline("first = tl.load(x0 + row_id * " + width_expr + ", mask=" + row_valid_expr + ", other=0.0)");
+                bline("first = tl.load(x0 + safe_row * " + width_expr + ")");
             else
                 bline("first = tl.load(x0 + row_id * " + width_expr + ")");
             bline("anchor = " + triton_cast("first", TritonCast::Load, "dy_ptr"));
