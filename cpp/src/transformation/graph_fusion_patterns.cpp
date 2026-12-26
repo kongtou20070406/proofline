@@ -116,8 +116,11 @@ append_standard(
     for (std::size_t i = 0; i < choices.size(); ++i) {
         const Choice& choice = choices[i];
         if (!choice.pattern
-            && choice.alternatives.size() == 1
-            && choice.alternatives.front().strategy == Strategy::Fuse)
+            && !choice.alternatives.empty()
+            && choice.alternatives.front().strategy == Strategy::Fuse
+            && std::ranges::all_of(choice.alternatives, [](const Candidate& alt) {
+                   return alt.strategy == Strategy::Fuse || alt.strategy == Strategy::FuseApprox;
+               }))
             fused.emplace(choice.root, i);
     }
     const Terms reference = standard_cost::reference_terms(function, options);
