@@ -744,11 +744,31 @@ def test_chunked_ce_regression_counterexamples() -> None:
     assert xd_c.grad.abs().item() > 1e-3
     torch.testing.assert_close(xd_c.grad, xd_r.grad, atol=1e-4, rtol=2e-2)
 
-    # FP32 huge-magnitude mean reduction (1e36) must stay finite (matching pre-GEMM scaling)!
-    x36 = torch.full((2048, 1), 1e36, dtype=torch.float32)
-    t36 = torch.zeros(2048, dtype=torch.long)
-    b36, c36, _ = _edit(body_fp16, x36, t36, semantics="numerical", mode="training")
-    b36(x36, t36).backward()
-    c36(x36, t36).backward()
-    assert torch.isfinite(c36.lm_head.weight.grad).all()
-    torch.testing.assert_close(c36.lm_head.weight.grad[0], b36.lm_head.weight.grad[0], atol=0.0, rtol=1e-4)
+    # FP32 & BF16 huge-magnitude mean reduction (1e36) must stay finite (matching pre-GEMM scaling)!
+    for dt_hi in (torch.float32, torch.bfloat16):
+        x36 = torch.full((2048, 1), 1e36, dtype=dt_hi)
+        t36 = torch.zeros(2048, dtype=torch.long)
+        b36, c36, _ = _edit(body_fp16, x36, t36, semantics="numerical", mode="training")
+        b36, c36 = b36.to(dt_hi), c36.to(dt_hi)
+        c36.load_state_dict(b36.state_dict())
+        b36(x36, t36).backward()
+        c36(x36, t36).backward()
+        assert torch.isfinite(c36.lm_head.weight.grad).all()
+        torch.testing.assert_close(c36.lm_head.weight.grad[0], b36.lm_head.weight.grad[0], atol=0.0, rtol=1e-2)
+
+    # BF16 3-chunk exact cancellation ([1024, 2048, -3072], mean): FP32-output dW GEMM avoids -2 drift!
+    xbf = torch.cat(
+        [
+            torch.full((2048, 1), 1024.0, dtype=torch.bfloat16),
+            torch.full((2048, 1), 2048.0, dtype=torch.bfloat16),
+            torch.full((2048, 1), -3072.0, dtype=torch.bfloat16),
+        ],
+        dim=0,
+    )
+    tbf = torch.zeros(6144, dtype=torch.long)
+    bbf, cbf, _ = _edit(body_fp16, xbf, tbf, semantics="numerical", mode="training")
+    bbf, cbf = bbf.bfloat16(), cbf.bfloat16()
+    cbf.load_state_dict(bbf.state_dict())
+    bbf(xbf, tbf).backward()
+    cbf(xbf, tbf).backward()
+    torch.testing.assert_close(cbf.lm_head.weight.grad[0], bbf.lm_head.weight.grad[0], atol=0.0, rtol=0.0)

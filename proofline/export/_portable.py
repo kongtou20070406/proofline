@@ -355,8 +355,9 @@ def _pl_chunked_ce(
                     else None
                 )
                 is_fp16: bool = h.dtype == _pl_torch.float16
+                is_bf16: bool = h.dtype == _pl_torch.bfloat16
                 scale_d: _pl_torch.Tensor = scale.to(h.dtype)
-                use_mm_fp32_out: bool = is_fp16 and h.is_cuda
+                use_mm_fp32_out: bool = (is_fp16 or is_bf16) and h.is_cuda
                 for start in range(0, n_tok, csize):
                     end = min(start + csize, n_tok)
                     hc = h_2d[start:end]
@@ -369,9 +370,9 @@ def _pl_chunked_ce(
                     valid_f = valid_c.to(dlogits.dtype).unsqueeze(1)
                     dlogits.scatter_add_(1, safe_tc.unsqueeze(1), -valid_f)
                     if is_fp16:
-                        # Keep FP16 dlogits unscaled in [-1, 1] and accumulate GEMMs directly
-                        # into FP32 (via native CUDA mm(..., out_dtype=float32) or vocab-tiled
-                        # FP32 fallback) so FP16 never overflows, underflows, or pollutes across chunks.
+                        # Keep FP16 dlogits unscaled in [-1, 1] and accumulate GEMMs into FP32
+                        # (native CUDA mm(..., out_dtype=float32) or vocab-tiled FP32 fallback)
+                        # to avoid FP16 GEMM overflow and cross-chunk rounding distortion.
                         dlogits.mul_(valid_f)
                         if db is not None:
                             db.add_(dlogits.sum(dim=0, dtype=_pl_torch.float32))
@@ -410,13 +411,28 @@ def _pl_chunked_ce(
                     else:
                         # FP32 & BF16 have full 8-bit exponent (up to 3.4e38): pre-GEMM scaling
                         # matches eager log_softmax_backward without overflow on large mean batches.
+                        # For BF16, accumulate dW directly from FP32-output GEMM so 7-bit mantissa
+                        # rounding does not break cross-chunk cancellation.
                         dlogits.mul_(valid_f * scale_d)
                         if db is not None:
                             db.add_(dlogits.sum(dim=0, dtype=_pl_torch.float32))
                         if dh_2d is not None:
                             dh_2d[start:end] = dlogits @ weight
                         if dw is not None:
-                            dw.add_((dlogits.t() @ hc).float())
+                            if is_bf16:
+                                dw_b: _pl_torch.Tensor | None = None
+                                if use_mm_fp32_out:
+                                    try:
+                                        dw_b = _pl_torch.mm(
+                                            dlogits.t(), hc, out_dtype=_pl_torch.float32
+                                        )
+                                    except (TypeError, NotImplementedError, RuntimeError):
+                                        use_mm_fp32_out = False
+                                if dw_b is None:
+                                    dw_b = _pl_torch.mm(dlogits.t().float(), hc.float())
+                                dw.add_(dw_b)
+                            else:
+                                dw.add_(dlogits.t() @ hc)
                     del dlogits
                 dh = dh_2d.reshape(h.shape) if dh_2d is not None else None
                 if is_fp16:
