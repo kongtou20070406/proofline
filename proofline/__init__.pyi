@@ -163,6 +163,9 @@ from proofline.discovery.sfu_approx import ApproxPlan as ApproxPlan
 from proofline.discovery.sfu_approx import HornerPiece as HornerPiece
 from proofline.discovery.sfu_approx import SFUApproximation as SFUApproximation
 from proofline.discovery.sfu_approx import (
+    compare_scalar_approx_on_accelerator as compare_scalar_approx_on_accelerator,
+)
+from proofline.discovery.sfu_approx import (
     compare_scalar_approx_on_gpu as compare_scalar_approx_on_gpu,
 )
 from proofline.discovery.sfu_approx import (

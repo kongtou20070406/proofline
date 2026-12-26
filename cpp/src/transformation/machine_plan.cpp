@@ -126,7 +126,7 @@ from_profile(const resources::ResourceProfile& profile, std::string_view dtype, 
     target.cache_bandwidth = profile.cache_bandwidth();
     target.scalar_flops = device.channels.contains("F_fp32") ? device.channels.at("F_fp32")
                                                              : profile.peak_flops("fp32");
-    target.sfu_flops = profile.sfu_flops(0.125);
+    target.sfu_flops = profile.sfu_flops(arch.sfu_fp32_ratio);
     target.sms = static_cast<std::size_t>(std::max(1., device.sms));
     target.element_bytes = static_cast<std::size_t>(std::ceil(profile.storage_bytes(format)));
     target.limits = arch.carveout.supported && device.register_file_bytes > 0 ? arch.limits(profile)

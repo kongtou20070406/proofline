@@ -669,6 +669,47 @@ sfu_approx_planning() {
         const auto decision = fusion::assess(choice, sfu_bound, choice.id);
         assert(decision.variants.at(decision.selected).name == "fuse_sfu_fma");
     }
+
+    // Calibrated SM75/SM80 (SFU:FP32 = 0.125) vs SM89+ (0.0625) crossover:
+    // On 0.125 hardware (high-BW compute-bound), sigmoid's 2 SFU ops cost 16 FLOP-eq
+    // < 28 FLOP Estrin -> keep exact; on 0.0625 hardware, 2 SFU ops cost 32 FLOP-eq
+    // > 28 FLOP Estrin -> offload to fuse_sfu_fma. Exact erf gelu (~26 scalar ops)
+    // beats 20-op Estrin on both ratios when compute-bound.
+    {
+        auto make_target = [](double ratio) {
+            machine::Target t;
+            t.peak_flops = 1e14;
+            t.scalar_flops = 1e14;
+            t.sfu_flops = 1e14 * ratio;
+            t.bandwidth = 1e15; // high BW to isolate compute/SFU crossover
+            t.launch_us = 2.;
+            t.sms = 64;
+            return t;
+        };
+        const machine::Target sm75_like = make_target(0.125);
+        const machine::Target sm89_like = make_target(0.0625);
+
+        fusion::Options o75;
+        o75.target = &sm75_like;
+        o75.numerics = Policy::Numerical;
+        const auto c75 = plan(body, {1}, o75);
+        assert(c75.size() == 1);
+        assert(fusion::assess(c75.front(), sm75_like, c75.front().id).selected == 0);
+
+        fusion::Options o89;
+        o89.target = &sm89_like;
+        o89.numerics = Policy::Numerical;
+        const auto c89 = plan(body, {1}, o89);
+        assert(c89.size() == 1);
+        const auto d89 = fusion::assess(c89.front(), sm89_like, c89.front().id);
+        assert(d89.variants.at(d89.selected).name == "fuse_sfu_fma");
+
+        const std::vector<Term> gelu_body{op(0, "argument"), op(1, "gelu", {0})};
+        const auto g75 = plan(gelu_body, {1}, o75);
+        assert(g75.size() == 1);
+        const auto dg75 = fusion::assess(g75.front(), sm75_like, g75.front().id);
+        assert(dg75.variants.at(dg75.selected).name == "fuse_sfu_fma");
+    }
 }
 
 } // namespace

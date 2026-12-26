@@ -127,32 +127,39 @@ scalar_ops(const Terms& terms, const Term& term, bool approx_sfu = false) {
     }
     if (term.op == "layer_norm")
         return 8;
+    if (term.op == "tanh")
+        return 6;
     if (term.op == "silu" || term.op == "softmax" || term.op == "rms_norm")
         return 5;
     if (term.op == "sigmoid")
         return 4;
     if (term.op == "gelu") {
-        // The tanh approximation includes a cubic and an extra scale.
-        return semantics::gelu_mode(term, terms) == semantics::GeluMode::Tanh ? 10 : 6;
+        // Exact erf (tl.erf / __nv_erff) lowers to a multi-branch piecewise
+        // polynomial plus ex2.approx (~26 FP32 ops + 1 SFU, verified on SM75 PTX);
+        // gelu_tanh uses a cubic plus libdevice tanh.
+        return semantics::gelu_mode(term, terms) == semantics::GeluMode::Tanh ? 10 : 26;
     }
     return 1;
 }
 
 double
-sfu_ops(const Term& term, bool approx_sfu = false) {
+sfu_ops(const Terms& terms, const Term& term, bool approx_sfu = false) {
     if (approx_sfu
         && (term.op == "sigmoid"
             || term.op == "silu"
             || term.op == "tanh"
             || term.op == "gelu"))
         return 0;
-    if (term.op == "softmax")
-        return 2;
-    if (term.op == "sigmoid"
+    // Verified on real CUDA/Triton PTX: sigmoid/silu lower to ex2.approx + div.full,
+    // libdevice.tanh lowers to ex2.approx + rcp.approx (2 SFU ops each).
+    if (term.op == "softmax"
+        || term.op == "sigmoid"
         || term.op == "silu"
-        || term.op == "tanh"
-        || term.op == "gelu"
-        || term.op == "exp"
+        || term.op == "tanh")
+        return 2;
+    if (term.op == "gelu")
+        return semantics::gelu_mode(term, terms) == semantics::GeluMode::Tanh ? 2 : 1;
+    if (term.op == "exp"
         || term.op == "log"
         || term.op == "sin"
         || term.op == "cos"
@@ -333,7 +340,7 @@ Pricing::original(std::span<const Id> members) const {
             machine::estimate(
                 hardware,
                 {.work = scalar_ops(terms_, term) * *writes,
-                 .sfu_ops = sfu_ops(term) * *writes,
+                 .sfu_ops = sfu_ops(terms_, term) * *writes,
                  .bytes = traffic,
                  .launches = 1}
             )
@@ -400,7 +407,7 @@ Pricing::execution(const Launch& launch, std::span<const Id> outputs) const {
         if (!count)
             return {};
         const double instructions = scalar_ops(terms_, term, approx) * *count;
-        const double special = sfu_ops(term, approx) * *count;
+        const double special = sfu_ops(terms_, term, approx) * *count;
         work += instructions;
         sfu += special;
         if (!matrix && launch.prelude) {

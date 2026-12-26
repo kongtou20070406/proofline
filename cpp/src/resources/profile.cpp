@@ -176,12 +176,17 @@ ResourceProfile::supports(std::string_view feature) const {
 
 double
 ResourceProfile::sm_onchip_bytes() const noexcept {
-    const double l1_smem =
-        device_.unified_l1_smem_bytes > 0.0
-            ? device_.unified_l1_smem_bytes
-            : default_unified_l1_smem_bytes(
-                  device_.architecture, device_.shared_bytes, device_.sm_sram_bytes
-              );
+    double l1_smem = 0.0;
+    if (device_.unified_l1_smem_bytes > 0.0) {
+        l1_smem = device_.unified_l1_smem_bytes;
+    } else if (device_.vendor == "apple") {
+        // Threadgroup memory + per-core L1 data cache (16 KiB conservative floor).
+        l1_smem = std::max(device_.shared_bytes, device_.sm_sram_bytes) + 16.0 * 1024.0;
+    } else {
+        l1_smem = default_unified_l1_smem_bytes(
+            device_.architecture, device_.shared_bytes, device_.sm_sram_bytes
+        );
+    }
     return l1_smem + std::max(0.0, device_.register_file_bytes)
            + std::max(0.0, device_.tensor_memory_bytes);
 }
@@ -201,24 +206,96 @@ ResourceProfile::memory_hierarchy(
         return custom;
     }
     const double usable_mem = usable_vram_bytes(0.0, usable_fraction);
+    const double mem_cap = usable_mem > 0.0 ? usable_mem : device_.vram_bytes;
+    const auto p_sm = static_cast<std::size_t>(std::max(1.0, std::round(device_.sms)));
+
+    if (device_.vendor == "cpu") {
+        const bool is_xeon = device_.architecture.find("amx") != std::string::npos;
+        const bool is_epyc = !is_xeon && p_sm >= 8;
+        const std::size_t num_ccx = is_epyc ? std::max<std::size_t>(1, p_sm / 8) : 1;
+        const double l1d_bytes = (is_xeon ? 48.0 : 32.0) * 1024.0;
+        const double l2_bytes =
+            std::max(device_.shared_bytes, (is_xeon ? 2048.0 : 1024.0) * 1024.0);
+        const double l3_per_ccx =
+            device_.cache_capacity > 0.0
+                ? device_.cache_capacity / static_cast<double>(num_ccx)
+                : 0.0;
+        const double reg_bytes =
+            device_.register_file_bytes > 0.0 ? device_.register_file_bytes : 16.0 * 1024.0;
+        return MemoryHierarchy::from_cpu_cache(
+            p_sm,
+            reg_bytes,
+            l1d_bytes,
+            static_cast<double>(p_sm) * 128e9,
+            l2_bytes,
+            static_cast<double>(p_sm) * 64e9,
+            l3_per_ccx,
+            device_.cache_bandwidth,
+            num_ccx,
+            mem_cap,
+            device_.bandwidth,
+            false,
+            false,
+            true,
+            std::max(0.0, device_.q_half_bytes)
+        );
+    }
+
     const double spill_bw =
         include_host_spill && device_.host_bandwidth > 0.0
             ? spill_bandwidth(unified_spill_bps)
             : 0.0;
-    const auto p_sm = static_cast<std::size_t>(std::max(1.0, std::round(device_.sms)));
-    return MemoryHierarchy::from_legacy_gpu(
+    const bool is_apple = device_.vendor == "apple";
+    const bool is_huawei = device_.vendor == "huawei";
+    const bool is_tpu = device_.vendor == "google";
+    const bool is_habana = device_.vendor == "habana";
+    const double l2_lat = is_apple    ? 45e-9
+                          : is_tpu    ? 50e-9
+                          : is_habana ? 65e-9
+                          : is_huawei ? 70e-9
+                                      : 120e-9;
+    const double mem_lat = is_apple    ? 160e-9
+                           : is_tpu    ? 220e-9
+                           : is_huawei ? 260e-9
+                           : is_habana ? 270e-9
+                                       : 300e-9;
+    MemoryHierarchy h = MemoryHierarchy::from_legacy_gpu(
         sm_onchip_bytes(),
         device_.cache_capacity,
         device_.cache_bandwidth,
-        usable_mem > 0.0 ? usable_mem : device_.vram_bytes,
+        mem_cap,
         device_.bandwidth,
         p_sm,
-        std::max(1.0, device_.cluster_size),
+        is_apple ? 1.0 : std::max(1.0, device_.cluster_size),
         spill_bw,
-        120e-9,
-        300e-9,
+        l2_lat,
+        mem_lat,
         std::max(0.0, device_.q_half_bytes),
         include_host_spill
     );
+    for (auto& tier : h.tiers) {
+        if (tier.tier_class == TierClass::OnChipLocal) {
+            if (is_apple)
+                tier.level_name = "core_onchip";
+            else if (is_huawei)
+                tier.level_name = "aicore_ub_l1";
+            else if (is_tpu)
+                tier.level_name = "vmem";
+            else if (is_habana)
+                tier.level_name = "tpc_local";
+        } else if (tier.tier_class == TierClass::SharedCache) {
+            if (is_apple)
+                tier.level_name = "l2_slc";
+            else if (is_tpu || is_habana)
+                tier.level_name = "shared_sram";
+        } else if (tier.tier_class == TierClass::MainMemory) {
+            if (is_apple)
+                tier.level_name = "unified_ram";
+        } else if (tier.tier_class == TierClass::HostInterconnect) {
+            if (is_apple)
+                tier.level_name = "nvme_swap";
+        }
+    }
+    return h;
 }
 } // namespace proofline::resources

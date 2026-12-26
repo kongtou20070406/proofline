@@ -436,6 +436,41 @@ ktier_l2_calibration_and_gate() {
         estimate(cpu, {.work = 1e6, .bytes = 256. * 1024. * 1024., .launches = 1});
     assert(l3_fit.us > 0. && dram_spill.us > l3_fit.us * 40.);
 }
+
+void
+architecture_sfu_ratios_and_non_cuda_targets() {
+    // from_profile must honor each architecture's sfu_fp32_ratio instead of a fixed 0.125.
+    const Target a100 = from_profile(resources::builtin_target("a100"), "fp32");
+    const Target h100 = from_profile(resources::builtin_target("h100"), "fp32");
+    const Target l4 = from_profile(resources::builtin_target("l4"), "fp32");
+    assert(std::abs(a100.sfu_flops - a100.scalar_flops * 0.125) < 1e3);
+    assert(std::abs(h100.sfu_flops - h100.scalar_flops * 0.0625) < 1e3);
+    assert(std::abs(l4.sfu_flops - l4.scalar_flops * 0.0625) < 1e3);
+
+    // Explicit measured F_sfu takes precedence; unmeasured Apple Silicon uses 0.04 ratio.
+    const Target m4p = from_profile(resources::builtin_target("apple_m4_pro_measured"), "fp32");
+    const Target m4 = from_profile(resources::builtin_target("apple_m4"), "fp32");
+    assert(std::abs(m4p.sfu_flops - 217680000000.0) < 1.0);
+    assert(std::abs(m4.sfu_flops - m4.scalar_flops * 0.04) < 1e3);
+    assert(!m4p.memory_hierarchy.empty());
+    assert(m4p.memory_hierarchy.tiers.front().level_name == "core_onchip");
+
+    // Non-CUDA NPU / TPU / Gaudi / Intel XPU / CPU targets expose accurate hierarchies & rates.
+    const Target ascend = from_profile(resources::builtin_target("ascend_910b"), "bf16");
+    const Target gaudi = from_profile(resources::builtin_target("gaudi3"), "bf16");
+    const Target tpu = from_profile(resources::builtin_target("tpu_v6e"), "bf16");
+    const Target xpu = from_profile(resources::builtin_target("intel_max_1550"), "bf16");
+    const Target epyc = from_profile(resources::builtin_target("cpu_epyc_9654"), "fp32");
+    assert(ascend.peak_flops > 3e14 && ascend.sfu_flops > 0.);
+    assert(ascend.memory_hierarchy.tiers.front().level_name == "aicore_ub_l1");
+    assert(gaudi.peak_flops > 1.8e15 && gaudi.atom.m == 256);
+    assert(gaudi.memory_hierarchy.tiers.front().level_name == "tpc_local");
+    assert(tpu.peak_flops > 9e14 && tpu.atom.m == 256);
+    assert(tpu.memory_hierarchy.tiers.front().level_name == "vmem");
+    assert(xpu.peak_flops > 8e14 && xpu.atom.family.find("xmx_dpas") != std::string::npos);
+    assert(epyc.memory_hierarchy.tiers.back().level_name == "dram");
+    assert(epyc.memory_hierarchy.tiers.size() >= 4);
+}
 } // namespace
 
 int
@@ -452,4 +487,5 @@ main() {
     source_liveness();
     frontier();
     ktier_l2_calibration_and_gate();
+    architecture_sfu_ratios_and_non_cuda_targets();
 }

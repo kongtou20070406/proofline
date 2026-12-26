@@ -1404,6 +1404,225 @@ def compare_scalar_approx_on_gpu(
     }
 
 
+def _accelerator_class(vendor: str) -> str:
+    v = vendor.lower().strip()
+    if v == "nvidia":
+        return "cuda_gpu"
+    if v == "amd":
+        return "rocm_gpu"
+    if v in ("huawei", "habana"):
+        return "npu"
+    if v == "google":
+        return "tpu"
+    if v == "apple":
+        return "apple_gpu"
+    if v == "intel":
+        return "xpu_gpu"
+    if v == "cpu":
+        return "cpu"
+    return "accelerator"
+
+
+def compare_scalar_approx_on_accelerator(
+    fn: str | Callable[[float], float],
+    device: Any = "ascend_910b",
+    *,
+    domain: tuple[float, float] | None = None,
+    max_abs_err: float = 1e-3,
+    n_elements: int = 1_048_576,
+    ops_per_elem: int = 1,
+    bytes_per_elem: int = 4,
+    families: Sequence[str] = APPROX_FAMILIES,
+    max_degree: int = 11,
+    has_fast_exp2: bool | None = None,
+    parallel_dividers: int = 1,
+    latency_sensitive: bool = False,
+    div_rn_sfu_weight: float | None = None,
+) -> dict[str, Any]:
+    """Compare scalar approximation families across CUDA, ROCm, NPU, TPU, XPU, Apple & CPU.
+
+    Honors each architecture's `approximate_exp` flag (not assuming NVIDIA fast `ex2.approx`
+    on NPUs/TPUs/CPUs unless present or requested) and optionally models parallel reciprocal
+    lanes (`parallel_dividers > 1`) for systolic/vector NPU pipelines where independent
+    partial-fraction poles can issue concurrently. On NVIDIA CUDA GPUs, IEEE `div.rn.f32`
+    is an iterative sequence (~2.3x slower than `ex2.approx` on calibrated SM75 silicon);
+    `div_rn_sfu_weight` defaults to 2.3 on `cuda_gpu` and 1.0 elsewhere unless overridden.
+    """
+    from proofline.hardware.arch_specs import get_arch_capability
+    from proofline.hardware.devices import GPU, parse_device_spec
+
+    for key, value, minimum in (
+        ("n_elements", n_elements, 1),
+        ("ops_per_elem", ops_per_elem, 1),
+        ("bytes_per_elem", bytes_per_elem, 0),
+        ("parallel_dividers", parallel_dividers, 1),
+    ):
+        if type(value) is not int or value < minimum:
+            raise ValueError(f"{key} must be an integer >= {minimum}")
+    if div_rn_sfu_weight is not None and (
+        isinstance(div_rn_sfu_weight, bool)
+        or not isinstance(div_rn_sfu_weight, (int, float))
+        or not math.isfinite(float(div_rn_sfu_weight))
+        or float(div_rn_sfu_weight) <= 0.0
+    ):
+        raise ValueError("div_rn_sfu_weight must be a positive finite number")
+    dev: GPU = device if isinstance(device, GPU) else parse_device_spec(str(device))[0]
+    cap = get_arch_capability(dev)
+    accel_class = _accelerator_class(cap.vendor)
+    fast_exp2_available = bool(cap.approximate_exp) if has_fast_exp2 is None else bool(has_fast_exp2)
+    div_weight = (
+        float(div_rn_sfu_weight)
+        if div_rn_sfu_weight is not None
+        else (2.3 if accel_class == "cuda_gpu" else 1.0)
+    )
+
+    synth = synthesize_scalar_approx(
+        fn, domain=domain, max_abs_err=max_abs_err, families=families, max_degree=max_degree
+    )
+    fn_name = synth["function"]
+    f_alu = max(float(dev.peak_flops("fp32")), 1.0)
+    f_sfu = max(float(dev.sfu_flops()), 1.0)
+    bw = max(float(dev.BW), 1.0)
+    n_el, k_ops = n_elements, ops_per_elem
+    hbm_bytes = float(n_el * 2 * bytes_per_elem)
+    t_mem_us = (hbm_bytes / bw) * 1e6
+
+    libm_fma, libm_sfu, fast_fma, fast_sfu = _BASELINE_COSTS.get(fn_name, (4, 2, 2, 1))
+    sfu_fast_mult = max(1.0, float(getattr(dev, "sfu_approx_multiplier", 1.5)))
+
+    def _row(
+        label: str,
+        fma_ops: int,
+        sfu_ops: int,
+        *,
+        effective_sfu_ops: float | None = None,
+        sfu_mult: float = 1.0,
+        max_err: float = 0.0,
+        provenance: str = "ASSUMED_BASELINE_ERROR",
+        dep_depth: int = 0,
+    ) -> dict[str, Any]:
+        eff_sfu = float(sfu_ops if effective_sfu_ops is None else effective_sfu_ops)
+        t_alu_us = (float(n_el * k_ops * fma_ops * 2) / f_alu) * 1e6
+        t_sfu_us = (float(n_el * k_ops) * eff_sfu / (f_sfu * sfu_mult)) * 1e6
+        t_tot_us = max(t_alu_us, t_sfu_us, t_mem_us)
+        binding = (
+            "memory"
+            if t_mem_us >= max(t_alu_us, t_sfu_us)
+            else ("sfu" if t_sfu_us >= t_alu_us else "alu_fma")
+        )
+        return {
+            "method": label,
+            "fma_ops": fma_ops,
+            "sfu_ops": sfu_ops,
+            "effective_sfu_slots": round(eff_sfu, 4),
+            "dep_depth": dep_depth,
+            "max_abs_err": max_err,
+            "meets_eps": max_err <= max_abs_err,
+            "provenance": provenance,
+            "t_alu_us": t_alu_us,
+            "t_sfu_us": t_sfu_us,
+            "t_mem_us": t_mem_us,
+            "t_total_us": t_tot_us,
+            "binding": binding,
+        }
+
+    base_libm = _row("baseline_libm", libm_fma, libm_sfu, sfu_mult=1.0, max_err=1e-7, dep_depth=6)
+    rows: list[dict[str, Any]] = [base_libm]
+    base_fast: dict[str, Any] | None = None
+    if fast_exp2_available:
+        base_fast = _row(
+            "fast_exp2_sfu", fast_fma, fast_sfu, sfu_mult=sfu_fast_mult, max_err=2e-6, dep_depth=4
+        )
+        rows.append(base_fast)
+
+    for plan_dict in synth["plans"]:
+        fam = str(plan_dict["family"])
+        sfu_n = int(plan_dict["sfu_ops"])
+        # Only independent partial-fraction poles can issue concurrently across parallel dividers.
+        base_sfu = (
+            float(math.ceil(sfu_n / parallel_dividers))
+            if fam == "partial_fraction_varpro" and parallel_dividers > 1 and sfu_n > 0
+            else float(sfu_n)
+        )
+        eff_sfu = base_sfu * (div_weight if fam in ("pade_1div", "partial_fraction_varpro") else 1.0)
+        rows.append(
+            _row(
+                fam,
+                int(plan_dict["fma_ops"]),
+                sfu_n,
+                effective_sfu_ops=eff_sfu,
+                max_err=float(plan_dict["max_abs_err"]),
+                provenance=str(plan_dict["provenance"]),
+                dep_depth=int(plan_dict["dep_depth"]),
+            )
+        )
+
+    ref_row = base_fast if base_fast is not None else base_libm
+    for r in rows:
+        r["speedup_vs_libm"] = round(base_libm["t_total_us"] / r["t_total_us"], 4)
+        r["speedup_vs_reference"] = round(ref_row["t_total_us"] / r["t_total_us"], 4)
+
+    admissible = [r for r in rows if r["meets_eps"]]
+
+    def _rank_row(r: dict[str, Any]) -> tuple[float, int, float]:
+        # When latency_sensitive, break near-tied throughput walls by shorter serial depth.
+        t_key = round(r["t_total_us"], 9)
+        depth_key = int(r["dep_depth"]) if latency_sensitive else 0
+        return (t_key, depth_key, float(r["max_abs_err"]))
+
+    rec_row = min(admissible, key=_rank_row) if admissible else None
+    rec_speedup = (
+        round(ref_row["t_total_us"] / rec_row["t_total_us"], 4)
+        if rec_row is not None and rec_row["t_total_us"] < ref_row["t_total_us"]
+        else 1.0
+    )
+
+    notes: list[str] = [
+        f"Target {dev.name} ({accel_class}, vendor={cap.vendor}, arch={cap.arch}, "
+        f"fast_exp2={fast_exp2_available}, parallel_dividers={parallel_dividers})."
+    ]
+    if rec_row is None:
+        notes.append("No candidate satisfies target_max_abs_err; keep original execution path.")
+    elif ref_row["binding"] == "memory":
+        notes.append("Memory-bound baseline. Removing SFU work cannot lower the memory floor.")
+    elif rec_row["method"] == "estrin_poly":
+        notes.append(
+            f"SFU-bound regime: 0-SFU estrin_poly achieves {rec_row['speedup_vs_reference']:.2f}x "
+            f"vs {ref_row['method']}."
+        )
+    elif rec_row["method"] == "partial_fraction_varpro":
+        notes.append(
+            f"Parallel-divider regime ({parallel_dividers} lanes): partial_fraction_varpro "
+            f"achieves {rec_row['speedup_vs_reference']:.2f}x vs {ref_row['method']} "
+            f"with depth {rec_row['dep_depth']}."
+        )
+
+    return {
+        "kind": "scalar_approx_accelerator_comparison",
+        "cost_model": "idealized_roofline",
+        "function": fn_name,
+        "device": dev.name,
+        "vendor": cap.vendor,
+        "arch": cap.arch,
+        "accelerator_class": accel_class,
+        "has_fast_exp2": fast_exp2_available,
+        "parallel_dividers": parallel_dividers,
+        "latency_sensitive": bool(latency_sensitive),
+        "alu_to_sfu_ratio": round(f_alu / f_sfu, 2),
+        "reference_baseline": ref_row["method"],
+        "n_elements": n_el,
+        "ops_per_elem": k_ops,
+        "bytes_per_elem": int(bytes_per_elem),
+        "target_max_abs_err": float(max_abs_err),
+        "admissible_methods": [r["method"] for r in admissible],
+        "recommended_method": rec_row["method"] if rec_row is not None else None,
+        "recommended_speedup_vs_reference": rec_speedup,
+        "rows": rows,
+        "regime_note": " ".join(notes),
+        "synthesis": synth,
+    }
+
+
 def _triton_estrin_expr(level: list[str], t: str) -> str:
     """Mirror the scalar Estrin tree with explicit single-rounding FMA."""
     while len(level) > 1:

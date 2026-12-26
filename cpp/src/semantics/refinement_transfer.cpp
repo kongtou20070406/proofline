@@ -128,12 +128,21 @@ memory_format(RefinedType& out, const RefinedType& x, const Options& options) {
 void
 convert(RefinedType& out, Inputs inputs, const Options& options) {
     const auto& op = options.call.op;
-    if (op == "cpu" || op == "cuda") {
+    if (op == "cpu"
+        || op == "cuda"
+        || op == "npu"
+        || op == "xpu"
+        || op == "mps"
+        || op == "hpu"
+        || op == "mlu"
+        || op == "musa") {
         out.type.device = op;
-        if (op == "cuda") {
+        out.cuda = (op == "cuda");
+        if (op != "cpu" && op != "mps") {
             if (const auto* device = options.get("device", 1)) {
                 const auto name = options.device_name(*device);
-                if (name.starts_with("cuda:"))
+                const std::string prefix = std::string(op) + ":";
+                if (name.starts_with(prefix))
                     out.type.device = name;
                 else if (attr(device->attributes, "kind") == "int")
                     out.type.device += ":" + std::string(options.symbol(*device));
@@ -200,6 +209,12 @@ operator_facts(
          "type_as",
          "cuda",
          "cpu",
+         "npu",
+         "xpu",
+         "mps",
+         "hpu",
+         "mlu",
+         "musa",
          "half",
          "float",
          "bfloat16",
@@ -482,7 +497,7 @@ transfer(
         out.contiguous = true;
     const std::string_view backend =
         std::string_view(out.type.device).substr(0, out.type.device.find(':'));
-    if (one_of(backend, {"cuda", "cpu", "mps", "xpu", "hpu", "meta", "xla"}))
+    if (backend == "cuda" || backend == "cpu" || known_non_cuda_backend(backend))
         out.cuda = backend == "cuda";
     if (out.rank || !out.type.dtype.empty() || !out.type.device.empty() || !out.type.layout.empty())
         out.tensor = true;

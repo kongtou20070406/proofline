@@ -66,6 +66,19 @@ offline_placement() {
     assert(cpu_cut.id == cut.id && cpu_cut.members == cut.members);
     assert(cpu_cut.decision && cpu_cut.decision->selected == 0);
     assert(cpu.optimized->functions.front().blocks.size() == 1);
+
+    // Non-CUDA NPU placement (e.g. Huawei Ascend torch_npu) keeps physical graph
+    // choices inspectable while preventing CUDA-only kernel realization.
+    for (auto& [name, type] : request.link.inputs)
+        type.device = "npu:0";
+    const source::Study npu = source::study(image, request);
+    const auto& npu_cut = npu.graph_plans.at(fn.symbol).front();
+    assert(npu.settings.placement == Placement::Other);
+    assert(npu.settings.device_policy() == deploy::DevicePolicy::NonCudaPlacement);
+    assert(npu_cut.id == cut.id && npu_cut.decision && npu_cut.decision->selected == 0);
+    assert(device_hint("npu") == Placement::Other && device_hint("npu:0") == Placement::Other);
+    assert(device_hint("mlu:0") == Placement::Other && device_hint("musa:0") == Placement::Other);
+    assert(device_hint("tpu:0") == Placement::Other);
 }
 
 } // namespace

@@ -80,6 +80,10 @@ match_architecture(const DeviceArchitecture& device, bool listed) {
         || arch.find("ascend") != std::string::npos
         || arch.find("davinci") != std::string::npos)
         return {"huawei", "huawei"};
+    if (canonical == "habana" || arch.starts_with("gaudi"))
+        return {"gaudi3", "habana"};
+    if (arch.starts_with("xe_"))
+        return {"xe_hpc", "intel"};
     if (canonical == "cpu" || arch.starts_with("x86") || arch.starts_with("cpu"))
         return {"cpu", "cpu"};
     return {"generic", vendor};
