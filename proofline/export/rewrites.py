@@ -541,7 +541,7 @@ class _Editor:
         require_2d: bool = not ce.flattened_2d
         checks.append(
             f"{self.prefix}can_chunk_ce({ce.x_name}, {self.member(ce.head_member)}, "
-            f"{ce.target_name}, {is_module!r}, {require_2d!r}, {ce.target_flattened!r})"
+            f"{ce.target_name}, {is_module!r}, {require_2d!r}, {ce.target_flattened!r}, {ce.target_used_view!r})"
         )
         if ce.vocab_literal is not None:
             w_expr = (

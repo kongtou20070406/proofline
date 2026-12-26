@@ -175,6 +175,7 @@ def _pl_can_chunk_ce(
     is_module: bool,
     require_2d: bool = False,
     target_flattened: bool = True,
+    target_used_view: bool = False,
 ) -> bool:
     if _pl_execution_mode() or not _pl_tensor(x) or not _pl_tensor(targets):
         return False
@@ -187,14 +188,18 @@ def _pl_can_chunk_ce(
         return False
     if targets.device != x.device:
         return False
+    tokens: int = x.numel() // x.shape[-1]
+    if tokens <= 0:
+        return False
+    if target_used_view and not targets.is_contiguous():
+        return False
     if require_2d:
         # Unflattened F.cross_entropy treats dim=1 as class axis for >=3D tensors;
         # chunked last-dim CE is only semantically identical when logits are 2D (N, V).
         if x.ndim != 2 or targets.ndim != 1 or targets.shape[0] != x.shape[0]:
             return False
     else:
-        tokens: int = x.numel() // x.shape[-1]
-        if tokens <= 0 or targets.numel() != tokens:
+        if targets.numel() != tokens:
             return False
         if not target_flattened and targets.ndim != 1:
             return False
@@ -291,6 +296,16 @@ def _pl_chunked_ce(
                 ign: int = ctx.ignore_index
                 higher_order: bool = _pl_torch.is_grad_enabled()
                 if higher_order:
+                    if n_tok == 0:
+                        return (
+                            _pl_torch.zeros_like(h) if need_h else None,
+                            _pl_torch.zeros_like(weight) if need_w else None,
+                            _pl_torch.zeros_like(bias) if (need_b and bias is not None) else None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
                     dh_chunks: list[_pl_torch.Tensor] = []
                     dw_acc: _pl_torch.Tensor | None = None
                     db_acc: _pl_torch.Tensor | None = None

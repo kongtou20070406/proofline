@@ -214,25 +214,94 @@ class _DistinctAnchorLoop(nn.Module):
         return h
 
 
+class _StatefulAliasCore(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.up = nn.Linear(16, 32)
+        self.down = nn.Linear(32, 16)
+        self.meter = _StatefulMeter()
+
+    def forward(self, h: torch.Tensor, anchor: torch.Tensor) -> torch.Tensor:
+        meter = self.meter
+        return self.down(torch.relu(self.up(meter.log(h)))) + anchor
+
+
+class _StatefulAliasLoop(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.core = _StatefulAliasCore()
+
+    def forward(self, h: torch.Tensor, anchor: torch.Tensor) -> torch.Tensor:
+        for _ in range(4):
+            h = self.core(h, anchor)
+        return h
+
+
+class _PropertySpy:
+    def __init__(self) -> None:
+        self.reads: int = 0
+
+    @property
+    def ops(self) -> Any:
+        self.reads += 1
+        return torch
+
+
+_GLOBAL_SPY = _PropertySpy()
+
+
+class _GlobalPropertyCore(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.up = nn.Linear(16, 32)
+        self.down = nn.Linear(32, 16)
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        return self.down(_GLOBAL_SPY.ops.relu(self.up(h)))
+
+
+class _GlobalPropertyLoop(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.core = _GlobalPropertyCore()
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        for _ in range(4):
+            h = self.core(h)
+        return h
+
+
 def test_checkpoint_rejects_stateful_member_method_and_accounts_distinct_anchor() -> None:
-    # P0-3: self.meter.log(h) must be rejected as impure even though "log" is in _PURE!
-    stateful = _StatefulRecurrentLoop()
-    plan_bad = plan_source(
-        stateful,
-        (torch.randn(8, 16), torch.randn(8, 16)),
+    # P0-3a: self.meter.log(h) and local alias `meter = self.meter; meter.log(h)` must BOTH be rejected!
+    for bad_model in (_StatefulRecurrentLoop(), _StatefulAliasLoop()):
+        plan_bad = plan_source(
+            bad_model,
+            (torch.randn(8, 16), torch.randn(8, 16)),
+            mode="training",
+            dtype="fp32",
+            objective="memory",
+        )
+        dec_bad = plan_bad.explain()["decisions"][0]
+        assert dec_bad["status"] == "skipped"
+        assert "pure" in dec_bad["reason"]
+
+    # P1: Static purity inspection must NEVER evaluate @property on arbitrary globals!
+    _GLOBAL_SPY.reads = 0
+    plan_prop = plan_source(
+        _GlobalPropertyLoop(),
+        torch.randn(8, 16),
         mode="training",
         dtype="fp32",
         objective="memory",
     )
-    dec_bad = plan_bad.explain()["decisions"][0]
-    assert dec_bad["status"] == "skipped"
-    assert "pure" in dec_bad["reason"]
+    assert _GLOBAL_SPY.reads == 0
+    assert plan_prop.explain()["decisions"][0]["status"] == "skipped"
 
-    # P1-4: Distinct anchor input storage (4 KiB) MUST be charged in budget feasibility!
+    # P1-4: Distinct anchor storage, sliced view backing storage, and shared storage!
     distinct = _DistinctAnchorLoop()
     h = torch.randn(32, 32)
     anchor = torch.randn(32, 32)
-    # 16 KiB is infeasible because 4 steps retain 4x4 KiB = 16 KiB for h plus 4 KiB for anchor = 20 KiB!
+    # Independent contiguous anchor: 4x4 KiB (h) + 4 KiB (anchor) = 20 KiB
     plan_tight = plan_source(
         distinct,
         (h, anchor),
@@ -253,4 +322,28 @@ def test_checkpoint_rejects_stateful_member_method_and_accounts_distinct_anchor(
     )
     dec_ok = plan_ok.explain()["decisions"][0]
     assert dec_ok["status"] == "applied"
+
+    # Sliced view anchor backed by 128 KiB storage: total retained = 4x4 KiB + 128 KiB = 144 KiB!
+    sliced_anchor = torch.randn(1024, 32)[:32]
+    plan_slice = plan_source(
+        distinct,
+        (h, sliced_anchor),
+        mode="training",
+        dtype="fp32",
+        memory_budget_mb=0.021,
+    )
+    dec_slice = plan_slice.explain()["decisions"][0]
+    assert dec_slice["status"] == "skipped" and dec_slice["reason"] == "budget_infeasible"
+    assert dec_slice["minimum_candidate_bytes"] >= 144 * 1024
+
+    # Shared storage (anchor shares storage with h): total retained = 4x4 KiB = 16 KiB!
+    plan_shared = plan_source(
+        distinct,
+        (h, h),
+        mode="training",
+        dtype="fp32",
+        memory_budget_mb=0.0165,
+    )
+    dec_shared = plan_shared.explain()["decisions"][0]
+    assert dec_shared["status"] == "applied"
     assert dec_ok["saved_bytes_after"] <= 21 * 1024

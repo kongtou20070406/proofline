@@ -259,6 +259,7 @@ class ChunkedCE:
     flattened_2d: bool
     vocab_literal: int | None
     target_flattened: bool
+    target_used_view: bool = False
 
 
 def _vocab_dim_kind(
@@ -334,18 +335,18 @@ def _unwrap_flatten_2d(node: Expression) -> tuple[Expression, bool, Expression |
     return node, False, None
 
 
-def _unwrap_flatten_1d(node: Expression) -> tuple[Expression, bool]:
-    """Strip `.reshape(-1)` / `.view(-1)` / `.flatten()` around integer targets."""
+def _unwrap_flatten_1d(node: Expression) -> tuple[Expression, bool, bool]:
+    """Strip `.reshape(-1)` / `.view(-1)` / `.flatten()` around integer targets -> `(inner, flattened, used_view)`."""
     if not isinstance(node, ast.Call) or node.keywords:
-        return node, False
+        return node, False, False
     if not isinstance(node.func, ast.Attribute):
-        return node, False
+        return node, False, False
     attr: str = node.func.attr
     if attr in {"reshape", "view"} and len(node.args) == 1 and _negative(node.args[0], 1):
-        return node.func.value, True
+        return node.func.value, True, (attr == "view")
     if attr == "flatten" and not node.args:
-        return node.func.value, True
-    return node, False
+        return node.func.value, True, False
+    return node, False, False
 
 
 def linear_projection(node: Expression, owner: str) -> tuple[str, str, str, str] | None:
@@ -419,7 +420,7 @@ def cross_entropy_linear(
         else:
             return None
     logits_base, flattened_2d, dim_expr = _unwrap_flatten_2d(node.args[0])
-    target_base, target_flattened = _unwrap_flatten_1d(node.args[1])
+    target_base, target_flattened, target_used_view = _unwrap_flatten_1d(node.args[1])
     target_name: str = name(target_base)
     if not target_name:
         return None
@@ -455,4 +456,5 @@ def cross_entropy_linear(
         flattened_2d=flattened_2d,
         vocab_literal=vocab_literal,
         target_flattened=target_flattened,
+        target_used_view=target_used_view,
     )

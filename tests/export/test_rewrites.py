@@ -566,3 +566,43 @@ def test_chunked_ce_regression_counterexamples() -> None:
     x64 = torch.zeros(4, 8, dtype=torch.float64)
     t64 = torch.zeros(4, dtype=torch.long)
     torch.testing.assert_close(cand_64(x64, t64), base_64(x64, t64), atol=0, rtol=0)
+
+    # Empty batch (0 tokens) must safely fall back to eager for both 1st and 2nd-order grads (mean & sum)!
+    for red in ("sum", "mean"):
+        body_emp = f"""
+            import torch.nn.functional as F
+
+            class Network(nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.lm_head = nn.Linear(8, {vocab})
+
+                def forward(self, x, targets):
+                    return F.cross_entropy(self.lm_head(x), targets, reduction={red!r})
+        """
+        base_e, cand_e, _ = _edit(body_emp, torch.randn(4, 8), torch.randint(0, vocab, (4,)), semantics="numerical", mode="training")
+        xe_r = torch.empty(0, 8, requires_grad=True)
+        xe_c = torch.empty(0, 8, requires_grad=True)
+        te = torch.empty(0, dtype=torch.long)
+        gr = torch.autograd.grad(base_e(xe_r, te), (xe_r, base_e.lm_head.weight, base_e.lm_head.bias), create_graph=True)
+        gc = torch.autograd.grad(cand_e(xe_c, te), (xe_c, cand_e.lm_head.weight, cand_e.lm_head.bias), create_graph=True)
+        for a, b in zip(gc, gr):
+            torch.testing.assert_close(a, b, equal_nan=True)
+
+    # Non-contiguous target with .view(-1) must preserve eager RuntimeError!
+    body_view = f"""
+        import torch.nn.functional as F
+
+        class Network(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.proj = nn.Linear(8, {vocab})
+
+            def forward(self, x, t):
+                return F.cross_entropy(self.proj(x).view(-1, {vocab}), t.view(-1))
+    """
+    _, cand_v, res_v = _edit(body_view, torch.randn(2, 4, 8), torch.randint(0, vocab, (2, 4)), semantics="numerical", mode="training")
+    assert any(d["kind"] == "chunked_linear_ce" and d["status"] == "applied" for d in res_v.decisions)
+    t_nc = torch.arange(8, dtype=torch.long).reshape(2, 4).t()
+    with pytest.raises(RuntimeError):
+        cand_v(torch.randn(4, 2, 8), t_nc)

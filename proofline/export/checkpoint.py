@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import inspect
 import textwrap
+import types
 from dataclasses import dataclass
 from typing import Any
 
@@ -270,28 +271,170 @@ _PURE: frozenset[str] = frozenset(
 )
 
 
-def _trusted_pure_receiver(
-    receiver: ast.expr, owner: str, local_names: set[str], fn_globals: dict[str, Any]
-) -> bool:
-    """Verify the receiver of a pure call cannot be a stateful attribute (e.g. self.meter.log)."""
-    # Reject any attribute chain rooted at `self` (e.g. `self.meter.log(...)`).
+_TENSOR_ATTRS: frozenset[str] = frozenset({"shape", "dtype", "device", "ndim", "T"})
+_PURE_SCALAR_METHODS: frozenset[str] = frozenset({"size", "dim", "numel"})
+_SAFE_PRIMITIVES = (int, float, bool, str, type(None))
+
+
+def _trusted_torch_module(receiver: ast.expr, fn_globals: dict[str, Any]) -> bool:
+    """Resolve torch / torch.nn.functional strictly by root identity (zero getattr on user objects)."""
     base: ast.expr = receiver
     chain: list[str] = []
     while isinstance(base, ast.Attribute):
         chain.append(base.attr)
         base = base.value
-    if isinstance(base, ast.Name):
-        if base.id == owner:
-            return False
-        if base.id in local_names:
-            return not chain
-        # Module/global receiver must resolve strictly to torch or torch.nn.functional.
-        obj: Any = fn_globals.get(base.id)
-        for attr in reversed(chain):
-            obj = getattr(obj, attr, None)
-        return obj is torch or obj is torch.nn.functional
-    # Allow pure tensor expressions like `(a + b).sin()` or `self.norm(h).reshape(...)`.
-    return not chain and isinstance(base, (ast.Call, ast.BinOp, ast.UnaryOp, ast.Subscript))
+    if not isinstance(base, ast.Name):
+        return False
+    obj: Any = fn_globals.get(base.id)
+    attrs: tuple[str, ...] = tuple(reversed(chain))
+    if obj is torch:
+        return attrs in ((), ("nn", "functional"))
+    if obj is torch.nn:
+        return attrs == ("functional",)
+    if obj is torch.nn.functional:
+        return attrs == ()
+    return False
+
+
+def _is_safe_owner_attr(child: nn.Module, attr: str) -> bool:
+    """Allow read-only parameters or plain primitive instance fields, never properties or stateful objects."""
+    if attr in child._parameters:
+        return True
+    if attr not in child.__dict__:
+        return False
+    # Reject descriptors/properties on the class hierarchy without invoking them.
+    static_attr: Any = inspect.getattr_static(type(child), attr, None)
+    if isinstance(static_attr, (property, types.GetSetDescriptorType, types.MemberDescriptorType)):
+        return False
+    val: Any = child.__dict__[attr]
+    if isinstance(val, _SAFE_PRIMITIVES):
+        return True
+    return isinstance(val, tuple) and all(isinstance(v, _SAFE_PRIMITIVES) for v in val)
+
+
+def _check_replay_expr(
+    expr: ast.expr,
+    owner: str,
+    child: nn.Module,
+    tensor_locals: set[str],
+    scalar_locals: set[str],
+    fn_globals: dict[str, Any],
+) -> tuple[bool, bool]:
+    """Validate an AST expression is pure & side-effect-free. Returns `(is_safe, produces_tensor)`."""
+    if isinstance(expr, ast.Constant):
+        return isinstance(expr.value, _SAFE_PRIMITIVES), False
+    if isinstance(expr, ast.Name):
+        if expr.id in tensor_locals:
+            return True, True
+        if expr.id in scalar_locals:
+            return True, False
+        if expr.id == owner:
+            return False, False
+        val: Any = fn_globals.get(expr.id)
+        if val is torch or val is torch.nn or val is torch.nn.functional:
+            return True, False
+        if isinstance(val, _SAFE_PRIMITIVES) or isinstance(val, torch.dtype):
+            return True, False
+        return False, False
+    if isinstance(expr, ast.Attribute):
+        if isinstance(expr.value, ast.Name) and expr.value.id == owner:
+            if not _is_safe_owner_attr(child, expr.attr):
+                return False, False
+            return True, expr.attr in child._parameters
+        if _trusted_torch_module(expr, fn_globals):
+            return True, False
+        if _trusted_torch_module(expr.value, fn_globals):
+            # Allow torch.float32 / torch.bfloat16 dtype constants without dynamic getattr on user objs
+            base_obj: Any = fn_globals.get(expr.value.id) if isinstance(expr.value, ast.Name) else None
+            if base_obj is torch and isinstance(getattr(torch, expr.attr, None), torch.dtype):
+                return True, False
+            return False, False
+        ok, is_t = _check_replay_expr(
+            expr.value, owner, child, tensor_locals, scalar_locals, fn_globals
+        )
+        if ok and is_t and expr.attr in _TENSOR_ATTRS:
+            return True, expr.attr == "T"
+        return False, False
+    if isinstance(expr, ast.UnaryOp):
+        ok, is_t = _check_replay_expr(
+            expr.operand, owner, child, tensor_locals, scalar_locals, fn_globals
+        )
+        return ok, is_t
+    if isinstance(expr, ast.BinOp):
+        ok_l, t_l = _check_replay_expr(
+            expr.left, owner, child, tensor_locals, scalar_locals, fn_globals
+        )
+        ok_r, t_r = _check_replay_expr(
+            expr.right, owner, child, tensor_locals, scalar_locals, fn_globals
+        )
+        return (ok_l and ok_r), (t_l or t_r)
+    if isinstance(expr, (ast.Tuple, ast.List)):
+        for elt in expr.elts:
+            ok, _ = _check_replay_expr(
+                elt, owner, child, tensor_locals, scalar_locals, fn_globals
+            )
+            if not ok:
+                return False, False
+        return True, False
+    if isinstance(expr, ast.Slice):
+        for bound in (expr.lower, expr.upper, expr.step):
+            if bound is not None:
+                ok, _ = _check_replay_expr(
+                    bound, owner, child, tensor_locals, scalar_locals, fn_globals
+                )
+                if not ok:
+                    return False, False
+        return True, False
+    if isinstance(expr, ast.Subscript):
+        ok_v, t_v = _check_replay_expr(
+            expr.value, owner, child, tensor_locals, scalar_locals, fn_globals
+        )
+        ok_s, _ = _check_replay_expr(
+            expr.slice, owner, child, tensor_locals, scalar_locals, fn_globals
+        )
+        return (ok_v and ok_s), t_v
+    if isinstance(expr, ast.Call):
+        if not isinstance(expr.func, ast.Attribute):
+            return False, False
+        if any(k.arg in ("inplace", "out") for k in expr.keywords):
+            return False, False
+        for arg in expr.args:
+            if isinstance(arg, ast.Starred):
+                return False, False
+            ok, _ = _check_replay_expr(
+                arg, owner, child, tensor_locals, scalar_locals, fn_globals
+            )
+            if not ok:
+                return False, False
+        for kw in expr.keywords:
+            if kw.arg is None:
+                return False, False
+            ok, _ = _check_replay_expr(
+                kw.value, owner, child, tensor_locals, scalar_locals, fn_globals
+            )
+            if not ok:
+                return False, False
+        # Case 1: direct registered submodule call `self.<submod>(...)`
+        if isinstance(expr.func.value, ast.Name) and expr.func.value.id == owner:
+            if expr.func.attr not in child._modules:
+                return False, False
+            return True, True
+        # Case 2: trusted torch / torch.nn.functional pure op
+        if _trusted_torch_module(expr.func.value, fn_globals):
+            if expr.func.attr not in _PURE:
+                return False, False
+            return True, True
+        # Case 3: pure method call on a proven tensor expression
+        ok_r, is_t = _check_replay_expr(
+            expr.func.value, owner, child, tensor_locals, scalar_locals, fn_globals
+        )
+        if ok_r and is_t:
+            if expr.func.attr in _PURE:
+                return True, True
+            if expr.func.attr in _PURE_SCALAR_METHODS:
+                return True, False
+        return False, False
+    return False, False
 
 
 def _replayable(module: nn.Module) -> bool:
@@ -319,47 +462,49 @@ def _replayable(module: nn.Module) -> bool:
             node.args.posonlyargs + node.args.args + node.args.kwonlyargs
         )
         owner: str = all_params[0].arg
-        local_names: set[str] = {p.arg for p in all_params[1:]}
+        tensor_locals: set[str] = {p.arg for p in all_params[1:]}
+        scalar_locals: set[str] = set()
         for statement in node.body:
-            if not isinstance(statement, (ast.Assign, ast.AnnAssign, ast.Return)):
-                return False
             if isinstance(statement, ast.Assign):
                 if any(not isinstance(t, ast.Name) for t in statement.targets):
                     return False
-            if isinstance(statement, ast.AnnAssign) and not isinstance(
-                statement.target, ast.Name
-            ):
-                return False
-            for op in ast.walk(statement):
-                if isinstance(op, ast.Call):
-                    if not isinstance(op.func, ast.Attribute):
-                        return False
-                    rooted: bool = (
-                        isinstance(op.func.value, ast.Name)
-                        and op.func.value.id == owner
-                    )
-                    if rooted:
-                        if op.func.attr not in child._modules:
-                            return False
-                    else:
-                        if op.func.attr not in _PURE or not _trusted_pure_receiver(
-                            op.func.value, owner, local_names, fn_globals
-                        ):
-                            return False
-                    if any(k.arg in ("inplace", "out") for k in op.keywords):
-                        return False
-                elif isinstance(
-                    op, (ast.NamedExpr, ast.Yield, ast.YieldFrom, ast.Lambda)
-                ):
+                ok, is_t = _check_replay_expr(
+                    statement.value, owner, child, tensor_locals, scalar_locals, fn_globals
+                )
+                if not ok:
                     return False
-            if isinstance(statement, ast.Assign):
                 for t in statement.targets:
-                    if isinstance(t, ast.Name):
-                        local_names.add(t.id)
-            elif isinstance(statement, ast.AnnAssign) and isinstance(
-                statement.target, ast.Name
-            ):
-                local_names.add(statement.target.id)
+                    assert isinstance(t, ast.Name)
+                    if is_t:
+                        tensor_locals.add(t.id)
+                        scalar_locals.discard(t.id)
+                    else:
+                        tensor_locals.discard(t.id)
+                        scalar_locals.add(t.id)
+            elif isinstance(statement, ast.AnnAssign):
+                if not isinstance(statement.target, ast.Name) or statement.value is None:
+                    return False
+                ok, is_t = _check_replay_expr(
+                    statement.value, owner, child, tensor_locals, scalar_locals, fn_globals
+                )
+                if not ok:
+                    return False
+                if is_t:
+                    tensor_locals.add(statement.target.id)
+                    scalar_locals.discard(statement.target.id)
+                else:
+                    tensor_locals.discard(statement.target.id)
+                    scalar_locals.add(statement.target.id)
+            elif isinstance(statement, ast.Return):
+                if statement.value is None:
+                    return False
+                ok, _ = _check_replay_expr(
+                    statement.value, owner, child, tensor_locals, scalar_locals, fn_globals
+                )
+                if not ok:
+                    return False
+            else:
+                return False
     return True
 
 
@@ -383,12 +528,57 @@ def _measure(
     precision: torch.dtype = parse_dtype(dtype)
     needed_indices: set[int] = {0, *chain.extra_arg_indices}
     meta_inputs: dict[int, torch.Tensor] = {}
+    # Preserve underlying storage bytes (for sliced views) and cross-input
+    # storage sharing so saved-storage accounting matches actual autograd retention.
+    storage_groups: dict[tuple[str, int], list[int]] = {}
     for idx in sorted(needed_indices):
         sample = examples[idx]
         assert isinstance(sample, torch.Tensor)
-        meta_inputs[idx] = torch.empty(
-            sample.shape, device="meta", dtype=precision, requires_grad=True
+        st = sample.untyped_storage()
+        if sample.device.type != "meta" and st.nbytes() > 0:
+            skey: tuple[str, int] = ("ptr", int(st.data_ptr()))
+        else:
+            skey = ("id", id(st))
+        storage_groups.setdefault(skey, []).append(idx)
+    for indices in storage_groups.values():
+        req_elems: int = 0
+        for idx in indices:
+            sample = examples[idx]
+            assert isinstance(sample, torch.Tensor)
+            src_st_bytes: int = int(sample.untyped_storage().nbytes())
+            src_elem_size: int = max(1, int(sample.element_size()))
+            scaled_elems: int = max(
+                int(sample.numel()),
+                (src_st_bytes + src_elem_size - 1) // src_elem_size,
+            )
+            if sample.numel() > 0:
+                span = (
+                    int(sample.storage_offset())
+                    + sum(
+                        (int(s) - 1) * abs(int(st_))
+                        for s, st_ in zip(sample.shape, sample.stride())
+                        if int(s) > 0
+                    )
+                    + 1
+                )
+                scaled_elems = max(scaled_elems, span)
+            req_elems = max(req_elems, scaled_elems)
+        backing: torch.Tensor = torch.empty(
+            (max(req_elems, 0),), device="meta", dtype=precision
         )
+        for idx in indices:
+            sample = examples[idx]
+            assert isinstance(sample, torch.Tensor)
+            if sample.numel() > 0 and all(int(st_) >= 0 for st_ in sample.stride()):
+                view = torch.as_strided(
+                    backing,
+                    size=tuple(sample.shape),
+                    stride=tuple(sample.stride()),
+                    storage_offset=int(sample.storage_offset()),
+                )
+            else:
+                view = backing[: int(sample.numel())].view(tuple(sample.shape))
+            meta_inputs[idx] = view.detach().requires_grad_(True)
     x: torch.Tensor = meta_inputs[0]
     extra_metas: tuple[torch.Tensor, ...] = tuple(
         meta_inputs[i] for i in chain.extra_arg_indices

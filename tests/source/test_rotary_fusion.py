@@ -614,3 +614,84 @@ class Rotation(torch.nn.Module):
     )
     assert placement["status"] == "unplaced"
     assert "assignments" in placement["reason"]
+
+
+@pytest.mark.parametrize("dispatch", ["multiversion", "static"])
+def test_rotary_training_autograd_saved_tensor_hooks_stride_mutation(
+    tmp_path: Path, dispatch: str
+) -> None:
+    """Verify both ranked (multiversion) and unranked (static) Rotary autograd kernels hit Triton and survive saved_tensors_hooks stride repacking."""
+    pytest.importorskip("torch")
+    pytest.importorskip("triton", minversion="3.3")
+    src: Path = tmp_path / "source" / "model.py"
+    src.parent.mkdir()
+    src.write_text(
+        "import torch\n"
+        "class Rotation(torch.nn.Module):\n"
+        "    def forward(self, a, b, c, s):\n"
+        "        return a * c - b * s, a * s + b * c\n",
+        encoding="utf-8",
+    )
+    out: Path = tmp_path / f"out_{dispatch}"
+    report: dict[str, Any] = compile_files(
+        src,
+        entry="Rotation",
+        project_root=src.parent,
+        inputs={"a": [2, 5, 3, 4], "b": [2, 5, 3, 4], "c": [1, 5, 1, 4], "s": [1, 5, 1, 4]},
+        stage="optimize",
+        training=True,
+        backend="triton",
+        dispatch=dispatch,
+        semantics="numerical",
+        instrument_dispatch=True,
+        emit_source=out,
+    )
+    cuts = [d["selected"] for d in report["deployment"]["decisions"] if d["rule"] == "gpu_rotary"]
+    assert cuts == ["triton.rotary"], cuts
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            """import runpy, sys, torch
+from pathlib import Path
+src_path, out_path = Path(sys.argv[1]), Path(sys.argv[2])
+torch.manual_seed(321)
+orig = runpy.run_path(str(src_path))["Rotation"]().train()
+mod = runpy.run_path(str(out_path))
+opt = mod["Rotation"]().train()
+a0 = torch.randn(2, 5, 3, 4)
+b0 = torch.randn(2, 5, 3, 4)
+c0 = torch.randn(1, 5, 1, 4)
+s0 = torch.randn(1, 5, 1, 4)
+ga, gb = torch.randn_like(a0), torch.randn_like(b0)
+
+def pack(t):
+    return t
+
+def unpack(t):
+    if t.ndim >= 2 and t.shape[-2] > 1 and t.shape[-1] > 1:
+        return t.transpose(-2, -1).contiguous().transpose(-2, -1)
+    return t
+
+ar, br, cr, sr = (x.clone().requires_grad_(True) for x in (a0, b0, c0, s0))
+ao, bo, co, so = (x.clone().requires_grad_(True) for x in (a0, b0, c0, s0))
+yr0, yr1 = orig(ar, br, cr, sr)
+((yr0 * ga).sum() + (yr1 * gb).sum()).backward()
+with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+    yo0, yo1 = opt(ao, bo, co, so)
+    ((yo0 * ga).sum() + (yo1 * gb).sum()).backward()
+torch.testing.assert_close(yo0, yr0, atol=1e-5, rtol=1e-5)
+torch.testing.assert_close(yo1, yr1, atol=1e-5, rtol=1e-5)
+for got, ref in ((ao.grad, ar.grad), (bo.grad, br.grad), (co.grad, cr.grad), (so.grad, sr.grad)):
+    torch.testing.assert_close(got, ref, atol=1e-5, rtol=1e-5)
+stats = mod["_proofline_gpu"].proofline_dispatch_stats()
+assert len(stats) == 1 and all(v["last"].startswith("triton_interpreter:") for v in stats.values()), stats
+""",
+            str(src),
+            str(out / "model.py"),
+        ],
+        env={**os.environ, "TRITON_INTERPRET": "1", "CUDA_VISIBLE_DEVICES": ""},
+        check=True,
+    )
