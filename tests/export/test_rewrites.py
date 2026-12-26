@@ -353,3 +353,85 @@ def test_cse_name_hygiene_and_site_purity() -> None:
     with use_config({"catalogs": {"rewrites": {"default": {"impure": ["cos"]}}}}):
         _, _, blocked = _edit(body, x, semantics="exact")
     assert blocked.decisions[0]["status"] == "skipped"
+
+
+@pytest.mark.parametrize("two_stmt", [False, True])
+@pytest.mark.parametrize("use_bias", [False, True])
+@pytest.mark.parametrize("reduction", ["mean", "sum"])
+def test_chunked_linear_cross_entropy_training_rewrite(
+    two_stmt: bool, use_bias: bool, reduction: str
+) -> None:
+    torch.manual_seed(55)
+    vocab: int = 4096
+    x: torch.Tensor = torch.randn(4, 16, 32)
+    targets: torch.Tensor = torch.randint(0, vocab, (4, 16), dtype=torch.long)
+    targets[0, :3] = -100
+    body_fn = (
+        f"                logits = self.lm_head(x)\n"
+        f"                return F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1), ignore_index=-100, reduction={reduction!r})\n"
+        if two_stmt
+        else f"                return F.cross_entropy(self.lm_head(x).reshape(-1, {vocab}), targets.reshape(-1), ignore_index=-100, reduction={reduction!r})\n"
+    )
+    body: str = f"""
+        import torch.nn.functional as F
+
+        class Network(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lm_head = nn.Linear(32, {vocab}, bias={use_bias!r})
+
+            def forward(self, x, targets):
+{body_fn}
+        """
+    baseline, candidate, result = _edit(
+        body, x, targets, semantics="numerical", mode="training"
+    )
+    ce_rows = [d for d in result.decisions if d["kind"] == "chunked_linear_ce"]
+    assert len(ce_rows) == 1 and ce_rows[0]["status"] == "applied", result.decisions
+    assert "_pl_chunked_ce" in result.source
+
+    x_ref = x.detach().clone().requires_grad_(True)
+    x_cand = x.detach().clone().requires_grad_(True)
+    saved_bytes_ref: list[int] = []
+    saved_bytes_cand: list[int] = []
+
+    def track(bucket: list[int]):
+        def pack(t: torch.Tensor) -> torch.Tensor:
+            bucket.append(t.untyped_storage().nbytes())
+            return t
+
+        return pack
+
+    with torch.autograd.graph.saved_tensors_hooks(track(saved_bytes_ref), lambda t: t):
+        loss_ref = baseline(x_ref, targets)
+    loss_ref.backward()
+
+    with torch.autograd.graph.saved_tensors_hooks(track(saved_bytes_cand), lambda t: t):
+        loss_cand = candidate(x_cand, targets)
+    loss_cand.backward()
+
+    torch.testing.assert_close(loss_cand, loss_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(x_cand.grad, x_ref.grad, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(
+        candidate.lm_head.weight.grad,
+        baseline.lm_head.weight.grad,
+        atol=2e-5,
+        rtol=2e-5,
+    )
+    if use_bias:
+        torch.testing.assert_close(
+            candidate.lm_head.bias.grad,
+            baseline.lm_head.bias.grad,
+            atol=2e-5,
+            rtol=2e-5,
+        )
+    # Full (64, 4096) FP32 logits (1,048,576 B) must NOT be saved in chunked autograd!
+    full_logits_bytes = x.shape[0] * x.shape[1] * vocab * 4
+    assert max(saved_bytes_ref) >= full_logits_bytes
+    assert all(b < full_logits_bytes for b in saved_bytes_cand)
+
+    # Inference mode and exact semantics must skip the rewrite cleanly.
+    _, _, inf_res = _edit(body, x, targets, semantics="numerical", mode="inference")
+    assert all(d["status"] == "skipped" for d in inf_res.decisions if d["kind"] == "chunked_linear_ce")
+    _, _, exact_res = _edit(body, x, targets, semantics="exact", mode="training")
+    assert all(d["status"] == "skipped" for d in exact_res.decisions if d["kind"] == "chunked_linear_ce")

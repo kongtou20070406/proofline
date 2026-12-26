@@ -252,7 +252,9 @@ project(const Context& context, std::span<const Family> ssa, Projection view) {
                 continue;
             }
             if (choice.pattern && choice.pattern->kind == gpu::Pattern::Kind::Rotary) {
-                if (emit_device && !settings.allows_training_autograd())
+                if (emit_device
+                    && (!settings.allows_training_autograd()
+                        || settings.kernel_backend() == kernels::Backend::Triton))
                     if (auto named = gpu::bind_rotary(context, *original, function, choice, source))
                         result.push_back(std::move(*named));
                 continue;

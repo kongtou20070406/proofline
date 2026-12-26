@@ -166,3 +166,157 @@ def _pl_attention_domain(q: _pl_Any, k: _pl_Any, v: _pl_Any) -> bool:
         and k.shape[-2] == v.shape[-2]
         and hasattr(_pl_torch.nn.functional, "scaled_dot_product_attention")
     )
+
+
+def _pl_can_chunk_ce(
+    x: _pl_Any,
+    head_or_weight: _pl_Any,
+    targets: _pl_Any,
+    is_module: bool,
+) -> bool:
+    if _pl_execution_mode() or not _pl_tensor(x) or not _pl_tensor(targets):
+        return False
+    if not x.is_floating_point() or x.ndim < 2 or targets.dtype != _pl_torch.long:
+        return False
+    if targets.device != x.device:
+        return False
+    tokens: int = x.numel() // x.shape[-1]
+    if tokens <= 0 or targets.numel() != tokens:
+        return False
+    if is_module:
+        if not _pl_plain(head_or_weight, _pl_torch.nn.Linear):
+            return False
+        weight = head_or_weight.weight
+        bias = head_or_weight.bias
+    else:
+        weight = head_or_weight
+        bias = None
+    if (
+        not _pl_tensor(weight)
+        or weight.ndim != 2
+        or weight.shape[1] != x.shape[-1]
+        or weight.dtype != x.dtype
+        or weight.device != x.device
+    ):
+        return False
+    return bias is None or (
+        _pl_tensor(bias)
+        and bias.ndim == 1
+        and bias.shape[0] == weight.shape[0]
+        and bias.dtype == x.dtype
+        and bias.device == x.device
+    )
+
+
+def _pl_chunked_ce(
+    x: _pl_torch.Tensor,
+    head_or_weight: _pl_Any,
+    targets: _pl_torch.Tensor,
+    is_module: bool,
+    ignore_index: int = -100,
+    reduction: str = "mean",
+    chunk_size: int = 1024,
+) -> _pl_torch.Tensor:
+    fn = getattr(_pl_chunked_ce, "_fn", None)
+    if fn is None:
+
+        class _ChunkedLinearCE(_pl_torch.autograd.Function):
+            @staticmethod
+            def forward(
+                ctx: _pl_Any,
+                h: _pl_torch.Tensor,
+                weight: _pl_torch.Tensor,
+                bias: _pl_torch.Tensor | None,
+                t: _pl_torch.Tensor,
+                ign: int,
+                red: str,
+                csize: int,
+            ) -> _pl_torch.Tensor:
+                h_2d = h.reshape(-1, h.shape[-1])
+                t_1d = t.reshape(-1)
+                n_tok: int = h_2d.shape[0]
+                valid_count = (t_1d != ign).sum(dtype=_pl_torch.float32)
+                loss_sum = h.new_zeros((), dtype=_pl_torch.float32)
+                for start in range(0, n_tok, csize):
+                    end = min(start + csize, n_tok)
+                    logits_c = _pl_torch.nn.functional.linear(
+                        h_2d[start:end], weight, bias
+                    ).float()
+                    loss_sum = loss_sum + _pl_torch.nn.functional.cross_entropy(
+                        logits_c, t_1d[start:end], ignore_index=ign, reduction="sum"
+                    )
+                out = loss_sum / valid_count if red == "mean" else loss_sum
+                ctx.save_for_backward(h, weight, bias, t, valid_count)
+                ctx.ignore_index = ign
+                ctx.reduction = red
+                ctx.chunk_size = csize
+                return out.to(h.dtype)
+
+            @staticmethod
+            def backward(
+                ctx: _pl_Any, grad_out: _pl_torch.Tensor | None
+            ) -> tuple[_pl_Any, ...]:
+                need_h, need_w, need_b = (
+                    ctx.needs_input_grad[0],
+                    ctx.needs_input_grad[1],
+                    ctx.needs_input_grad[2],
+                )
+                if grad_out is None or not (need_h or need_w or need_b):
+                    return (None, None, None, None, None, None, None)
+                h, weight, bias, t, valid_count = ctx.saved_tensors
+                h_2d = h.reshape(-1, h.shape[-1])
+                t_1d = t.reshape(-1)
+                n_tok: int = h_2d.shape[0]
+                scale = (
+                    grad_out.float() / valid_count.clamp_min(1.0)
+                    if ctx.reduction == "mean"
+                    else grad_out.float()
+                )
+                dh_2d = _pl_torch.empty_like(h_2d) if need_h else None
+                dw = (
+                    _pl_torch.zeros_like(weight, dtype=_pl_torch.float32)
+                    if need_w
+                    else None
+                )
+                db = (
+                    _pl_torch.zeros_like(bias, dtype=_pl_torch.float32)
+                    if (need_b and bias is not None)
+                    else None
+                )
+                csize: int = ctx.chunk_size
+                ign: int = ctx.ignore_index
+                for start in range(0, n_tok, csize):
+                    end = min(start + csize, n_tok)
+                    hc = h_2d[start:end]
+                    tc = t_1d[start:end]
+                    valid_c = tc != ign
+                    safe_tc = _pl_torch.where(valid_c, tc, 0)
+                    logits_c = _pl_torch.nn.functional.linear(
+                        hc, weight, bias
+                    ).float()
+                    dlogits = _pl_torch.softmax(logits_c, dim=-1)
+                    dlogits[
+                        _pl_torch.arange(end - start, device=hc.device), safe_tc
+                    ] -= 1.0
+                    dlogits.mul_(valid_c.to(_pl_torch.float32).unsqueeze(1) * scale)
+                    if db is not None:
+                        db.add_(dlogits.sum(dim=0))
+                    dlogits_cast = dlogits.to(h.dtype)
+                    if dh_2d is not None:
+                        dh_2d[start:end] = dlogits_cast @ weight
+                    if dw is not None:
+                        dw.add_((dlogits_cast.t() @ hc).float())
+                dh = dh_2d.reshape(h.shape) if dh_2d is not None else None
+                dw_out = dw.to(weight.dtype) if dw is not None else None
+                db_out = db.to(bias.dtype) if db is not None else None
+                return (dh, dw_out, db_out, None, None, None, None)
+
+        fn = _ChunkedLinearCE
+        _pl_chunked_ce._fn = fn  # type: ignore[attr-defined]
+    if is_module:
+        weight = head_or_weight.weight
+        bias = head_or_weight.bias
+    else:
+        weight = head_or_weight
+        bias = None
+    return fn.apply(x, weight, bias, targets, ignore_index, reduction, chunk_size)

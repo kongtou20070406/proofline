@@ -23,4 +23,10 @@ struct RotaryAxes {
     bool direct,
     const std::optional<RotaryAxes>& axes = {}
 );
+[[nodiscard]] std::string rotary_autograd_launcher(
+    const KernelProgram& program,
+    const std::string& shared_key,
+    bool direct,
+    const std::optional<RotaryAxes>& axes = {}
+);
 } // namespace proofline::kernels::emission

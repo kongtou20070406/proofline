@@ -244,3 +244,142 @@ def inline_return(
         body[-1].end_col_offset,
     )
     return expanded
+
+
+@dataclass(frozen=True)
+class ChunkedCE:
+    ce_func: str
+    linear_kind: str  # "module" or "functional"
+    linear_func: str
+    head_member: str
+    x_name: str
+    target_name: str
+    ignore_index: int
+    reduction: str
+
+
+def _unwrap_flatten_2d(node: Expression) -> Expression:
+    """Strip .reshape(-1, ...), .view(-1, ...), or .flatten(0, -2) around logits."""
+    if not isinstance(node, ast.Call) or node.keywords:
+        return node
+    if not isinstance(node.func, ast.Attribute):
+        return node
+    attr: str = node.func.attr
+    if attr in {"reshape", "view"} and len(node.args) == 2 and _negative(node.args[0], 1):
+        return node.func.value
+    if (
+        attr == "flatten"
+        and len(node.args) == 2
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == 0
+        and _negative(node.args[1], 2)
+    ):
+        return node.func.value
+    return node
+
+
+def _unwrap_flatten_1d(node: Expression) -> Expression:
+    """Strip .reshape(-1), .view(-1), or .flatten() around integer targets."""
+    if not isinstance(node, ast.Call) or node.keywords:
+        return node
+    if not isinstance(node.func, ast.Attribute):
+        return node
+    attr: str = node.func.attr
+    if attr in {"reshape", "view"} and len(node.args) == 1 and _negative(node.args[0], 1):
+        return node.func.value
+    if attr == "flatten" and not node.args:
+        return node.func.value
+    return node
+
+
+def linear_projection(node: Expression, owner: str) -> tuple[str, str, str, str] | None:
+    """Match self.<linear>(x) or F.linear(x, self.<weight>) -> (kind, func, attr, x_name)."""
+    direct: tuple[str, Expression] | None = one_input(node, owner)
+    if direct is not None:
+        x_name: str = name(direct[1])
+        if x_name:
+            return ("module", "", direct[0], x_name)
+    if (
+        isinstance(node, ast.Call)
+        and not node.keywords
+        and len(node.args) == 2
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "linear"
+    ):
+        func_str: str = ast.unparse(node.func)
+        if func_str in {
+            "F.linear",
+            "torch.nn.functional.linear",
+            "nn.functional.linear",
+        }:
+            x_name = name(node.args[0])
+            weight_attr: str = member(node.args[1], owner)
+            if x_name and weight_attr:
+                return ("functional", func_str, weight_attr, x_name)
+    return None
+
+
+def cross_entropy_linear(
+    node: Expression,
+    owner: str,
+    *,
+    logits_alias: tuple[str, tuple[str, str, str, str]] | None = None,
+) -> ChunkedCE | None:
+    """Recognize F.cross_entropy(self.lm_head(x)[.reshape(-1, V)], targets[.reshape(-1)])."""
+    if not isinstance(node, ast.Call) or len(node.args) != 2:
+        return None
+    if not isinstance(node.func, ast.Attribute) or node.func.attr != "cross_entropy":
+        return None
+    ce_func: str = ast.unparse(node.func)
+    if ce_func not in {
+        "F.cross_entropy",
+        "torch.nn.functional.cross_entropy",
+        "nn.functional.cross_entropy",
+    }:
+        return None
+    ignore_index: int = -100
+    reduction: str = "mean"
+    for kw in node.keywords:
+        if kw.arg == "ignore_index":
+            if (
+                isinstance(kw.value, ast.Constant)
+                and type(kw.value.value) is int
+            ):
+                ignore_index = kw.value.value
+            elif (
+                isinstance(kw.value, ast.UnaryOp)
+                and isinstance(kw.value.op, ast.USub)
+                and isinstance(kw.value.operand, ast.Constant)
+                and type(kw.value.operand.value) is int
+            ):
+                ignore_index = -kw.value.operand.value
+            else:
+                return None
+        elif kw.arg == "reduction":
+            if isinstance(kw.value, ast.Constant) and kw.value.value in {"mean", "sum"}:
+                reduction = str(kw.value.value)
+            else:
+                return None
+        else:
+            return None
+    logits_base: Expression = _unwrap_flatten_2d(node.args[0])
+    target_base: Expression = _unwrap_flatten_1d(node.args[1])
+    target_name: str = name(target_base)
+    if not target_name:
+        return None
+    proj: tuple[str, str, str, str] | None = linear_projection(logits_base, owner)
+    if proj is None and logits_alias is not None and name(logits_base) == logits_alias[0]:
+        proj = logits_alias[1]
+    if proj is None:
+        return None
+    kind, linear_func, head_member, x_name = proj
+    return ChunkedCE(
+        ce_func=ce_func,
+        linear_kind=kind,
+        linear_func=linear_func,
+        head_member=head_member,
+        x_name=x_name,
+        target_name=target_name,
+        ignore_index=ignore_index,
+        reduction=reduction,
+    )

@@ -100,3 +100,63 @@ def test_unachievable_budget_and_stateful_block_report_reference() -> None:
     assert "buffers" in guarded.explain()["decisions"][0]["reason"]
     with pytest.raises(ValueError, match="training"):
         plan_source(model, (64, 32), mode="inference", memory_budget_mb=1.0)
+
+
+class _RecurrentCore(nn.Module):
+    def __init__(self, width: int = 32, hidden: int = 64) -> None:
+        super().__init__()
+        self.norm: nn.Module = (
+            nn.RMSNorm(width) if hasattr(nn, "RMSNorm") else nn.LayerNorm(width)
+        )
+        self.w_gate: nn.Linear = nn.Linear(width, hidden, bias=False)
+        self.w_up: nn.Linear = nn.Linear(width, hidden, bias=False)
+        self.w_down: nn.Linear = nn.Linear(hidden, width, bias=False)
+
+    def forward(self, h: torch.Tensor, x0: torch.Tensor) -> torch.Tensor:
+        u = self.norm(h)
+        y = self.w_down(torch.nn.functional.silu(self.w_gate(u)) * self.w_up(u))
+        return x0 + y
+
+
+class _AnchoredRecurrentModel(nn.Module):
+    def __init__(self, steps: int = 6, width: int = 32) -> None:
+        super().__init__()
+        self.steps: int = steps
+        self.core: _RecurrentCore = _RecurrentCore(width=width)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = x
+        for _ in range(self.steps):
+            h = self.core(h, x)
+        return h
+
+
+def test_shared_weight_recurrent_loop_partial_checkpointing() -> None:
+    torch.manual_seed(19)
+    model = _AnchoredRecurrentModel(steps=6, width=32)
+    sample = torch.randn(32, 32)
+    baseline = _step(model, sample)
+    # Budget half the baseline saved activation storage so DP picks a strict subset of steps.
+    budget_mb = (baseline[3] * 0.65) / 1_000_000.0
+    plan: SourcePlan = plan_source(
+        model,
+        sample,
+        gpu="h100",
+        dtype="fp32",
+        mode="training",
+        objective="training-throughput",
+        memory_budget_mb=budget_mb,
+    )
+    decision: dict[str, Any] = plan.explain()["decisions"][0]
+    assert decision["kind"] == "activation_checkpoint"
+    assert decision["status"] == "applied"
+    assert 0 < len(decision["block_indices"]) < model.steps
+    edited: nn.Module = plan.compile()
+    candidate = _step(edited, sample)
+    assert candidate[3] < baseline[3]
+    assert candidate[3] <= int(budget_mb * 1_000_000) + 8192
+    torch.testing.assert_close(candidate[:3], baseline[:3], atol=1e-6, rtol=1e-6)
+    # Runtime step-count expansion (test-time scaling) safely falls back without crashing.
+    model.steps = 8
+    edited.steps = 8
+    torch.testing.assert_close(_step(edited, sample)[:3], _step(model, sample)[:3], atol=1e-6, rtol=1e-6)
