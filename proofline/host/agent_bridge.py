@@ -1,13 +1,16 @@
-"""Unified bridge connecting 0-LLM synthesis, 0-GPU judges & regime escalation to `OptimizationCandidate` / `ScopedEvidence`.
+"""Host adapter connecting 0-LLM synthesis, 0-GPU judges & regime escalation to `OptimizationCandidate` / `ScopedEvidence`.
 
-Binds our Agent-First 0-GPU tools (`synthesis.cli`, `triton_judge`, `cuda_judge`,
-`backend_escalation`) cleanly into `proofline.optimization`'s content-addressed
-`OptimizationProblem`, `OptimizationCandidate`, and `ScopedEvidence` contracts:
+Lives in `proofline.host` (keeping `proofline.optimization` strictly pure value contracts per
+`tests/test_context_boundaries.py`). Binds our Agent-First 0-GPU tools (`synthesis.cli`,
+`triton_judge`, `cuda_judge`, `backend_escalation`) into content-addressed `OptimizationCandidate`
+and `ScopedEvidence` records:
   - Changing implementation source (`Triton -> Gluon / CUDA C++`) via `descend_candidate_variant`
     automatically invalidates stale `compiled` / `measured_gpu` evidence while preserving
-    unchanged `algorithm` evidence (`OptimizationCandidate.variant`).
-  - `evaluate_candidate_descent` reads compiled PTX resource evidence directly off the candidate.
-  - `adjudicate_descent_keep` enforces the hard isolated-audit + paired 95% CI Keep-Best gate.
+    unchanged `algorithm` proofs (`OptimizationCandidate.variant`).
+  - `evaluate_candidate_descent` reads compiled PTX resource evidence (including `limiter`)
+    directly off the candidate.
+  - `adjudicate_descent_keep` enforces the hard isolated-audit + paired 95% CI Keep-Best gate
+    and preserves rejected counterexample evidence in the adjudication payload.
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ def candidate_from_synthesis(
     sched_id = str(synth_report.get("sched") or "default")
     ctx = context_revision or f"0gpu:{synth_report.get('gpu', 'unknown')}"
 
+    # Keep compiler PTX outputs out of `schedule` so `schedule_revision` tracks only schedule choices.
     cand = OptimizationCandidate(
         problem=problem,
         workload_revision=workload_revision,
@@ -48,7 +52,7 @@ def candidate_from_synthesis(
         origin="proofline.synthesis.0llm",
         derivation=FrozenFacts({"family": family, "zero_llm": True, "pruned": synth_report.get("pruned")}),
         backend="triton",
-        schedule=FrozenFacts({"schedule_id": sched_id, "ptx": synth_report.get("ptx") or {}}),
+        schedule=FrozenFacts({"schedule_id": sched_id}),
         entry_point=entry if source_text else None,
         source=source_text,
     )
@@ -69,6 +73,7 @@ def candidate_from_synthesis(
                         "shared_bytes": ptx.get("smem_b"),
                         "active_ctas_per_sm": ptx.get("ctas"),
                         "warp_occupancy_pct": ptx.get("occ_pct"),
+                        "limiter": ptx.get("limiter"),
                     }
                 ]
             },
@@ -114,20 +119,30 @@ def attach_triton_judge_evidence(
     dyn = judge_report.get("dynamic_and_ptx") or {}
     if dyn and dyn.get("verdict") not in ("SKIPPED_STATIC_BLOCK", "SKIPPED_NO_INPUTS"):
         passed_dyn = bool(dyn.get("passed"))
+        has_triton = bool(judge_report.get("triton_kernels"))
+        simulated = bool(dyn.get("triton_kernel_simulated", not has_triton))
+        # Never stamp `sample` parity if a Triton kernel never actually executed on CPU!
+        if not passed_dyn:
+            pbt_kind = "counterexample"
+        elif simulated:
+            pbt_kind = "sample"
+        else:
+            pbt_kind = "unknown"
         cand = cand.record(
             stage="implementation",
             claim="triton_cpu_blackbox_pbt_parity",
-            kind="sample" if passed_dyn else "counterexample",
+            kind=pbt_kind,
             method="proofline.triton_judge.pbt",
             details={
-                "passed": passed_dyn,
+                "passed": passed_dyn and simulated,
+                "triton_kernel_simulated": simulated,
                 "verdict": str(dyn.get("verdict", "")),
                 "inferred_inputs": dyn.get("inferred_inputs"),
                 "props_count": len(dyn.get("mined_properties") or []),
             },
             context_revision=context_revision,
         )
-        ptx_audits = list(dyn.get("offline_ptx_audit") or [])
+        ptx_audits = [oc for oc in (dyn.get("offline_ptx_audit") or []) if not oc.get("skipped")]
         if ptx_audits:
             cand = cand.record(
                 stage="implementation",
@@ -277,5 +292,11 @@ def adjudicate_descent_keep(
         details=gate,
         context_revision=context_revision,
     )
-    winner = recorded if gate["keep"] else triton_candidate
-    return winner, gate
+    if gate["keep"]:
+        return recorded, gate
+    # Preserve the rejected candidate's counterexample revision in the returned decision payload.
+    return triton_candidate, {
+        **gate,
+        "rejected_candidate_revision": recorded.revision,
+        "rejected_evidence_revision": recorded.evidence[-1].revision,
+    }

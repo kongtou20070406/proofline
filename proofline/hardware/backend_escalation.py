@@ -18,6 +18,7 @@ versus descend to `@gluon.jit` (Rung 1, zero C++ build) or inline CUDA C++ / CuT
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -123,9 +124,9 @@ def decide_backend_escalation(
     current_rung = 1 if uses_gluon_already else 0
     surgical = select_surgical_target(audits, kernel_shares)
 
-    # 1. Health check: NEVER descend from unhealthy Triton (spills or avoidable 1-CTA/SM collapse)
+    # 1. Health check: NEVER descend from unhealthy Triton (spills or avoidable 1-CTA/SM collapse).
+    #    Check per-kernel and exempt compute/TC-bound MMA kernels where 1 CTA/SM is intentional.
     max_spills = max((int(oc.get("n_spills") or 0) for oc in audits), default=0)
-    min_ctas = min((int(oc.get("active_ctas_per_sm") or 2) for oc in audits), default=2)
     if max_spills > 0:
         return {
             "recommended": False,
@@ -137,7 +138,13 @@ def decide_backend_escalation(
             "reason": f"Triton kernel still has {max_spills} register spills; fix register pressure in Triton before considering backend descent.",
             "surgical_target": surgical,
         }
-    if audits and min_ctas < 2 and any(oc.get("limiter") in ("regs", "smem", "smem+regs") for oc in audits):
+    bad_occ_kernels = [
+        oc for oc in audits
+        if int(oc.get("active_ctas_per_sm") or 2) < 2
+        and oc.get("limiter") in ("regs", "smem", "smem+regs")
+        and int((oc.get("ptx_ops") or {}).get("mma", 0)) == 0
+    ]
+    if bad_occ_kernels:
         return {
             "recommended": False,
             "decision": "STAY_TRITON_FIX_OCCUPANCY",
@@ -145,7 +152,7 @@ def decide_backend_escalation(
             "current_rung": current_rung,
             "target_backend": "triton",
             "min_keep_speedup": pol.min_keep_speedup,
-            "reason": "Triton residency is 1 CTA/SM (regs/smem limited); cut tile/stages to hit >=2 CTAs/SM before escalating backend.",
+            "reason": f"Non-TC kernel `{bad_occ_kernels[0].get('name')}` residency is 1 CTA/SM ({bad_occ_kernels[0].get('limiter')} limited); fix occupancy before escalating backend.",
             "surgical_target": surgical,
         }
 
@@ -170,11 +177,12 @@ def decide_backend_escalation(
         pol.micro_kernel_us_trigger is not None
         and measured_us is not None
         and measured_us < pol.micro_kernel_us_trigger
-        and (residual_ratio is None or residual_ratio > 1.05)
+        and (residual_ratio is None or residual_ratio >= pol.min_keep_speedup)
     )
     launch_tax_trigger = (
         len(audits) >= 3
         and ((host_gap_pct is not None and host_gap_pct >= 25.0) or (measured_us is not None and measured_us < 50.0))
+        and (residual_ratio is None or residual_ratio >= pol.min_keep_speedup)
     )
 
     if residual_ratio is not None and residual_ratio <= pol.residual_threshold and not micro_trigger and not launch_tax_trigger:
@@ -225,7 +233,8 @@ def decide_backend_escalation(
     if launch_tax_trigger and pol.allow_cuda_cpp:
         target = "cuda_graph_or_persistent_cuda"
         rung = 2
-        reason = f"{len(audits)} sequential kernels with {measured_us:.1f} us total / host_gap={host_gap_pct}% -> fuse into CUDA Graph or persistent CUDA C++ kernel."
+        m_str = f"{measured_us:.1f} us" if measured_us is not None else "unknown us"
+        reason = f"{len(audits)} sequential kernels with {m_str} total / host_gap={host_gap_pct}% -> fuse into CUDA Graph or persistent CUDA C++ kernel."
     elif micro_trigger and pol.allow_cuda_cpp:
         target = "cuda_cpp_microkernel"
         rung = 2
@@ -282,7 +291,7 @@ def evaluate_descent_keep_gate(
     ci_low_speedup: float,
     ci_high_speedup: float,
 ) -> dict[str, Any]:
-    """Enforce hard Keep-Best rollback gate so agents never keep noisy or broken CUDA/Gluon rewrites."""
+    """Enforce hard Keep-Best rollback gate so agents never keep noisy, non-finite, or broken CUDA/Gluon rewrites."""
     pol = get_regime_policy(regime)
     if not passed_isolated_audit:
         return {
@@ -291,6 +300,14 @@ def evaluate_descent_keep_gate(
             "regime": pol.name,
             "min_keep_speedup": pol.min_keep_speedup,
             "reason": "Isolated hidden boundary audit failed; roll back to verified Triton baseline.",
+        }
+    if not (math.isfinite(ci_low_speedup) and math.isfinite(ci_high_speedup)) or ci_low_speedup > ci_high_speedup:
+        return {
+            "keep": False,
+            "verdict": "ROLLBACK_INVALID_CI",
+            "regime": pol.name,
+            "min_keep_speedup": pol.min_keep_speedup,
+            "reason": f"Non-finite or inverted paired CI [{ci_low_speedup}, {ci_high_speedup}]; roll back to verified Triton baseline.",
         }
     if ci_low_speedup < pol.min_keep_speedup:
         return {

@@ -1,14 +1,12 @@
-"""End-to-end tests for `proofline.optimization.agent_bridge` uniting 0-LLM synthesis, 0-GPU judges & OptimizationCandidate."""
+"""End-to-end tests for `proofline.host.agent_bridge` uniting 0-LLM synthesis, 0-GPU judges & OptimizationCandidate."""
 
 from __future__ import annotations
 
 import shutil
 from pathlib import Path
 
-import pytest
-
 from proofline.hardware.cuda_judge import judge_cuda_file
-from proofline.optimization.agent_bridge import (
+from proofline.host.agent_bridge import (
     adjudicate_descent_keep,
     attach_cuda_judge_evidence,
     attach_triton_judge_evidence,
@@ -16,7 +14,6 @@ from proofline.optimization.agent_bridge import (
     descend_candidate_variant,
     evaluate_candidate_descent,
 )
-from proofline.optimization.candidate import FrozenFacts, OptimizationCandidate
 from proofline.optimization.problem import ObservationContract, OptimizationProblem
 
 
@@ -35,7 +32,6 @@ def test_agent_bridge_lifecycle_synthesis_to_descent_and_keep_gate(tmp_path: Pat
     src_p = tmp_path / "dn_opt.py"
     src_p.write_text("def gated_deltanet_fwd(q, k, v, beta, g):\n    return q\n", encoding="utf-8")
 
-    # 1. Construct candidate from 0-LLM synthesis report
     synth_report = {
         "ok": True,
         "verdict": "SYNTHESIZED_READY",
@@ -45,12 +41,12 @@ def test_agent_bridge_lifecycle_synthesis_to_descent_and_keep_gate(tmp_path: Pat
         "out": str(src_p),
         "sched": "dn_wy_c64_bv16_w4_s1",
         "pruned": "1/2",
-        "ptx": {"regs": 120, "spills": 0, "smem_b": 16384, "ctas": 2, "occ_pct": 50.0},
+        "ptx": {"regs": 120, "spills": 0, "smem_b": 16384, "ctas": 2, "occ_pct": 50.0, "limiter": "warps"},
         "cpu_verified": True,
         "props_verified": 4,
     }
     cand0 = candidate_from_synthesis(prob, "wl:2k_bf16", synth_report, context_revision="0gpu:rtx5090")
-    # Also attach an algorithm-level proof so we can verify it survives backend descent!
+    assert "ptx" not in cand0.schedule.to_dict()
     cand0 = cand0.record(
         stage="algorithm",
         claim="wy_nilpotent_exact_inverse",
@@ -59,13 +55,24 @@ def test_agent_bridge_lifecycle_synthesis_to_descent_and_keep_gate(tmp_path: Pat
         details={"nilpotent_order": 16},
     )
 
-    # 2. Attach rich triton_judge evidence (with multi-stage PTX audits)
+    # Unexecuted Triton kernel must NOT receive `sample` parity evidence!
+    unexec_judge = {
+        "gpu_target": "rtx5090",
+        "triton_kernels": ["_dn_stage1_wy_kernel"],
+        "static_z3_findings": [],
+        "dynamic_and_ptx": {"passed": True, "triton_kernel_simulated": False, "verdict": "PASS", "offline_ptx_audit": []},
+    }
+    cand_unexec = attach_triton_judge_evidence(cand0, unexec_judge, context_revision="0gpu:unexec")
+    assert any(ev.claim == "triton_cpu_blackbox_pbt_parity" and ev.kind == "unknown" for ev in cand_unexec.evidence)
+
     fake_judge = {
         "gpu_target": "rtx5090",
+        "triton_kernels": ["_dn_stage1_wy_kernel", "_dn_stage2_scan_kernel"],
         "ready_for_gpu": True,
         "static_z3_findings": [],
         "dynamic_and_ptx": {
             "passed": True,
+            "triton_kernel_simulated": True,
             "verdict": "PASS",
             "inferred_inputs": "auto_inferred",
             "mined_properties": ["noncontig", "immutable", "hard_reset"],
@@ -78,9 +85,8 @@ def test_agent_bridge_lifecycle_synthesis_to_descent_and_keep_gate(tmp_path: Pat
     cand1 = attach_triton_judge_evidence(cand0, fake_judge, context_revision="0gpu:rtx5090")
     assert any(ev.kind == "compiled" and ev.method == "proofline.triton_offline_audit" for ev in cand1.evidence)
 
-    # 3. Evaluate descent directly from candidate's compiled evidence
     esc_dev = evaluate_candidate_descent(cand1, regime="dev", measured_ms=0.1257, floor_ms=0.095)
-    assert esc_dev["recommended"] is False  # residual 1.32x <= 1.50x in dev!
+    assert esc_dev["recommended"] is False
 
     esc_pre = evaluate_candidate_descent(
         cand1,
@@ -93,9 +99,6 @@ def test_agent_bridge_lifecycle_synthesis_to_descent_and_keep_gate(tmp_path: Pat
     assert esc_pre["recommended"] is True
     assert esc_pre["surgical_target"]["kernel"] == "_dn_stage1_wy_kernel"
 
-    # 4. Fork descended CUDA candidate via `descend_candidate_variant`:
-    #    - algorithm evidence MUST survive (`algorithm_revision` unchanged)
-    #    - stale Triton compiled/sample evidence MUST be automatically evicted!
     cuda_src = '''
 __global__ __launch_bounds__(256, 2) void stage1_wy_cuda(float* out, const float* x, int N) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -113,7 +116,6 @@ __global__ __launch_bounds__(256, 2) void stage1_wy_cuda(float* out, const float
     assert any(ev.claim == "wy_nilpotent_exact_inverse" for ev in cand_cuda.evidence)
     assert not any(ev.stage == "implementation" for ev in cand_cuda.evidence)
 
-    # 5. Attach 0-GPU cuda_judge evidence
     cu_p = tmp_path / "stage1.cu"
     cu_p.write_text(cuda_src, encoding="utf-8")
     cuda_rep = judge_cuda_file(cu_p, gpu_preset="rtx5090")
@@ -122,7 +124,14 @@ __global__ __launch_bounds__(256, 2) void stage1_wy_cuda(float* out, const float
     if shutil.which("nvcc"):
         assert any(ev.claim == "cuda_0gpu_nvcc_ptxas_audit" and ev.kind == "compiled" for ev in cand_cuda.evidence)
 
-    # 6. Keep-Best gate: insufficient gain rolls back to Triton; real gain keeps CUDA!
+    # Keep-Best gate: NaN / insufficient gain roll back and preserve counterexample revision
+    w_nan, g_nan = adjudicate_descent_keep(
+        cand1, cand_cuda, regime="pretrain", passed_isolated_audit=True,
+        ci_low_speedup=float("nan"), ci_high_speedup=float("nan"), context_revision="gpu:rtx5090_p0",
+    )
+    assert g_nan["keep"] is False and g_nan["verdict"] == "ROLLBACK_INVALID_CI" and w_nan.revision == cand1.revision
+    assert "rejected_evidence_revision" in g_nan
+
     w_rb, g_rb = adjudicate_descent_keep(
         cand1, cand_cuda, regime="pretrain", passed_isolated_audit=True,
         ci_low_speedup=1.02, ci_high_speedup=1.04, context_revision="gpu:rtx5090_p0",
