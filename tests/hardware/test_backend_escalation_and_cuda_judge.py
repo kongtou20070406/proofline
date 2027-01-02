@@ -67,6 +67,13 @@ def test_escalation_regime_matrix_and_memory_floor_exception() -> None:
     assert ce_near_floor["recommended"] is False
     assert ce_near_floor["decision"] == "STAY_TRITON_NEAR_FLOOR"
 
+    # 1b. Pretrain L2-resident op (<25us) already faster than HBM floor -> MUST STILL STAY IN TRITON!
+    l2_fast = decide_backend_escalation(
+        regime="pretrain", ptx_audits=healthy_tc, measured_ms=0.0139, floor_ms=0.0299, step_share_pct=12.0
+    )
+    assert l2_fast["recommended"] is False
+    assert l2_fast["decision"] == "STAY_TRITON_NEAR_FLOOR"
+
     # 2. Pretrain low step-share (<5%) -> STAY IN TRITON!
     low_share = decide_backend_escalation(
         regime="pretrain", ptx_audits=healthy_tc, measured_ms=0.20, floor_ms=0.10, step_share_pct=2.1

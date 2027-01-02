@@ -133,6 +133,8 @@ def test_matrix_body_in_the_triton_cpu_interpreter(tmp_path: Path) -> None:
     check = f"""
 import torch
 import triton
+from proofline.hardware.triton_compat import patch_triton_cpu_interpreter
+patch_triton_cpu_interpreter()
 from matrix import proofline_hbl_einsum_kernel as kernel
 
 torch.manual_seed(44)
@@ -149,7 +151,12 @@ torch.testing.assert_close(c, ref, atol=0.01, rtol=0.001)
     subprocess.run(
         [sys.executable, "-c", check],
         cwd=tmp_path,
-        env={**os.environ, "TRITON_INTERPRET": "1", "CUDA_VISIBLE_DEVICES": ""},
+        env={
+            **os.environ,
+            "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
+            "TRITON_INTERPRET": "1",
+            "CUDA_VISIBLE_DEVICES": "",
+        },
         check=True,
         timeout=90,
     )

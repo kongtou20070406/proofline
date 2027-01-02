@@ -123,6 +123,8 @@ def test_stitched_product_and_saved_residual_own_their_outputs(tmp_path):
             sys.executable,
             "-c",
             """import torch
+from proofline.hardware.triton_compat import patch_triton_cpu_interpreter
+patch_triton_cpu_interpreter()
 from block import run_fused_module
 torch.manual_seed(7)
 x = torch.randn(2, 3, 16)
@@ -136,7 +138,11 @@ assert [t._base is not None for t in out] == [False, False, False]
 assert len({t.data_ptr() for t in out}) == 3
 """,
         ],
-        env={**os.environ, "TRITON_INTERPRET": "1"},
+        env={
+            **os.environ,
+            "PYTHONPATH": str(__import__("pathlib").Path(__file__).resolve().parents[2]),
+            "TRITON_INTERPRET": "1",
+        },
         cwd=tmp_path,
         check=True,
     )
